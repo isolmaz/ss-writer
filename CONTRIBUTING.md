@@ -52,7 +52,8 @@ crates/
   ssw-app       binary SSWriter.exe: wiring + main loop
   ssw-preview   cdylib Explorer preview handler
 third_party/    vendored + patched upstream crates (mermaid-rs-renderer, mitex-spec) with licenses
-xtask/          cargo xtask: coverage, mutants, screenshots, docs sync check, icons, perf, dist
+xtask/          cargo xtask: coverage, mutants, screenshots, docs sync check, wiring check, icons, perf,
+                dist
 assets/         i18n/<locale>/*.ftl, welcome/<locale>.md, fonts, icons
 tests/fixtures/ third-party sample documents; SOURCES.md records origin and license of each file
 installer/      WiX sources;  packaging/winget/  winget manifest templates
@@ -63,7 +64,7 @@ Dependency direction (no cycles): `core` <- `io`, `convert`, `render`, `ui` <- `
 
 - **`ssw-ui` depends only on `ssw-core`.** It never touches the OS: drawing and text layout go through the `Canvas` and `TextLayoutEngine` traits, which `ssw-win` implements and the tests replace with `RecordingCanvas` and `MonoTextEngine`.
 - Only `ssw-io`, `ssw-win`, `ssw-app` and `ssw-preview` may depend on the `windows` crate.
-- `unsafe` is allowed only in `ssw-io`, `ssw-win` and `ssw-preview`, and every `unsafe` block has a `// SAFETY:` comment.
+- Outside tests, `unsafe` is allowed only in `ssw-io`, `ssw-win` and `ssw-preview`; every `unsafe` block, in tests too, has a `// SAFETY:` comment.
 - OS calls that can fail at runtime sit behind traits with a real implementation and a fault-injecting test implementation. Fault injection exercises the real error handling; it never replaces the behavior under test.
 - Every text position in `ssw-core` APIs is a UTF-8 byte offset on a char boundary; UTF-16 conversion happens only at the DirectWrite/TSF boundary.
 
@@ -149,7 +150,7 @@ Every user-visible string comes from Fluent files in `assets/i18n/en/*.ftl` (Eng
 |---|---|
 | `coverage` | `cargo llvm-cov nextest` over the workspace; fails below 100 % lines, regions and functions; writes `lcov.info` and `target/coverage-summary.txt` |
 | `mutants [-j N] [-- ARGS]` | Runs cargo-mutants (N parallel jobs, default 4; `ARGS` go to cargo-mutants) and writes `target/mutants-report.md` |
-| `dist [--accept-wix-eula] [--expect-tag vX.Y.Z]` | Release build, then `dist/`: MSI, portable zip, `SHA256SUMS.txt`, `THIRD-PARTY-NOTICES.txt` and winget manifests |
+| `dist [--accept-wix-eula] [--expect-tag vX.Y.Z]` | Release build with the C runtime linked statically, then `dist/`: MSI, portable zip, `SHA256SUMS.txt`, `THIRD-PARTY-NOTICES.txt` and winget manifests; fails when a binary still needs the Visual C++ runtime |
 | `docs-check [--strict]` | Spec, keymap, `features.toml`, README and `.ftl` sync check; `--strict` turns warnings (missing README lines) into failures |
 | `icons` | Rasterizes `assets/icons/*.svg` into the multi-size `assets/icons/*.ico` files that `crates/ssw-app/build.rs` embeds into `SSWriter.exe` |
 | `perf [--runs N] [--write-docs]` | Release build, fixtures in `target/perf`, every performance scenario N times (default 5, off-screen window, fresh profile per run); report in `target/perf/report.md`; `--write-docs` fills `docs/performance.md` too |

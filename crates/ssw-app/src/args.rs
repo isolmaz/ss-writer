@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ssw_io::fs::FileSystem;
 use ssw_io::paths::{Environment, PathsError};
+use ssw_io::workspace::known_documents_dir;
 
 /// `argument` as a path made absolute against the current directory (the instance that finally
 /// uses it runs elsewhere).
@@ -243,7 +244,7 @@ impl UpdaterParts {
 /// What a launch asks to open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchItem {
-    /// A file (also a file that does not exist yet: it is created on first save).
+    /// A file (also a path where nothing is: opening it says so).
     File(PathBuf),
     /// A folder to open as workspace.
     Folder(PathBuf),
@@ -301,6 +302,9 @@ pub struct Args {
     pub new_window: bool,
     /// Test flags.
     pub test: TestFlags,
+    /// This process may set up the first run of a new profile (spec §5). Only the executable
+    /// says so: whatever starts the application in process gets no folder it did not ask for.
+    pub first_run: bool,
     /// The internal updater flags; `Some` only when `--apply-update`, `--updater-parent` and
     /// `--updater-target` were all given with usable values. Every other launch is a normal one.
     pub updater: Option<UpdaterFlags>,
@@ -397,6 +401,23 @@ impl Args {
         })
     }
 
+    /// The folder the first run creates its workspace in: the user's Documents folder, or a
+    /// folder of the profile below `--test-profile`. `None` when this process sets up no first
+    /// run ([`Args::first_run`]), when it runs a script or a measurement, which start with an
+    /// empty window, and in any other test without a profile of its own.
+    #[must_use]
+    pub fn first_run_documents(&self) -> Option<PathBuf> {
+        let test = &self.test;
+        if !self.first_run || test.script.is_some() || test.perf_report.is_some() {
+            return None;
+        }
+        match &test.profile {
+            Some(profile) => Some(profile.join("Documents")),
+            None if test.any() => None,
+            None => known_documents_dir().ok(),
+        }
+    }
+
     /// The environment this launch starts with, or why it must not start: the `--perf-*` flags
     /// that cannot work together ([`Args::perf_problem`]) are refused first, then a process whose
     /// executable location is unavailable (`environment`, the outcome of
@@ -448,7 +469,7 @@ impl Args {
     }
 
     /// Splits the paths into files and folders, asking `fs`. A path that does not exist is a
-    /// file (it is created by the first save).
+    /// file: opening it reports that.
     #[must_use]
     pub fn launch(&self, fs: &dyn FileSystem) -> Launch {
         Launch {
@@ -558,6 +579,47 @@ mod tests {
         // Without a profile the process environment is used unchanged.
         let plain = Args::default().environment().unwrap();
         assert_eq!(plain, Environment::from_process().unwrap());
+    }
+
+    #[test]
+    fn the_first_run_uses_the_documents_folder_and_no_test_reaches_the_real_one() {
+        let documents = |test: TestFlags| {
+            let args = Args {
+                first_run: true,
+                test,
+                ..Args::default()
+            };
+            args.first_run_documents()
+        };
+        assert_eq!(documents(TestFlags::default()), known_documents_dir().ok());
+        assert_eq!(Args::default().first_run_documents(), None);
+        let profile = || Some(PathBuf::from(r"C:\profile"));
+        assert_eq!(
+            documents(TestFlags {
+                profile: profile(),
+                ..TestFlags::default()
+            }),
+            Some(PathBuf::from(r"C:\profile\Documents"))
+        );
+        let without_a_workspace = [
+            TestFlags {
+                hidden: true,
+                ..TestFlags::default()
+            },
+            TestFlags {
+                profile: profile(),
+                script: Some(PathBuf::from("script.json")),
+                ..TestFlags::default()
+            },
+            TestFlags {
+                profile: profile(),
+                perf_report: Some(PathBuf::from("report.json")),
+                ..TestFlags::default()
+            },
+        ];
+        for test in without_a_workspace {
+            assert_eq!(documents(test.clone()), None, "{test:?}");
+        }
     }
 
     #[test]

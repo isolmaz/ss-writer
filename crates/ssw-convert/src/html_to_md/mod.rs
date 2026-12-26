@@ -15,8 +15,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use markup5ever_rcdom::{Handle, NodeData};
 
-use crate::assets::{extension_for_mime, is_external_url, sniff_image_mime};
-use crate::import::{Asset, ImportResult, LossKind, fit_table};
+use crate::assets::{extension_for_mime, is_external_url, is_unsafe_link, sniff_image_mime};
+use crate::doc::md::{escape_heading, escape_pipes};
+use crate::import::{Asset, ImportResult, LossKind, MAX_CELLS, MAX_COLUMNS, fit_table};
 use dom::{Style, attr, children, has_class, tag, text_content, text_of};
 use render::{
     Align, Block, Fmt, Inline, Item, List, Table, code_span, destination, escape_inline,
@@ -71,6 +72,7 @@ fn convert(document: &Handle, asset_dir: &str) -> ImportResult {
         gdocs: gdocs::detect(document),
         depth: 0,
         in_cell: false,
+        in_heading: false,
         cells_used: 0,
     };
     let mut sink = Sink::default();
@@ -187,6 +189,8 @@ struct Converter {
     depth: usize,
     /// Inside a table cell: line breaks become `<br>` and `|` is escaped.
     in_cell: bool,
+    /// Inside `<h1>`..`<h6>`: blocks are parts of the one heading line.
+    in_heading: bool,
     /// Cells of the tables kept so far, padding included.
     cells_used: usize,
 }
@@ -217,7 +221,13 @@ impl Converter {
     fn text(&mut self, raw: &str, acc: &mut Vec<Inline>, fmt: &Fmt) {
         let collapsed = collapse_space(raw);
         if !collapsed.is_empty() {
-            acc.push(Inline::Text(collapsed, fmt.clone()));
+            let mut fmt = fmt.clone();
+            // `~~~` is not a delimiter: text is either struck through or underlined.
+            if fmt.strike && fmt.underline {
+                fmt.underline = false;
+                self.result.record_loss(LossKind::Underline, 1, None);
+            }
+            acc.push(Inline::Text(collapsed, fmt));
         }
     }
 
@@ -241,6 +251,11 @@ impl Converter {
             self.page_break(sink, acc);
         }
         match name {
+            _ if self.in_heading && (name == "p" || is_container(name)) => {
+                acc.push(Inline::Break);
+                self.walk_children(node, sink, acc, &fmt);
+                acc.push(Inline::Break);
+            }
             "br" => {
                 if forced_break(&style, "page-break-before", "break-before") {
                     self.page_break(sink, acc);
@@ -323,9 +338,9 @@ impl Converter {
         };
         if let Some(url) = href
             .map(|h| h.trim().to_string())
-            .filter(|h| is_safe_href(h))
+            .filter(|h| !h.is_empty() && !is_unsafe_link(h))
         {
-            fmt.link = Some(url);
+            fmt.link = Some(with_scheme(&url));
         }
         // Links are underlined by nature; Google Docs and browsers add the decoration explicitly.
         if fmt.link.is_some() {
@@ -346,7 +361,9 @@ impl Converter {
     ) {
         self.flush(acc, sink);
         let mut inner = Vec::new();
+        let outer = std::mem::replace(&mut self.in_heading, true);
         self.walk_children(node, sink, &mut inner, fmt);
+        self.in_heading = outer;
         self.push_heading(level, inner, sink);
     }
 
@@ -365,7 +382,7 @@ impl Converter {
             .collect();
         let text = render_inline(&items, self.in_cell);
         if !text.is_empty() {
-            sink.push(Block::Heading(level, text));
+            sink.push(Block::Heading(level, escape_heading(&text)));
         }
     }
 
@@ -442,19 +459,19 @@ impl Converter {
         }
         let mut items = Vec::new();
         for child in children(node) {
-            match tag(&child) {
-                Some("li") => items.extend(self.list_item(&child, fmt)),
-                Some("ul" | "ol") => {
-                    // Nested list written as a child of the list: it belongs to the item before.
-                    let mut inner = Sink::default();
-                    self.walk(&child, &mut inner, &mut Vec::new(), fmt);
-                    let blocks = inner.finish();
-                    match items.last_mut() {
-                        Some(last) => last.blocks.extend(blocks),
-                        None => items.push(Item { task: None, blocks }),
-                    }
+            let name = tag(&child);
+            if name == Some("li") {
+                items.extend(self.list_item(&child, fmt));
+                continue;
+            }
+            let stray = self.stray_item(&child, fmt);
+            match items.last_mut() {
+                // Nested list written as a child of the list: it belongs to the item before.
+                Some(last) if matches!(name, Some("ul" | "ol")) => {
+                    last.blocks
+                        .extend(stray.into_iter().flat_map(|item| item.blocks));
                 }
-                _ => {}
+                _ => items.extend(stray),
             }
         }
         if !items.is_empty() {
@@ -470,25 +487,43 @@ impl Converter {
     /// Lists whose items declare their nesting level (`aria-level`, Google Docs): the items are
     /// placed by level, wherever the `ul`/`ol` elements sit.
     fn list_flat(&mut self, node: &Handle, ordered: bool, sink: &mut Sink, fmt: &Fmt) {
+        let mut level = 0;
         for child in children(node) {
-            match tag(&child) {
+            let item = match tag(&child) {
                 Some("li") => {
-                    let level = gdocs::aria_level(&child).unwrap_or(1) - 1;
-                    if let Some(item) = self.list_item(&child, fmt) {
-                        let spec = ListSpec {
-                            level,
-                            key: None,
-                            ordered,
-                            paren: false,
-                            start: list_start(node),
-                        };
-                        sink.push_item(spec, item);
-                    }
+                    level = gdocs::aria_level(&child).unwrap_or(1) - 1;
+                    self.list_item(&child, fmt)
                 }
-                Some(inner @ ("ul" | "ol")) => self.list_flat(&child, inner == "ol", sink, fmt),
-                _ => {}
+                Some(inner @ ("ul" | "ol")) if self.depth < MAX_DEPTH => {
+                    self.depth += 1;
+                    self.list_flat(&child, inner == "ol", sink, fmt);
+                    self.depth -= 1;
+                    None
+                }
+                _ => self.stray_item(&child, fmt),
+            };
+            if let Some(item) = item {
+                let spec = ListSpec {
+                    level,
+                    key: None,
+                    ordered,
+                    paren: false,
+                    start: list_start(node),
+                };
+                sink.push_item(spec, item);
             }
         }
+    }
+
+    /// Content of a list that is not in an `<li>`, as an item of its own; `None` when it is
+    /// empty.
+    fn stray_item(&mut self, node: &Handle, fmt: &Fmt) -> Option<Item> {
+        let mut inner = Sink::default();
+        let mut acc = Vec::new();
+        self.walk(node, &mut inner, &mut acc, fmt);
+        self.flush(&mut acc, &mut inner);
+        let blocks = inner.finish();
+        (!blocks.is_empty()).then_some(Item { task: None, blocks })
     }
 
     /// One list item; `None` for items without content.
@@ -510,12 +545,11 @@ impl Converter {
 
     fn code_block(&mut self, node: &Handle, sink: &mut Sink, acc: &mut Vec<Inline>) {
         self.flush(acc, sink);
-        let text = pre_text(node);
-        let text = text.trim_end_matches('\n');
+        let text = extract_code(node).into_text();
         if !text.trim().is_empty() {
             sink.push(Block::Code {
                 lang: code_language(node),
-                text: text.to_string(),
+                text,
             });
         }
     }
@@ -536,6 +570,12 @@ impl Converter {
 
     fn table(&mut self, node: &Handle, sink: &mut Sink, acc: &mut Vec<Inline>, fmt: &Fmt) {
         self.flush(acc, sink);
+        for child in children(node) {
+            if tag(&child) == Some("caption") {
+                self.walk_children(&child, sink, acc, fmt);
+                self.flush(acc, sink);
+            }
+        }
         let rows: Vec<Vec<Handle>> = table_rows(node)
             .iter()
             .map(row_cells)
@@ -556,10 +596,18 @@ impl Converter {
         // Rows still covered by a `rowspan` from above, per column.
         let mut covered: Vec<usize> = Vec::new();
         let mut merged = 0;
+        let mut cells_built = 0;
         for cells in &rows {
+            // `fit_table` cuts what is beyond the limits; spans must not multiply it before that.
+            if cells_built > MAX_CELLS {
+                break;
+            }
             let mut line: Vec<String> = Vec::new();
             let mut column = fill_covered(&mut line, &mut covered, 0);
             for cell in cells {
+                if line.len() > MAX_COLUMNS {
+                    break;
+                }
                 let style = Style::of(cell);
                 let colspan = span(cell, "colspan");
                 let rowspan = span(cell, "rowspan");
@@ -579,6 +627,7 @@ impl Converter {
                 covered[column..column + colspan].fill(rowspan - 1);
                 column = fill_covered(&mut line, &mut covered, column + colspan);
             }
+            cells_built += line.len();
             grid.push(line);
         }
         self.result.record_loss(LossKind::MergedCells, merged, None);
@@ -619,7 +668,7 @@ impl Converter {
             match block {
                 Block::Heading(_, text) | Block::Paragraph(text) => parts.push(text.clone()),
                 Block::Code { text, .. } => {
-                    parts.push(code_span(&text.replace('\n', " ").replace('|', "\\|")));
+                    parts.push(code_span(&escape_pipes(&text.replace('\n', " "))));
                 }
                 Block::Quote(inner) => self.flatten(inner, parts),
                 Block::List(list) => {
@@ -652,9 +701,10 @@ impl Converter {
             (Some(w), None) => format!("|{w}"),
             _ => String::new(),
         };
+        // An unescaped `|300` at the end of the alt text would be read as the width.
         let markdown = format!(
             "![{}{size}]({})",
-            escape_inline(alt.trim(), false),
+            escape_inline(alt.trim(), true),
             destination(&dest)
         );
         acc.push(Inline::Image {
@@ -674,7 +724,7 @@ impl Converter {
             return self.data_image(data);
         }
         if !is_external_url(src) {
-            return Some(src.to_string());
+            return Some(with_scheme(src));
         }
         let lower = src.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -820,18 +870,22 @@ fn is_monospace(family: &str) -> bool {
         || MONOSPACE.iter().any(|m| first.contains(*m))
 }
 
-/// Links that cannot be followed or that would run script are dropped.
-fn is_safe_href(href: &str) -> bool {
-    let lower = href.to_ascii_lowercase();
-    !lower.is_empty() && !lower.starts_with("javascript:") && !lower.starts_with("vbscript:")
+/// `//host/path` takes its scheme from the page; on its own Windows reads it as a file share.
+fn with_scheme(url: &str) -> String {
+    if url.replace('\\', "/").starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_string()
+    }
 }
 
-/// Collapses runs of whitespace (including no-break spaces) to one space.
+/// Collapses runs of HTML white space and no-break spaces to one space. Other Unicode spaces,
+/// such as the ideographic space, are text.
 fn collapse_space(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
     for c in text.chars() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() || c == '\u{a0}' {
             space = true;
         } else {
             if space {
@@ -880,25 +934,6 @@ fn find_checkbox(node: &Handle, depth: usize) -> Option<bool> {
         };
     }
     None
-}
-
-/// Text of a `<pre>`: verbatim, `<br>` as newline.
-fn pre_text(node: &Handle) -> String {
-    let mut out = String::new();
-    let mut stack = children(node);
-    stack.reverse();
-    while let Some(current) = stack.pop() {
-        if let Some(text) = text_of(&current) {
-            out.push_str(&text);
-            continue;
-        }
-        match tag(&current) {
-            Some("br") => out.push('\n'),
-            Some("script" | "style") | None => {}
-            Some(_) => stack.extend(children(&current).into_iter().rev()),
-        }
-    }
-    out.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Language from `language-x` / `lang-x` / `highlight-source-x` classes on the `<pre>` or its
@@ -1096,9 +1131,12 @@ fn code_walk(node: &Handle, mono: bool, pre: bool, depth: usize, code: &mut Code
         Some(family) => is_monospace(family),
         None => mono || matches!(name, "pre" | "code" | "tt" | "kbd" | "samp"),
     };
-    let pre = style
-        .get("white-space")
-        .map_or(pre || name == "pre", |w| w.starts_with("pre"));
+    let pre = match style.get("white-space") {
+        Some("normal" | "nowrap") => false,
+        Some("break-spaces") => true,
+        Some(value) if value.starts_with("pre") => true,
+        _ => pre || name == "pre",
+    };
     let block = matches!(name, "div" | "p" | "pre");
     if block {
         code.block_edge();
@@ -1247,7 +1285,7 @@ mod tests {
             ),
             (
                 "<ul>text<li>a</li><p>x</p></ul><ul><ul><li>n</li></ul></ul>",
-                "- a\n\n* - n\n",
+                "- text\n- a\n- x\n\n* - n\n",
             ),
             (
                 "<pre><code class=\"language-Rust\">fn main() {\n    println!(\"x\");\n}\n</code></pre>\
@@ -1277,7 +1315,7 @@ mod tests {
                  <span>One</span></p></li><ul><li aria-level=\"2\"><p><span style=\"background-color:#ffff00\">Two</span>\
                  </p></li></ul><li aria-level=\"1\"><p><span>Three</span></p></li></ul>\
                  <ol><li aria-level=\"2\"><p>flat</p></li></ol><ul><li aria-level=\"1\"></li>junk</ul></b>",
-                "- One\n  - ==Two==\n- Three\n  1. flat\n",
+                "- One\n  - ==Two==\n- Three\n  1. flat\n- junk\n",
             ),
             (
                 "<p class=MsoTitle>Doc <b>title</b></p><p class=MsoHeading2>Sub</p>\
@@ -1315,6 +1353,155 @@ mod tests {
         let losses: Vec<(LossKind, usize)> =
             result.losses.iter().map(|l| (l.kind, l.count)).collect();
         assert_eq!(losses, [(LossKind::CorruptParts, 1)]);
+    }
+
+    #[test]
+    fn spans_do_not_multiply_a_table_beyond_the_limits() {
+        // The rows after the first `MAX_CELLS` cells are cut unread, so their merged cells are
+        // not counted.
+        let row = format!("<tr><td colspan={MAX_SPAN}>x</td></tr>");
+        let read = MAX_CELLS / MAX_SPAN + 1;
+        let result = html_to_markdown(&format!("<table>{}</table>", row.repeat(2 * read)), "");
+        assert_eq!(result.markdown.lines().count(), read);
+        let losses = |result: &ImportResult| -> Vec<(LossKind, usize)> {
+            result.losses.iter().map(|l| (l.kind, l.count)).collect()
+        };
+        assert_eq!(
+            losses(&result),
+            [(LossKind::MergedCells, read), (LossKind::CorruptParts, 1)]
+        );
+        let cells = MAX_COLUMNS / MAX_SPAN + 1;
+        let row = format!("<td colspan={MAX_SPAN}>x</td>").repeat(2 * cells);
+        let result = html_to_markdown(&format!("<table><tr>{row}</tr></table>"), "");
+        assert_eq!(
+            losses(&result),
+            [(LossKind::MergedCells, cells), (LossKind::CorruptParts, 1)]
+        );
+    }
+
+    #[test]
+    fn a_table_caption_becomes_the_paragraph_before_the_table() {
+        assert_eq!(
+            md("<table><caption>Sales <b>2024</b></caption><tr><td>a</td><td>b</td></tr></table>"),
+            "Sales **2024**\n\n| a | b |\n|---|---|\n"
+        );
+    }
+
+    #[test]
+    fn a_pipe_in_a_cell_never_ends_it() {
+        use ssw_core::markdown::ast::BlockKind;
+        let html = "<table><tr><td><img src=\"i.png\" alt=\"a|b\" width=\"30\"></td>\
+                    <td><a href=\"https://x.org/?q=a|b\">c</a></td><td><pre>x\\|y</pre></td></tr></table><p>after</p>";
+        let markdown = md(html);
+        assert_eq!(
+            markdown.lines().next(),
+            Some(r"| ![a\\|b\|30](i.png) | [c](https://x.org/?q=a%7Cb) | `x\\|y` |")
+        );
+        let document = ssw_core::markdown::parse_document(&markdown);
+        let tables: Vec<bool> = document
+            .blocks
+            .iter()
+            .map(|block| matches!(block.kind, BlockKind::Table { .. }))
+            .collect();
+        assert_eq!(tables, [true, false], "the table, then the paragraph");
+        // outside a cell a number after a pipe of the alt text is not a width either
+        assert_eq!(
+            md("<p><img src=\"i.png\" alt=\"a|30\"></p>"),
+            "![a\\|30](i.png)\n"
+        );
+    }
+
+    #[test]
+    fn a_heading_stays_one_line_whatever_its_markup() {
+        let table = [
+            ("<h2><div>Title</div></h2>", "## Title\n"),
+            (
+                "<h2>1<div><p>Two</p> <div>c</div></div>d</h2>",
+                "## 1 Two c d\n",
+            ),
+            // `# C #` would lose its last character to the closing sequence
+            ("<h1>C #</h1>", "# C \\#\n"),
+        ];
+        for (html, expected) in table {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn lists_nested_beyond_the_depth_limit_keep_their_text() {
+        let depth = 10_000;
+        let html = format!(
+            "<ul><li aria-level=1>a</li>{}deep{}</ul>",
+            "<ul>".repeat(depth),
+            "</ul>".repeat(depth)
+        );
+        assert_eq!(md(&html), "- a\n- deep\n");
+    }
+
+    #[test]
+    fn scheme_relative_addresses_become_web_addresses() {
+        let table = [
+            (
+                "<p><a href=\"//x.org/a\">a</a> <img src=\"//x.org/i.png\"></p>",
+                "[a](https://x.org/a) ![](https://x.org/i.png)\n",
+            ),
+            // `\\host\x` would open a file share
+            (
+                "<img src=\"\\\\host\\i.png\">",
+                "![](https:%5C%5Chost%5Ci.png)\n",
+            ),
+            ("<a href=\"data:text/html,x\">t</a>", "t\n"),
+            (
+                "<a href=\"java&#10;script:x()\">t</a><a href=\"\">u</a>",
+                "tu\n",
+            ),
+        ];
+        for (html, expected) in table {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn struck_through_text_drops_its_underline() {
+        let html = "<p><u><s>x</s></u></p>";
+        assert_eq!(md(html), "~~x~~\n");
+        assert_eq!(kinds(html), [(LossKind::Underline, 1)]);
+    }
+
+    #[test]
+    fn only_html_white_space_collapses() {
+        let table = [
+            (
+                "<p>\u{6771}\u{3000}\u{4eac}</p>",
+                "\u{6771}\u{3000}\u{4eac}\n",
+            ),
+            // white space next to a delimiter keeps it from opening or closing
+            (
+                "<p><b>\u{6771}\u{3000}</b>x<b>\u{3000}</b></p>",
+                "**\u{6771}**\u{3000}x\u{3000}\n",
+            ),
+        ];
+        for (html, expected) in table {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn blocks_inside_pre_are_lines() {
+        let table = [
+            ("<pre><div>a</div><div>b</div></pre>", "```\na\nb\n```\n"),
+            (
+                "<pre style=\"white-space: break-spaces\">a\n b</pre>",
+                "```\na\n b\n```\n",
+            ),
+            (
+                "<pre style=\"white-space: inherit\">a\n b</pre>",
+                "```\na\n b\n```\n",
+            ),
+        ];
+        for (html, expected) in table {
+            assert_eq!(md(html), expected, "{html}");
+        }
     }
 
     #[test]
@@ -1596,15 +1783,6 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_monospace(family), expected, "{family}");
-        }
-        for (href, expected) in [
-            ("https://x.org", true),
-            ("#a", true),
-            ("JavaScript:x()", false),
-            ("vbscript:x", false),
-            ("", false),
-        ] {
-            assert_eq!(is_safe_href(href), expected, "{href}");
         }
         assert_eq!(collapse_space("  a \n\t b\u{a0}\u{a0}c  "), " a b c ");
         assert_eq!(collapse_space(""), "");

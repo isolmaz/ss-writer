@@ -6,29 +6,33 @@
 //!   path without extension, then the name as a trailing part of a path (with and without
 //!   extension; a bare file stem matches anywhere). The shortest path wins, ties go to the
 //!   alphabetically first. Comparison is case-insensitive and ordinal like NTFS
-//!   (`CompareStringOrdinal`): characters are compared after Unicode simple uppercasing, so
-//!   `ı` equals `I` but `İ` is not `i`.
+//!   (`CompareStringOrdinal`): a letter equals its own uppercase only, so `i` equals `I`, and `ı`
+//!   and `İ` equal neither.
 //! * [`resolve_relative`] resolves Markdown link paths (percent-decoded, `./`, `../`) against the
 //!   containing document and refuses anything that leaves the workspace.
-//! * [`rename_edits`] rewrites the links that point at a renamed or moved file; [`backlinks`]
-//!   lists the links pointing at a file; [`complete_wikilink`] and [`complete_heading`] provide
-//!   the `[[` / `[[#` completion lists.
+//! * [`rename_edits`] rewrites the links that point at renamed or moved files ([`Moves`]);
+//!   [`backlinks`] lists the links pointing at a file; [`complete_wikilink`] and
+//!   [`complete_heading`] provide the `[[` / `[[#` completion lists.
 //! * [`is_inside_root`] is the lexical check behind "paths are canonicalized and rejected if they
 //!   escape the root" for absolute Windows paths; [`wikilink_new_file`] maps a missing wikilink
 //!   target to the workspace-relative path to create.
+//! * [`readable_file`] is the rule for files the app reads because a document names them: never
+//!   from a foreign network share.
 //!
 //! Everything here is lexical: no function touches the file system (symbolic links and junctions
 //! are the caller's concern).
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::edit::Edit;
 use crate::fuzzy::FuzzyMatcher;
 use crate::markdown::ast::{BlockKind, Document, ImageKind, InlineKind, LinkKind, iter_inlines};
-use crate::search::{fold_char, simple_upper};
+use crate::markdown::unescape_markdown;
+use crate::search::{fold_char, simple_lower, simple_upper};
 use crate::text::TextRange;
 use crate::toc::{Toc, slugify};
 
@@ -47,17 +51,68 @@ pub enum PathError {
 
 // ------------------------------------------------------------------------ ordinal comparison
 
-/// `CompareStringOrdinal(…, ignoreCase = TRUE) == CSTR_EQUAL`: equal after Unicode simple
-/// uppercasing of every character.
-pub fn eq_ordinal_ignore_case(a: &str, b: &str) -> bool {
-    a.chars().map(simple_upper).eq(b.chars().map(simple_upper))
+/// Uppercase of `c` in the case table of Windows: only a letter that is the lowercase of its
+/// uppercase has one. `ı`, `ſ`, `ς` and `µ` share the uppercase of another letter and stay as they
+/// are, so `ısı.md` and `isi.md` are two files.
+pub fn ordinal_upper(c: char) -> char {
+    match c {
+        // Greek letters with an iota subscript: their uppercase in Unicode is two letters, in
+        // Windows it is the one letter of the title case.
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            char::from_u32(c as u32 + 8).unwrap_or(c)
+        }
+        '\u{1fb3}' | '\u{1fc3}' | '\u{1ff3}' => char::from_u32(c as u32 + 9).unwrap_or(c),
+        // The table of Windows has the letters of Unicode 5.1 and none behind U+FFFF. In these
+        // ranges only later versions of Unicode pair letters.
+        '\u{19b}'
+        | '\u{23f}'..='\u{240}'
+        | '\u{252}'
+        | '\u{25c}'
+        | '\u{261}'
+        | '\u{264}'..='\u{266}'
+        | '\u{26a}'
+        | '\u{26c}'
+        | '\u{282}'
+        | '\u{287}'
+        | '\u{29d}'..='\u{29e}'
+        | '\u{3f3}'
+        | '\u{525}'..='\u{560}'
+        | '\u{10d0}'..='\u{1d78}'
+        | '\u{1d8e}'
+        | '\u{2c5f}'
+        | '\u{2cec}'..='\u{2cff}'
+        | '\u{2d26}'..='\u{2d2f}'
+        | '\u{a661}'
+        | '\u{a699}'..='\u{a69b}'
+        | '\u{a791}'..='\u{ff40}'
+        | '\u{10000}'.. => c,
+        _ => {
+            let upper = simple_upper(c);
+            if simple_lower(upper) == c { upper } else { c }
+        }
+    }
 }
 
-/// Ordering of `CompareStringOrdinal(…, ignoreCase = TRUE)`: UTF-16 code units of the simply
-/// uppercased strings.
+/// `CompareStringOrdinal(…, ignoreCase = TRUE) == CSTR_EQUAL`: equal after uppercasing every
+/// character on its own.
+pub fn eq_ordinal_ignore_case(a: &str, b: &str) -> bool {
+    a.chars()
+        .map(ordinal_upper)
+        .eq(b.chars().map(ordinal_upper))
+}
+
+/// `text` uppercased as Windows compares it: two texts have the same key exactly when
+/// [`eq_ordinal_ignore_case`] calls them equal.
+pub fn ordinal_key(text: &str) -> String {
+    text.chars().map(ordinal_upper).collect()
+}
+
+/// Ordering of `CompareStringOrdinal(…, ignoreCase = TRUE)`: UTF-16 code units of the uppercased
+/// strings.
 pub fn cmp_ordinal_ignore_case(a: &str, b: &str) -> Ordering {
-    let upper = |s: &str| s.chars().map(simple_upper).collect::<String>();
-    upper(a).encode_utf16().cmp(upper(b).encode_utf16())
+    ordinal_key(a)
+        .encode_utf16()
+        .cmp(ordinal_key(b).encode_utf16())
 }
 
 // ----------------------------------------------------------------------------- paths
@@ -176,7 +231,13 @@ fn is_device_name(stem: &str) -> bool {
         || upper
             .strip_prefix("COM")
             .or_else(|| upper.strip_prefix("LPT"))
-            .is_some_and(|digit| matches!(digit.as_bytes(), [b'0'..=b'9']))
+            .is_some_and(|port| {
+                let mut digits = port.chars();
+                matches!(
+                    (digits.next(), digits.next()),
+                    (Some('1'..='9' | '¹' | '²' | '³'), None)
+                )
+            })
 }
 
 fn same_file(a: &RelPath, b: &RelPath) -> bool {
@@ -390,13 +451,24 @@ pub fn extract_links(doc: &Document) -> Vec<LinkRef> {
 /// path without extension (a bare file stem matches in any folder). Within a tier the shortest
 /// path wins, then the alphabetically first (ordinal, ignoring case).
 pub fn resolve_wikilink<'a>(files: &'a [RelPath], name: &str) -> Option<&'a RelPath> {
-    let name = name.trim().replace('\\', "/");
+    let name = wiki_name(name);
     if name.is_empty() {
         return None;
     }
+    best_match(files, &name)
+}
+
+/// `name` as [`wiki_tier`] compares it: trimmed, with `/` between the segments.
+fn wiki_name(name: &str) -> String {
+    name.trim().replace('\\', "/")
+}
+
+/// The file of `files` that `name` (see [`wiki_name`]) addresses best, by the ranking of
+/// [`resolve_wikilink`].
+fn best_match<'a>(files: impl IntoIterator<Item = &'a RelPath>, name: &str) -> Option<&'a RelPath> {
     files
-        .iter()
-        .filter_map(|file| wiki_tier(file, &name).map(|tier| (tier, file)))
+        .into_iter()
+        .filter_map(|file| wiki_tier(file, name).map(|tier| (tier, file)))
         .min_by(|(tier_a, a), (tier_b, b)| {
             tier_a
                 .cmp(tier_b)
@@ -405,6 +477,47 @@ pub fn resolve_wikilink<'a>(files: &'a [RelPath], name: &str) -> Option<&'a RelP
                 .then_with(|| a.as_str().cmp(b.as_str()))
         })
         .map(|(_, file)| file)
+}
+
+/// Whether `[[name]]` resolves to `target` within `files`.
+fn wikilink_points_at(files: &[RelPath], name: &str, target: &RelPath) -> bool {
+    // Most links name another file: that takes one comparison instead of one per file.
+    wiki_tier(target, &wiki_name(name)).is_some()
+        && resolve_wikilink(files, name).is_some_and(|f| same_file(f, target))
+}
+
+/// The files of a workspace by name: resolving a wikilink looks only at the files that have its
+/// last segment as their name, not at every file.
+#[derive(Debug)]
+struct WikiFiles<'a> {
+    /// By [`ordinal_key`] of the file name, with and without its extension.
+    by_name: HashMap<String, Vec<&'a RelPath>>,
+}
+
+impl<'a> WikiFiles<'a> {
+    fn new(files: impl IntoIterator<Item = &'a RelPath>) -> Self {
+        let mut by_name: HashMap<String, Vec<&'a RelPath>> = HashMap::new();
+        for file in files {
+            let extension_len = file.extension().map_or(0, |ext| ext.len() + 1);
+            if extension_len > 0 {
+                let stem = &file.file_name()[..file.file_name().len() - extension_len];
+                by_name.entry(ordinal_key(stem)).or_default().push(file);
+            }
+            by_name
+                .entry(ordinal_key(file.file_name()))
+                .or_default()
+                .push(file);
+        }
+        Self { by_name }
+    }
+
+    /// [`resolve_wikilink`] over these files.
+    fn resolve(&self, name: &str) -> Option<&'a RelPath> {
+        let name = wiki_name(name);
+        let last = name.rsplit('/').next().unwrap_or_default();
+        let named = self.by_name.get(&ordinal_key(last))?;
+        best_match(named.iter().copied(), &name)
+    }
 }
 
 /// How well `name` addresses `file`; lower is better, `None` when it does not.
@@ -429,7 +542,7 @@ fn ends_with_segments(path: &str, name: &str) -> bool {
     let mut tail = path.chars().rev();
     for expected in name.chars().rev() {
         match tail.next() {
-            Some(c) if simple_upper(c) == simple_upper(expected) => {}
+            Some(c) if ordinal_upper(c) == ordinal_upper(expected) => {}
             _ => return false,
         }
     }
@@ -437,25 +550,34 @@ fn ends_with_segments(path: &str, name: &str) -> bool {
 }
 
 /// Index of the heading `wanted` (a `[[note#heading]]` fragment or `#anchor`) in `toc`: first
-/// by title (ignoring case and the Turkish `i` variants, whitespace collapsed), then by anchor.
+/// by title (ignoring case and the Turkish `i` variants, whitespace collapsed), then by the title
+/// as it is written in a wikilink, then by anchor.
 pub fn find_heading(toc: &Toc, wanted: &str) -> Option<usize> {
-    let key = |text: &str| -> Vec<char> {
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .map(fold_char)
-            .collect()
-    };
+    let key = |text: &str| -> Vec<char> { collapse_spaces(text).chars().map(fold_char).collect() };
     let wanted_key = key(wanted);
-    let by_title = toc
-        .entries()
+    let entries = toc.entries();
+    entries
         .iter()
-        .position(|e| key(&e.title) == wanted_key);
-    by_title.or_else(|| {
-        let slug = slugify(wanted.trim());
-        toc.entries().iter().position(|e| e.slug == slug)
-    })
+        .position(|e| key(&e.title) == wanted_key)
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|e| key(&wikilink_heading(&e.title)) == wanted_key)
+        })
+        .or_else(|| {
+            let slug = slugify(wanted.trim());
+            entries.iter().position(|e| e.slug == slug)
+        })
+}
+
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `title` for use behind the `#` of a wikilink: the characters that would break the link are
+/// spaces.
+fn wikilink_heading(title: &str) -> String {
+    collapse_spaces(&title.replace(['#', '|', '[', ']'], " "))
 }
 
 /// The workspace-relative path to create for a wikilink to a missing note: `name` parsed as
@@ -502,9 +624,44 @@ fn sites(doc: &Document) -> Vec<Site> {
     sites
 }
 
+/// The files of a workspace that are renamed or moved together, as when their folder is.
+#[derive(Debug)]
+pub struct Moves<'a> {
+    /// The new path of every moved file, by the [`ordinal_key`] of its old one.
+    new_paths: HashMap<String, &'a RelPath>,
+    before: WikiFiles<'a>,
+    after: WikiFiles<'a>,
+}
+
+impl<'a> Moves<'a> {
+    /// `files` is the workspace file list *before* the change; it decides which files a wikilink
+    /// resolved to. `moves` pairs the old path of every moved file with its new one.
+    pub fn new(
+        files: &'a [RelPath],
+        moves: impl IntoIterator<Item = (&'a RelPath, &'a RelPath)>,
+    ) -> Self {
+        let new_paths: HashMap<String, &'a RelPath> = moves
+            .into_iter()
+            .map(|(old, new)| (ordinal_key(old.as_str()), new))
+            .collect();
+        let staying = files
+            .iter()
+            .filter(|file| !new_paths.contains_key(&ordinal_key(file.as_str())));
+        let after = WikiFiles::new(staying.chain(new_paths.values().copied()));
+        Self {
+            new_paths,
+            before: WikiFiles::new(files),
+            after,
+        }
+    }
+
+    fn new_path(&self, old: &RelPath) -> Option<&'a RelPath> {
+        self.new_paths.get(&ordinal_key(old.as_str())).copied()
+    }
+}
+
 /// Edits (sorted, disjoint, against `text`) that make the links of the document `doc_path`
-/// follow the rename or move of `old_path` to `new_path`. `files` is the workspace file list
-/// *before* the change; it decides which files a wikilink resolved to.
+/// follow `moves`, in one pass over the links whatever the number of moved files.
 ///
 /// * Wikilinks keep their alias and heading. The name keeps its style: with or without
 ///   extension, and at least as many folder segments as before; it is lengthened only as far as
@@ -517,39 +674,23 @@ pub fn rename_edits(
     text: &str,
     doc: &Document,
     doc_path: &RelPath,
-    files: &[RelPath],
-    old_path: &RelPath,
-    new_path: &RelPath,
+    moves: &Moves<'_>,
 ) -> Vec<Edit> {
-    let mut files_after: Vec<RelPath> = files
-        .iter()
-        .map(|f| {
-            if same_file(f, old_path) {
-                new_path.clone()
-            } else {
-                f.clone()
-            }
-        })
-        .collect();
-    if !files_after.contains(new_path) {
-        files_after.push(new_path.clone());
-    }
     let mut edits = Vec::new();
     for site in sites(doc) {
         let edit = match &site.target {
-            LinkTarget::Wiki { name, .. } if !name.is_empty() => {
-                let points_at_old =
-                    resolve_wikilink(files, name).is_some_and(|f| same_file(f, old_path));
-                points_at_old
-                    .then(|| renamed_wikilink(name, old_path, new_path, &files_after))
-                    .filter(|renamed| renamed != name)
-                    .map(|renamed| Edit::replace(trimmed_range(text, site.dest_range), renamed))
-            }
-            LinkTarget::File { path, .. } if !path.is_empty() => resolve_relative(doc_path, path)
+            LinkTarget::Wiki { name, .. } => moves
+                .before
+                .resolve(name)
+                .and_then(|old| Some((old, moves.new_path(old)?)))
+                .map(|(old, new)| renamed_wikilink(name, old, new, &moves.after))
+                .filter(|renamed| renamed != name)
+                .map(|renamed| Edit::replace(trimmed_range(text, site.dest_range), renamed)),
+            LinkTarget::File { path, .. } => resolve_relative(doc_path, path)
                 .ok()
-                .filter(|resolved| same_file(resolved, old_path))
-                .and_then(|_| renamed_file_destination(text, site.dest_range, doc_path, new_path)),
-            _ => None,
+                .and_then(|old| moves.new_path(&old))
+                .and_then(|new| renamed_file_destination(text, site.dest_range, doc_path, new)),
+            LinkTarget::External(_) => None,
         };
         edits.extend(edit);
     }
@@ -565,17 +706,17 @@ fn trimmed_range(text: &str, range: TextRange) -> TextRange {
 }
 
 /// The wikilink name for `new` that replaces `name`, which resolved to `old`.
-fn renamed_wikilink(name: &str, old: &RelPath, new: &RelPath, files_after: &[RelPath]) -> String {
+fn renamed_wikilink(name: &str, old: &RelPath, new: &RelPath, after: &WikiFiles<'_>) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let with_extension = eq_ordinal_ignore_case(last, old.file_name());
     let segments = name.split(['/', '\\']).filter(|s| !s.is_empty()).count();
-    shortest_name(files_after, new, with_extension, segments)
+    shortest_name(|name| after.resolve(name), new, with_extension, segments)
 }
 
-/// The shortest `[[name]]` that resolves to `path` within `files` (which contains it), using
-/// at least `min_segments` trailing segments of the path.
-fn shortest_name(
-    files: &[RelPath],
+/// The shortest `[[name]]` that `resolve` maps to `path`, using at least `min_segments` trailing
+/// segments of the path.
+fn shortest_name<'a>(
+    resolve: impl Fn(&str) -> Option<&'a RelPath>,
     path: &RelPath,
     with_extension: bool,
     min_segments: usize,
@@ -591,7 +732,7 @@ fn shortest_name(
     };
     for count in min_segments.clamp(1, segments.len())..segments.len() {
         let candidate = name_of(count);
-        if resolve_wikilink(files, &candidate) == Some(path) {
+        if resolve(&candidate) == Some(path) {
             return candidate;
         }
     }
@@ -607,7 +748,18 @@ fn renamed_file_destination(
     new_path: &RelPath,
 ) -> Option<Edit> {
     let raw = range.get(text).unwrap_or("");
-    let path_len = raw.find('#').unwrap_or(raw.len());
+    // The fragment starts at the first `#` of what the parser reads. In the source a `#` can also
+    // be part of a character reference (`&#32;`), and the one looked for can be written as a
+    // reference (`&#35;`) or behind a backslash.
+    let read = unescape_markdown(raw);
+    let (path, fragment) = read.split_at(read.find('#').unwrap_or(read.len()));
+    let path_len = raw
+        .match_indices(['#', '&', '\\'])
+        .map(|(at, _)| at)
+        .find(|&at| {
+            unescape_markdown(&raw[..at]) == path && unescape_markdown(&raw[at..]) == fragment
+        })
+        .unwrap_or(raw.len());
     let angle = text[..range.start].ends_with('<');
     let mut relative = relative_path(doc_path.parent_dir(), new_path);
     if raw.starts_with("./") && !relative.starts_with("../") {
@@ -645,9 +797,7 @@ pub fn backlinks(target: &RelPath, files: &[RelPath], docs: &[DocLinks<'_>]) -> 
     for doc in docs.iter().filter(|d| !same_file(d.path, target)) {
         for link in doc.links {
             let points_at_target = match &link.target {
-                LinkTarget::Wiki { name, .. } => {
-                    resolve_wikilink(files, name).is_some_and(|f| same_file(f, target))
-                }
+                LinkTarget::Wiki { name, .. } => wikilink_points_at(files, name, target),
                 LinkTarget::File { path, .. } => resolve_relative(doc.path, path)
                     .is_ok_and(|resolved| same_file(&resolved, target)),
                 LinkTarget::External(_) => false,
@@ -707,7 +857,7 @@ pub fn complete_wikilink(
             let file = documents[ranked.index];
             Completion {
                 file,
-                insert: shortest_name(files, &files[file], false, 1),
+                insert: shortest_name(|name| resolve_wikilink(files, name), &files[file], false, 1),
                 score: ranked.score,
                 indices: ranked.indices,
             }
@@ -740,14 +890,11 @@ pub fn complete_heading(
     matcher
         .rank_texts(query, &titles, limit)
         .into_iter()
-        .map(|ranked| {
-            let title = titles[ranked.index].replace(['#', '|', '[', ']'], " ");
-            HeadingCompletion {
-                heading: ranked.index,
-                insert: title.split_whitespace().collect::<Vec<_>>().join(" "),
-                score: ranked.score,
-                indices: ranked.indices,
-            }
+        .map(|ranked| HeadingCompletion {
+            heading: ranked.index,
+            insert: wikilink_heading(titles[ranked.index]),
+            score: ranked.score,
+            indices: ranked.indices,
         })
         .collect()
 }
@@ -760,7 +907,7 @@ enum Prefix {
     Relative,
     /// Upper-case drive letter.
     Drive(char),
-    /// Simply uppercased server and share.
+    /// Uppercased server and share.
     Unc {
         server: String,
         share: String,
@@ -777,15 +924,27 @@ struct WinPath {
 /// relative `a\b`; `/` is accepted for `\`). `None` for drive-relative (`C:a`), rooted without
 /// a drive (`\a`), device-namespace (`\\.\`) and malformed paths.
 fn parse_win_path(path: &str) -> Option<WinPath> {
-    if path.is_empty() {
-        return None;
-    }
     let norm = path.replace('/', "\\");
-    if norm.starts_with(r"\\.\") {
+    let (prefix, body) = split_prefix(&norm)?;
+    let mut segments = Vec::new();
+    for segment in body.split('\\') {
+        match segment {
+            "" | "." => {}
+            ".." => segments.push("..".to_owned()),
+            name if segment_is_valid(name) => segments.push(name.to_owned()),
+            _ => return None,
+        }
+    }
+    Some(WinPath { prefix, segments })
+}
+
+/// Where `path`, written with `\` only, lives, and the rest of it; `None` for the paths
+/// [`parse_win_path`] refuses by their start.
+fn split_prefix(path: &str) -> Option<(Prefix, &str)> {
+    if path.is_empty() || path.starts_with(r"\\.\") {
         return None;
     }
-    let upper = |s: &str| s.chars().map(simple_upper).collect::<String>();
-    let mut rest = norm.as_str();
+    let mut rest = path;
     let verbatim = rest.starts_with(r"\\?\");
     if verbatim {
         rest = &rest[4..];
@@ -807,8 +966,8 @@ fn parse_win_path(path: &str) -> Option<WinPath> {
             .filter(|s| !s.is_empty() && *s != "." && *s != "..")?;
         (
             Prefix::Unc {
-                server: upper(server),
-                share: upper(share),
+                server: ordinal_key(server),
+                share: ordinal_key(share),
             },
             parts.next().unwrap_or(""),
         )
@@ -824,16 +983,32 @@ fn parse_win_path(path: &str) -> Option<WinPath> {
             _ => (Prefix::Relative, rest),
         }
     };
-    let mut segments = Vec::new();
-    for segment in body.split('\\') {
-        match segment {
-            "" | "." => {}
-            ".." => segments.push("..".to_owned()),
-            name if segment_is_valid(name) => segments.push(name.to_owned()),
-            _ => return None,
-        }
-    }
-    Some(WinPath { prefix, segments })
+    Some((prefix, body))
+}
+
+/// The file that the text of a document in `folder` names with `name` (a picture, a file to
+/// export along), when the app may read it without being asked. Connecting to a share signs in
+/// there with the account of the user, so a document reaches files on drives and on the share it
+/// lies on itself, and on no other one. `folder` is empty for a document without a file: only an
+/// absolute `name` is a file then.
+///
+/// Device paths (`\\.\`, `\\?\GLOBALROOT`) are refused, and so is an extended path (`\\?\`) with a
+/// `/` or `..`: Windows resolves `//?/C:/../UNC/server/share` to a share.
+pub fn readable_file(folder: &Path, name: &str) -> Option<PathBuf> {
+    let file = folder.join(name);
+    let backslashed = |path: &Path| path.to_string_lossy().replace('/', "\\");
+    let path = backslashed(&file);
+    let resolved_by_windows = path.starts_with(r"\\?\")
+        && (file.to_string_lossy().contains('/') || path.split('\\').any(|part| part == ".."));
+    let allowed = !resolved_by_windows
+        && match split_prefix(&path) {
+            Some((Prefix::Drive(_), _)) => true,
+            Some((share @ Prefix::Unc { .. }, _)) => {
+                split_prefix(&backslashed(folder)).is_some_and(|(own, _)| own == share)
+            }
+            _ => false,
+        };
+    allowed.then_some(file)
 }
 
 /// Appends `segments` to `stack`, resolving `..`; `false` when a `..` would pop below `floor`
@@ -915,9 +1090,19 @@ mod tests {
 
     /// Applies the rename edits of `text` (a document at `doc`) and returns the new text.
     fn renamed(text: &str, doc: &str, files: &[&str], old: &str, new: &str) -> String {
+        moved(text, doc, files, &[(old, new)])
+    }
+
+    /// [`renamed`] for several files that move at once.
+    fn moved(text: &str, doc: &str, files: &[&str], moves: &[(&str, &str)]) -> String {
         let ast = parse_document(text);
-        let edits = rename_edits(text, &ast, &rel(doc), &rels(files), &rel(old), &rel(new));
-        apply(text, &edits)
+        let files = rels(files);
+        let moves: Vec<(RelPath, RelPath)> = moves
+            .iter()
+            .map(|(old, new)| (rel(old), rel(new)))
+            .collect();
+        let moves = Moves::new(&files, moves.iter().map(|(old, new)| (old, new)));
+        apply(text, &rename_edits(text, &ast, &rel(doc), &moves))
     }
 
     // -------------------------------------------------------------------- RelPath
@@ -975,11 +1160,18 @@ mod tests {
             ("AUX ", PathError::Invalid),
             ("dir/Com1.txt", PathError::Invalid),
             ("lpt9", PathError::Invalid),
+            ("com¹", PathError::Invalid),
+            ("x/COM².md", PathError::Invalid),
+            ("LPT³ .md", PathError::Invalid),
             ("trailing.", PathError::Invalid),
             ("a /b", PathError::Invalid),
             ("...", PathError::Invalid),
         ] {
             assert_eq!(RelPath::parse(input), Err(error), "{input:?}");
+        }
+        // The ports of Windows are 1 to 9, ¹, ² and ³.
+        for input in ["COM0", "COM10.md", "x/COM¹²", "LPT⁴.md"] {
+            assert_eq!(rel(input).as_str(), input);
         }
         for (error, message) in [
             (PathError::Empty, "the path is empty"),
@@ -1025,15 +1217,73 @@ mod tests {
 
     // ------------------------------------------------------------ ordinal compare
 
+    /// Every UTF-16 code unit that Windows 11 build 26200 uppercases, as
+    /// `first-last/step:uppercase of first` in hexadecimal. Read from `RtlUpcaseUnicodeChar`;
+    /// `CompareStringOrdinal` agrees with it and has no case behind U+FFFF.
+    const WINDOWS_UPPERCASE: &str = "
+        0061-007A/1:0041 00E0-00F6/1:00C0 00F8-00FE/1:00D8 00FF-00FF/1:0178 0101-012F/2:0100
+        0133-0137/2:0132 013A-0148/2:0139 014B-0177/2:014A 017A-017E/2:0179 0180-0180/1:0243
+        0183-0185/2:0182 0188-0188/1:0187 018C-018C/1:018B 0192-0192/1:0191 0195-0195/1:01F6
+        0199-0199/1:0198 019A-019A/1:023D 019E-019E/1:0220 01A1-01A5/2:01A0 01A8-01A8/1:01A7
+        01AD-01AD/1:01AC 01B0-01B0/1:01AF 01B4-01B6/2:01B3 01B9-01B9/1:01B8 01BD-01BD/1:01BC
+        01BF-01BF/1:01F7 01C6-01C6/1:01C4 01C9-01C9/1:01C7 01CC-01CC/1:01CA 01CE-01DC/2:01CD
+        01DD-01DD/1:018E 01DF-01EF/2:01DE 01F3-01F3/1:01F1 01F5-01F5/1:01F4 01F9-021F/2:01F8
+        0223-0233/2:0222 023C-023C/1:023B 0242-0242/1:0241 0247-024F/2:0246 0250-0250/1:2C6F
+        0251-0251/1:2C6D 0253-0253/1:0181 0254-0254/1:0186 0256-0257/1:0189 0259-0259/1:018F
+        025B-025B/1:0190 0260-0260/1:0193 0263-0263/1:0194 0268-0268/1:0197 0269-0269/1:0196
+        026B-026B/1:2C62 026F-026F/1:019C 0271-0271/1:2C6E 0272-0272/1:019D 0275-0275/1:019F
+        027D-027D/1:2C64 0280-0280/1:01A6 0283-0283/1:01A9 0288-0288/1:01AE 0289-0289/1:0244
+        028A-028B/1:01B1 028C-028C/1:0245 0292-0292/1:01B7 0371-0373/2:0370 0377-0377/1:0376
+        037B-037D/1:03FD 03AC-03AC/1:0386 03AD-03AF/1:0388 03B1-03C1/1:0391 03C3-03CB/1:03A3
+        03CC-03CC/1:038C 03CD-03CE/1:038E 03D7-03D7/1:03CF 03D9-03EF/2:03D8 03F2-03F2/1:03F9
+        03F8-03F8/1:03F7 03FB-03FB/1:03FA 0430-044F/1:0410 0450-045F/1:0400 0461-0481/2:0460
+        048B-04BF/2:048A 04C2-04CE/2:04C1 04CF-04CF/1:04C0 04D1-0523/2:04D0 0561-0586/1:0531
+        1D79-1D79/1:A77D 1D7D-1D7D/1:2C63 1E01-1E95/2:1E00 1EA1-1EFF/2:1EA0 1F00-1F07/1:1F08
+        1F10-1F15/1:1F18 1F20-1F27/1:1F28 1F30-1F37/1:1F38 1F40-1F45/1:1F48 1F51-1F57/2:1F59
+        1F60-1F67/1:1F68 1F70-1F71/1:1FBA 1F72-1F75/1:1FC8 1F76-1F77/1:1FDA 1F78-1F79/1:1FF8
+        1F7A-1F7B/1:1FEA 1F7C-1F7D/1:1FFA 1F80-1F87/1:1F88 1F90-1F97/1:1F98 1FA0-1FA7/1:1FA8
+        1FB0-1FB1/1:1FB8 1FB3-1FB3/1:1FBC 1FC3-1FC3/1:1FCC 1FD0-1FD1/1:1FD8 1FE0-1FE1/1:1FE8
+        1FE5-1FE5/1:1FEC 1FF3-1FF3/1:1FFC 214E-214E/1:2132 2170-217F/1:2160 2184-2184/1:2183
+        24D0-24E9/1:24B6 2C30-2C5E/1:2C00 2C61-2C61/1:2C60 2C65-2C65/1:023A 2C66-2C66/1:023E
+        2C68-2C6C/2:2C67 2C73-2C73/1:2C72 2C76-2C76/1:2C75 2C81-2CE3/2:2C80 2D00-2D25/1:10A0
+        A641-A65F/2:A640 A663-A66D/2:A662 A681-A697/2:A680 A723-A72F/2:A722 A733-A76F/2:A732
+        A77A-A77C/2:A779 A77F-A787/2:A77E A78C-A78C/1:A78B FF41-FF5A/1:FF21
+    ";
+
     #[test]
-    fn ordinal_comparison_uses_simple_uppercase() {
+    fn every_character_has_the_uppercase_windows_gives_it() {
+        let mut windows: HashMap<u32, u32> = HashMap::new();
+        for run in WINDOWS_UPPERCASE.split_whitespace() {
+            let fields: Vec<u32> = run
+                .split(['-', '/', ':'])
+                .map(|field| u32::from_str_radix(field, 16).unwrap())
+                .collect();
+            let [first, last, step, upper] = <[u32; 4]>::try_from(fields).unwrap();
+            for c in (first..=last).step_by(step as usize) {
+                windows.insert(c, upper + (c - first));
+            }
+        }
+        assert_eq!(windows.len(), 973);
+        let wrong: Vec<char> = (char::MIN..=char::MAX)
+            .filter(|c| {
+                let code = u32::from(*c);
+                u32::from(ordinal_upper(*c)) != *windows.get(&code).unwrap_or(&code)
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn ordinal_comparison_matches_windows() {
         assert!(eq_ordinal_ignore_case("README.md", "readme.MD"));
         assert!(eq_ordinal_ignore_case("é", "É"));
         assert!(eq_ordinal_ignore_case("ǆ", "Ǆ"));
         assert!(eq_ordinal_ignore_case("日本", "日本"));
-        assert!(eq_ordinal_ignore_case("ıs", "IS"));
         assert!(!eq_ordinal_ignore_case("ß", "SS"));
-        assert!(!eq_ordinal_ignore_case("İ", "i"));
+        // What `CompareStringOrdinal` returns for letters that share an uppercase.
+        for (a, b) in [("ı", "I"), ("ı", "i"), ("İ", "i"), ("ſ", "s"), ("ς", "σ")] {
+            assert!(!eq_ordinal_ignore_case(a, b), "{a} {b}");
+        }
         assert!(!eq_ordinal_ignore_case("a", "ab"));
         assert_eq!(cmp_ordinal_ignore_case("a", "B"), Ordering::Less);
         assert_eq!(cmp_ordinal_ignore_case("B", "a"), Ordering::Greater);
@@ -1232,8 +1482,9 @@ mod tests {
             "İstanbul.md"
         );
         assert_eq!(resolve_wikilink(&files, "istanbul"), None);
+        assert_eq!(resolve_wikilink(&files, "ISTAKOZ"), None);
         assert_eq!(
-            resolve_wikilink(&files, "ISTAKOZ").unwrap().as_str(),
+            resolve_wikilink(&files, "ıSTAKOZ").unwrap().as_str(),
             "ıstakoz.md"
         );
     }
@@ -1253,6 +1504,21 @@ mod tests {
         assert_eq!(find("tab bed"), Some(4));
         assert_eq!(find("Missing"), None);
         assert_eq!(find(""), None);
+    }
+
+    #[test]
+    fn a_completed_heading_link_resolves_to_its_heading() {
+        let src = "# a-b\n# a | b\n# See [x] #1\n# A B C\n# C#\n# C\n";
+        let toc = Toc::build(&parse_document(src), src);
+        let mut matcher = FuzzyMatcher::new();
+        for completion in complete_heading(&mut matcher, "", &toc, 4) {
+            assert_eq!(
+                find_heading(&toc, &completion.insert),
+                Some(completion.heading),
+                "{completion:?}"
+            );
+        }
+        assert_eq!(find_heading(&toc, "C"), Some(5), "the exact title wins");
     }
 
     #[test]
@@ -1388,6 +1654,51 @@ mod tests {
     }
 
     #[test]
+    fn rename_leaves_links_to_a_file_that_differs_in_the_dotless_i_alone() {
+        assert_eq!(
+            renamed(
+                "[[isi]] [[ısı]] [a](isi.md) [b](ısı.md)",
+                "n.md",
+                &["isi.md", "ısı.md"],
+                "isi.md",
+                "x.md"
+            ),
+            "[[x]] [[ısı]] [a](x.md) [b](ısı.md)"
+        );
+    }
+
+    #[test]
+    fn rename_keeps_the_fragment_behind_a_character_reference() {
+        assert_eq!(
+            renamed("[x](a&#32;b.md#h)", "n.md", &[], "a b.md", "c.md"),
+            "[x](c.md#h)"
+        );
+    }
+
+    #[test]
+    fn rename_finds_the_fragment_as_the_parser_does() {
+        for (before, after) in [
+            // `&#foo` and `&#x;` are no character references.
+            ("[x](a&#foo.md)", "[x](b.md#foo.md)"),
+            ("[x](a&#x;h)", "[x](b.md#x;h)"),
+            // An escaped `&` starts none either.
+            ("[x](a\\&#32;h)", "[x](b.md#32;h)"),
+            // A `#` written as a reference or with a backslash starts the fragment as well.
+            ("[x](a&amp;&#35;h)", "[x](b.md&#35;h)"),
+            ("[x](a&amp;\\#h)", "[x](b.md\\#h)"),
+            // The `#` in the reference for `&` does not.
+            ("[x](a&#38;#h)", "[x](b.md#h)"),
+            ("[x](a&#38;)", "[x](b.md)"),
+        ] {
+            assert_eq!(
+                renamed(before, "n.md", &[], "a&", "b.md"),
+                after,
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
     fn rename_markdown_links_between_folders_and_encoding() {
         assert_eq!(
             renamed(
@@ -1481,18 +1792,104 @@ mod tests {
         let ast = parse_document(text);
         let files = rels(&["a.md", "a.png", "n.md"]);
         let doc = rel("n.md");
-        let edits = rename_edits(text, &ast, &doc, &files, &rel("a.md"), &rel("b.md"));
+        let edits_of = |old: &str, new: &str| {
+            let (old, new) = (rel(old), rel(new));
+            rename_edits(text, &ast, &doc, &Moves::new(&files, [(&old, &new)]))
+        };
+        let edits = edits_of("a.md", "b.md");
         assert!(edits.windows(2).all(|w| w[0].range.end <= w[1].range.start));
         assert_eq!(edits.len(), 5);
         assert_eq!(
             apply(text, &edits),
             "[![i](a.png)](b.md) | [[b]]\n\n| [[b]] | [x](b.md) |\n|---|---|\n| [y](b.md) | z |\n"
         );
-        let image_only = rename_edits(text, &ast, &doc, &files, &rel("a.png"), &rel("img/p.png"));
+        let image_only = edits_of("a.png", "img/p.png");
         assert_eq!(
             apply(text, &image_only),
             "[![i](img/p.png)](a.md) | [[a]]\n\n| [[a]] | [x](a.md) |\n|---|---|\n| [y](a.md) | z |\n"
         );
+    }
+
+    #[test]
+    fn files_that_move_together_are_named_by_where_all_of_them_end_up() {
+        // Two files swap their names: each link follows its own file.
+        assert_eq!(
+            moved(
+                "[[a]] [x](b.md)",
+                "n.md",
+                &["a.md", "b.md"],
+                &[("a.md", "b.md"), ("b.md", "a.md")]
+            ),
+            "[[b]] [x](a.md)"
+        );
+        // `[[a/n]]` stays the shorter of the two paths once both have moved.
+        assert_eq!(
+            moved(
+                "[[a/n]]",
+                "n.md",
+                &["x/a/n.md", "x/z/a/n.md"],
+                &[("x/a/n.md", "long/a/n.md"), ("x/z/a/n.md", "long/z/a/n.md")]
+            ),
+            "[[a/n]]"
+        );
+    }
+
+    #[test]
+    fn the_name_index_resolves_every_name_as_the_whole_list_does() {
+        let files = rels(&[
+            "a.md",
+            "notes/a.md",
+            "notes/deep/a.md",
+            "Notes/B.md",
+            "docs/guide.md",
+            "docs/Guide.markdown",
+            "img/a.png",
+            "x/v1.2.md",
+            "y/tie.md",
+            "x/tie.md",
+            "X/tie.md",
+            "q/x",
+            "x.md",
+            ".hidden",
+            "isi.md",
+            "ısı.md",
+        ]);
+        let index = WikiFiles::new(&files);
+        for name in [
+            "a",
+            "A.MD",
+            "notes/a",
+            "notes\\a",
+            "NOTES/A.MD",
+            "deep/a",
+            "deep/a.md",
+            "b",
+            "  guide  ",
+            "guide.markdown",
+            "v1.2",
+            "a.png",
+            "tie",
+            "x/tie",
+            "x",
+            ".hidden",
+            "isi",
+            "ISI",
+            "ısı",
+            "otes/a",
+            "/a",
+            "a/",
+            "missing",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                index.resolve(name),
+                resolve_wikilink(&files, name),
+                "{name:?}"
+            );
+        }
+        assert_eq!(index.resolve("ısı"), Some(&files[15]));
+        assert_eq!(index.resolve("ISI"), Some(&files[14]));
     }
 
     // ------------------------------------------------------------------ backlinks
@@ -1619,6 +2016,55 @@ mod tests {
     }
 
     #[test]
+    fn a_document_names_files_on_drives_and_on_its_own_share_only() {
+        let file = |folder: &str, name: &str| readable_file(Path::new(folder), name);
+        assert_eq!(
+            file(r"C:\docs", "img/a.png"),
+            Some(PathBuf::from(r"C:\docs\img\a.png"))
+        );
+        for (folder, name) in [
+            (r"C:\docs", r"..\a.png"),
+            (r"C:\docs", r"\a.png"),
+            (r"C:\docs", "///evil/share/a.png"),
+            (r"C:\docs", "d:/a.png"),
+            (r"C:\docs", r"\\?\D:\a.png"),
+            (r"\\?\C:\docs", "../img/a.png"),
+            ("", r"D:\a.png"),
+            (r"\\srv\share\docs", "a.png"),
+            (r"\\srv\share\docs", r"C:\a.png"),
+            (r"\\srv\share\docs", r"\\SRV\Share\a.png"),
+            (r"\\srv\share\docs", "//srv/share/../../evil/share/a.png"),
+            (r"\\srv\share\docs", r"\\?\UNC\srv\share\a.png"),
+        ] {
+            assert!(file(folder, name).is_some(), "{folder:?} {name:?}");
+        }
+        for name in [
+            r"\\evil\share\a.png",
+            "//evil/share/a.png",
+            r"\/evil/share\a.png",
+            r"\\srv\other\a.png",
+            r"\\srv2\share\a.png",
+            r"\\?\UNC\evil\share\a.png",
+            r"\\.\UNC\evil\share\a.png",
+            "//./C:/a.png",
+            r"\\.\pipe\a",
+            r"\\?\GLOBALROOT\Device\Mup\evil\share\a.png",
+            // `GetFullPathNameW` (build 26200) makes `\\?\UNC\evil\share\a.png` of these.
+            "//?/C:/../UNC/evil/share/a.png",
+            r"\\?\C:\..\UNC\evil\share\a.png",
+            "//?/UNC/srv/share/../../evil/share/a.png",
+        ] {
+            for folder in ["", r"C:\docs", r"\\srv\share\docs"] {
+                assert_eq!(file(folder, name), None, "{folder:?} {name:?}");
+            }
+        }
+        // A document without a file has no folder.
+        for name in ["", "a.png", r"\a.png", "C:a.png"] {
+            assert_eq!(file("", name), None, "{name:?}");
+        }
+    }
+
+    #[test]
     fn inside_root_rejects_escapes() {
         let root = "C:\\Users\\me\\ws";
         for candidate in [
@@ -1670,6 +2116,9 @@ mod tests {
             "\\\\srv\\share\\ws",
             "\\\\srv2\\share\\ws\\a.md"
         ));
+        // `ı` and `i` are different letters in file and share names.
+        assert!(!is_inside_root("C:\\ısı", "C:\\isi\\a.md"));
+        assert!(!is_inside_root("\\\\srv\\ısı", "\\\\srv\\isi\\a.md"));
         assert!(!is_inside_root("\\\\srv\\share\\ws", "\\\\srv\\.\\ws"));
         assert!(!is_inside_root("\\\\srv\\share\\ws", "\\\\srv\\..\\ws"));
         // A UNC path needs a real server name, plain or verbatim.

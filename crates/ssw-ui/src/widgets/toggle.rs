@@ -249,8 +249,9 @@ impl Widget for ToggleSwitch {
             }
             Event::AnimationFrame(now) => {
                 let interacting = self.interaction.animate(cx, *now);
-                let moving = self.knob.tick(*now);
-                if moving {
+                // The frame that ends the travel moves the knob too.
+                let moving = self.knob.is_running();
+                if self.knob.tick(*now) {
                     cx.request_animation_frame();
                 }
                 if interacting || moving {
@@ -419,6 +420,22 @@ mod tests {
         harness.run_animations(&mut toggle);
         let end = knob_rect(&harness.paint(&toggle));
         assert_eq!(end.x + end.width / 2.0, 30.0);
+    }
+
+    #[test]
+    fn kit_toggle_repaints_the_frame_on_which_the_knob_arrives() {
+        let mut harness = Harness::new();
+        let mut toggle = ToggleSwitch::new("Wrap", false);
+        harness.place(&mut toggle, Point::ZERO);
+        harness.focus_widget(&mut toggle);
+        harness.key(&mut toggle, vk::SPACE);
+        harness.frame(&mut toggle, 0);
+        harness.requests.take_invalidation();
+        // A frame that comes late jumps from the start to the end.
+        harness.frame(&mut toggle, 500);
+        assert!(!harness.requests.take_invalidation().is_clean());
+        let knob = knob_rect(&harness.paint(&toggle));
+        assert_eq!(knob.center().x, 30.0);
     }
 
     #[test]

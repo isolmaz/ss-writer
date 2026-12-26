@@ -1,12 +1,13 @@
 //! The DLL's life as a COM server: how many objects and locks keep it loaded
-//! (`DllCanUnloadNow`) and the module handle window classes are registered with.
+//! (`DllCanUnloadNow`), the threads that keep it loaded for good, and the module handle window
+//! classes are registered with.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleHandleExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
 };
 use windows::core::PCWSTR;
 
@@ -15,6 +16,9 @@ static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Outstanding `IClassFactory::LockServer(TRUE)` calls.
 static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether [`keep_loaded`] pinned the module.
+static STAYS_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Proof that one COM object of this DLL is alive; the DLL stays loaded until every token is
 /// dropped. Embed one in every COM object, so the count follows the object's real lifetime
@@ -63,6 +67,30 @@ pub(crate) fn lock_server(lock: bool) {
 #[must_use]
 pub fn can_unload() -> bool {
     live_objects() == 0 && server_locks() == 0
+}
+
+/// Keeps the DLL in memory until the process ends, whatever the host answers to
+/// `DllCanUnloadNow`. Rendering starts threads that run code of this DLL and outlive every object
+/// of it: the thread pool of the typesetter, and a diagram whose time ran out. Freeing the DLL
+/// under them would crash the host.
+pub(crate) fn keep_loaded() {
+    let mut module = HMODULE::default();
+    // SAFETY: with `FROM_ADDRESS` the "name" is an address inside the module; `keep_loaded` is
+    // code of this very module.
+    let pinned = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            PCWSTR(keep_loaded as *const () as *const u16),
+            &mut module,
+        )
+    };
+    STAYS_LOADED.store(pinned.is_ok(), Ordering::Release);
+}
+
+/// True once a preview was rendered: from then on the DLL stays in memory even when COM frees it.
+#[must_use]
+pub fn stays_loaded() -> bool {
+    STAYS_LOADED.load(Ordering::Acquire)
 }
 
 /// The handle of the module this code is in (the DLL, or the test executable when linked as a

@@ -194,7 +194,11 @@ pub fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as usize;
     let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
     let colors_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
-    let masks = if compression == 3 && header_size == 40 {
+    // The three channel masks of BI_BITFIELDS follow a 40-byte header. A longer header has them
+    // inside, at the same place, and the system repeats them behind it in the CF_DIBV5 it makes
+    // of a bitmap.
+    let masks_follow = dib.get(header_size..header_size + 12) == dib.get(40..52);
+    let masks = if compression == 3 && masks_follow {
         12
     } else {
         0
@@ -607,6 +611,36 @@ mod tests {
             u32::from_le_bytes(dib_to_bmp(&bitfields).unwrap()[10..14].try_into().unwrap()),
             14 + 40 + 12
         );
+    }
+
+    #[test]
+    fn a_long_dib_header_is_followed_by_its_masks_only_when_the_system_made_it() {
+        // A CF_DIBV5 of 2 x 1 pixels, red and blue, with the channel masks in its header.
+        const HEADER: usize = 124;
+        let mut masks = Vec::new();
+        for mask in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF] {
+            masks.extend_from_slice(&mask.to_le_bytes());
+        }
+        let mut header = [0u8; HEADER];
+        header[0] = HEADER as u8;
+        header[4] = 2;
+        header[8] = 1;
+        header[12] = 1;
+        header[14] = 32;
+        header[16] = 3;
+        header[40..52].copy_from_slice(&masks);
+        let pixels = [0, 0, 255, 0, 255, 0, 0, 0];
+
+        let _com = crate::com::ComGuard::apartment_threaded().unwrap();
+        let wic = Wic::new().unwrap();
+        for between in [&[][..], &masks[..]] {
+            let bmp = dib_to_bmp(&[&header[..], between, &pixels[..]].concat()).unwrap();
+            let offset = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]);
+            assert_eq!(offset as usize, 14 + HEADER + between.len());
+            let decoded = wic.decode(&bmp).unwrap();
+            assert_eq!(decoded.pixel(0, 0), Some([0, 0, 255, 255]));
+            assert_eq!(decoded.pixel(1, 0), Some([255, 0, 0, 255]));
+        }
     }
 
     #[test]

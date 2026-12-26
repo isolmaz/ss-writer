@@ -2,9 +2,9 @@
 
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapFrameDecode, IWICBitmapSource,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2,
@@ -13,10 +13,15 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STATSTG,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::{GUID, Interface};
 
 use crate::com::{OsResultExt, WinError, delivered};
 use crate::fault::check;
+
+/// The longest side of an image that is decoded: the limit of a Direct3D 11 texture. Direct2D
+/// makes no bitmap of a larger one, and a frame that contains it is never presented.
+pub const MAX_IMAGE_SIDE: u32 = 16384;
 
 /// Pixels of a decoded image: 32-bit BGRA with premultiplied alpha, rows top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +80,8 @@ impl Wic {
     /// installed, ...) into premultiplied BGRA.
     ///
     /// # Errors
-    /// Fails when the bytes are not a supported image.
+    /// Fails when the bytes are not a supported image or a side is longer than
+    /// [`MAX_IMAGE_SIDE`].
     pub fn decode(&self, bytes: &[u8]) -> Result<DecodedImage, WinError> {
         // SAFETY: the stream only borrows `bytes`, which outlives every use below; all COM
         // calls receive valid interface pointers and correctly sized buffers.
@@ -89,22 +95,32 @@ impl Wic {
             ))
             .ctx("WIC decoder")?;
             let frame = check(decoder.GetFrame(0)).ctx("WIC frame")?;
-            self.convert_frame(&frame)
+            self.convert(&frame)
+        }
+    }
+
+    /// The pixels of `icon`.
+    ///
+    /// # Safety
+    /// `icon` must be a valid icon handle.
+    pub(crate) unsafe fn icon_pixels(&self, icon: HICON) -> Result<DecodedImage, WinError> {
+        // SAFETY: see the function contract; the bitmap is a copy of the icon.
+        unsafe {
+            let bitmap =
+                check(self.factory.CreateBitmapFromHICON(icon)).ctx("WIC bitmap from icon")?;
+            self.convert(&bitmap)
         }
     }
 
     /// # Safety
-    /// `frame` must be a valid decoded frame.
-    unsafe fn convert_frame(
-        &self,
-        frame: &IWICBitmapFrameDecode,
-    ) -> Result<DecodedImage, WinError> {
+    /// `source` must be a valid bitmap.
+    unsafe fn convert(&self, source: &IWICBitmapSource) -> Result<DecodedImage, WinError> {
         // SAFETY: see the function contract; buffers are sized from the reported dimensions.
         unsafe {
             let converter =
                 check(self.factory.CreateFormatConverter()).ctx("WIC format converter")?;
             check(converter.Initialize(
-                frame,
+                source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -114,6 +130,9 @@ impl Wic {
             .ctx("WIC convert to PBGRA")?;
             let (mut width, mut height) = (0u32, 0u32);
             check(converter.GetSize(&mut width, &mut height)).ctx("WIC GetSize")?;
+            if width.max(height) > MAX_IMAGE_SIDE {
+                return Err(WinError::Invalid("the image is too large to be drawn"));
+            }
             let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
             check(converter.CopyPixels(std::ptr::null(), width * 4, &mut bgra))
                 .ctx("WIC CopyPixels")?;
@@ -324,6 +343,27 @@ mod tests {
             wic.bitmap_from_bgra(2, 2, &[0; 3]).unwrap_err().to_string(),
             "pixel buffer does not match the image size"
         );
+    }
+
+    #[test]
+    fn an_image_no_bitmap_can_hold_is_refused() {
+        let _com = ComGuard::apartment_threaded().unwrap();
+        let wic = Wic::new().unwrap();
+        let encoded = |width: u32, height: u32| {
+            let bgra = vec![255; (width * height * 4) as usize];
+            let image = DecodedImage {
+                width,
+                height,
+                bgra,
+            };
+            wic.encode_png(&image).unwrap()
+        };
+        let longest = wic.decode(&encoded(1, MAX_IMAGE_SIDE)).unwrap();
+        assert_eq!((longest.width, longest.height), (1, MAX_IMAGE_SIDE));
+        for (width, height) in [(1, MAX_IMAGE_SIDE + 1), (MAX_IMAGE_SIDE + 1, 1)] {
+            let refused = wic.decode(&encoded(width, height)).unwrap_err();
+            assert_eq!(refused.to_string(), "the image is too large to be drawn");
+        }
     }
 
     #[test]

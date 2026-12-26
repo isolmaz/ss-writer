@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use ssw_ui::services::{
     Dialogs, MessageBoxOptions, MessageBoxResult, OpenFileOptions, PickFolderOptions,
-    SaveFileOptions, ServiceError, Shell,
+    RecycleOutcome, SaveFileOptions, ServiceError, Shell,
 };
 
 /// The kinds of dialog a script can answer.
@@ -313,17 +313,19 @@ impl Shell for ScriptedShell {
         Ok(())
     }
 
-    fn recycle(&mut self, path: &Path) -> Result<(), ServiceError> {
+    fn recycle(&mut self, path: &Path) -> Result<RecycleOutcome, ServiceError> {
         self.record(ShellRecord::Recycle(path.to_path_buf()));
         let removed = if path.is_dir() {
             std::fs::remove_dir_all(path)
         } else {
             std::fs::remove_file(path)
         };
-        removed.map_err(|error| ServiceError::Failed {
-            service: "recycle bin",
-            message: error.to_string(),
-        })
+        removed
+            .map(|()| RecycleOutcome::Deleted)
+            .map_err(|error| ServiceError::Failed {
+                service: "recycle bin",
+                message: error.to_string(),
+            })
     }
 }
 
@@ -483,8 +485,8 @@ mod tests {
         assert_eq!(shell.open_url("https://example.com/"), Ok(()));
         assert_eq!(shell.open_path(&file), Ok(()));
         assert_eq!(shell.reveal_in_explorer(&file), Ok(()));
-        assert_eq!(shell.recycle(&file), Ok(()));
-        assert_eq!(shell.recycle(&folder), Ok(()));
+        assert_eq!(shell.recycle(&file), Ok(RecycleOutcome::Deleted));
+        assert_eq!(shell.recycle(&folder), Ok(RecycleOutcome::Deleted));
         assert!(!file.exists());
         assert!(!folder.exists());
         assert!(matches!(

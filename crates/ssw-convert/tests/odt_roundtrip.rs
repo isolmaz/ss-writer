@@ -38,6 +38,7 @@ fn constructs_survive_the_round_trip() {
         "###### Deep\n",
         "Some **bold** and *italic* and ~u~ and ~~s~~ and ==h==.\n",
         "A `code` span and a [link](https://e.com/a_b).\n",
+        "See [a file](notes/b.md) and [one](../c.md).\n",
         "- a\n- b\n",
         "3. a\n4. b\n",
         "- a\n    - b\n",
@@ -47,6 +48,7 @@ fn constructs_survive_the_round_trip() {
         "---\n",
         "a\n\n<!-- pagebreak -->\n\nb\n",
         "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+        "| k | v |\n| --- | --- |\n| `a\\\\|b` `c\\|d` | x\\|y \\\\\\|z |\n",
         "a[^1]\n\n[^1]: The note.\n",
         "# One\n\n[jump](#one)\n",
     ];
@@ -155,6 +157,48 @@ fn images_become_assets_again() {
     );
     assert_eq!(result.assets.len(), 1);
     assert_eq!(result.assets[0].bytes, png());
+}
+
+#[test]
+fn links_to_headings_survive_export_and_import() {
+    // The anchors are those of GitHub: the alternative text of a picture and the source of an
+    // equation count. The heading in the quote is not in the outline of the editor, but the file
+    // format has no quoted headings: it comes back in front of the other two.
+    let source = "# ![Logo](pic.png)\n\n# E $x^2$\n\n> # T\n\n# T\n\n# T\n\n\
+                  [a](#logo) [b](#e-x2) [c](#t) [d](#t-1)\n";
+    let links = "[a](#logo) [b](#e-x2) [c](#t-1) [d](#t-2)\n";
+    let markdown = round_trip(source);
+    assert!(markdown.ends_with(links), "{markdown}");
+    assert!(
+        markdown.starts_with("# ![Logo|2](doc_assets/image-1.png)\n"),
+        "{markdown}"
+    );
+}
+
+#[test]
+fn a_picture_is_described_by_the_text_of_its_markdown() {
+    // GitHub gives the pictures the alternative texts `foo b` and `a|300`.
+    assert_eq!(
+        round_trip("![*foo* `b`](pic.png)\n\n| ![a\\\\|300](pic.png) |\n| --- |\n"),
+        "![foo b|2](doc_assets/image-1.png)\n\n\
+         | ![a\\\\|300\\|2](doc_assets/image-2.png) |\n| --- |\n"
+    );
+}
+
+#[test]
+fn a_lone_picture_stays_in_its_quote_item_and_footnote() {
+    let source = |[quoted, item, further, note]: [&str; 4]| {
+        format!("> {quoted}\n\n- {item}\n\n  {further}\n\nx[^1]\n\n[^1]: {note}\n")
+    };
+    assert_eq!(
+        round_trip(&source(["<img src=\"pic.png\" alt=\"a\">"; 4])),
+        source([
+            "![a|2](doc_assets/image-1.png)",
+            "![a|2](doc_assets/image-2.png)",
+            "![a|2](doc_assets/image-3.png)",
+            "![a|2](doc_assets/image-4.png)",
+        ])
+    );
 }
 
 #[test]

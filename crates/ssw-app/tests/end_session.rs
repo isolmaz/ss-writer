@@ -21,6 +21,7 @@ use ssw_app::startup::ProcessEnv;
 use ssw_app::ui::controller::Request;
 use ssw_app::ui::host::{UiApp, UiOptions, UiServices};
 use ssw_app::ui::scripted_services::{Answer, DialogKind, ScriptedServices};
+use ssw_app::ui::shell_view::ShellAction;
 use ssw_core::command::CommandId;
 use ssw_core::edit::{Edit, Selection, Transaction};
 use ssw_io::encoding::TextFormat;
@@ -29,8 +30,9 @@ use ssw_io::session::TabDocument;
 use ssw_io::settings_file::load_settings;
 use ssw_ui::services::{
     Dialogs, MemoryClipboard, MessageBoxOptions, MessageBoxResult, OpenFileOptions,
-    PickFolderOptions, SaveFileOptions, ServiceError,
+    PickFolderOptions, RecycleOutcome, SaveFileOptions, ServiceError, Shell,
 };
+use ssw_ui::shell::sidebar::SidebarEvent;
 use ssw_win::dragdrop::OleGuard;
 use ssw_win::gfx::Driver;
 use ssw_win::menus::{PopupHost, PopupRequest};
@@ -44,12 +46,31 @@ const AUTOSAVE_ON: &str = r#"{"general":{"autosave":true}}"#;
 const AUTOSAVE_OFF: &str = r#"{"general":{"autosave":false}}"#;
 const NEW_DOCUMENT: &str = r#"{"general":{"autosave":true,"on_startup":"new_document"}}"#;
 
-/// The kind of dialog that ends the session while it is up (once), and the window that gets
-/// the message.
-type Trigger = Rc<Cell<Option<(DialogKind, HWND)>>>;
+/// What waits for the user when the system ends the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    /// A dialog of the app.
+    Dialog(DialogKind),
+    /// The question of the system whether to delete an item for good.
+    DeleteForGood,
+}
 
-/// The scripted dialogs, except that the system ends the session while a dialog of the armed
-/// kind is up, as it can while a dialog runs its message loop.
+/// The question that ends the session while it is up (once), and the window that gets the
+/// message.
+type Trigger = Rc<Cell<Option<(Question, HWND)>>>;
+
+/// `question` is up: the system ends the session when it is the armed one, as it can while a
+/// question runs its message loop.
+fn up(trigger: &Trigger, question: Question) {
+    if let Some((armed, hwnd)) = trigger.get()
+        && armed == question
+    {
+        trigger.set(None);
+        deliver(hwnd, WM_ENDSESSION, 1);
+    }
+}
+
+/// The scripted dialogs, except that the system ends the session while the armed one is up.
 struct EndingDialogs {
     inner: Box<dyn Dialogs>,
     trigger: Trigger,
@@ -57,12 +78,7 @@ struct EndingDialogs {
 
 impl EndingDialogs {
     fn up(&self, kind: DialogKind) {
-        if let Some((armed, hwnd)) = self.trigger.get()
-            && armed == kind
-        {
-            self.trigger.set(None);
-            deliver(hwnd, WM_ENDSESSION, 1);
-        }
+        up(&self.trigger, Question::Dialog(kind));
     }
 }
 
@@ -94,6 +110,36 @@ impl Dialogs for EndingDialogs {
     ) -> Result<MessageBoxResult, ServiceError> {
         self.up(DialogKind::MessageBox);
         self.inner.message_box(options)
+    }
+}
+
+/// The scripted shell on a drive without a Recycle Bin: the system asks before it deletes for
+/// good, and the user declines.
+struct AskingShell {
+    inner: Box<dyn Shell>,
+    trigger: Trigger,
+}
+
+impl Shell for AskingShell {
+    fn open_url(&mut self, url: &str) -> Result<(), ServiceError> {
+        self.inner.open_url(url)
+    }
+
+    fn open_path(&mut self, path: &Path) -> Result<(), ServiceError> {
+        self.inner.open_path(path)
+    }
+
+    fn reveal_in_explorer(&mut self, path: &Path) -> Result<(), ServiceError> {
+        self.inner.reveal_in_explorer(path)
+    }
+
+    fn recycle(&mut self, _path: &Path) -> Result<RecycleOutcome, ServiceError> {
+        up(&self.trigger, Question::DeleteForGood);
+        Ok(RecycleOutcome::Declined)
+    }
+
+    fn open_default_apps_settings(&mut self) -> Result<(), ServiceError> {
+        self.inner.open_default_apps_settings()
     }
 }
 
@@ -141,7 +187,10 @@ fn options(services: &ScriptedServices, trigger: &Trigger) -> UiOptions {
                 inner: services.dialogs(),
                 trigger: Rc::clone(trigger),
             }),
-            shell: services.shell(),
+            shell: Box::new(AskingShell {
+                inner: services.shell(),
+                trigger: Rc::clone(trigger),
+            }),
             clipboard: Rc::new(RefCell::new(MemoryClipboard::default())),
             popups: Box::new(Popups),
         }),
@@ -164,7 +213,7 @@ fn run_app(
     run_app_with(settings, tmp, files, &Trigger::default(), body);
 }
 
-/// [`run_app`] with dialogs that end the session as `trigger` says.
+/// [`run_app`] with questions that end the session as `trigger` says.
 fn run_app_with(
     settings: &str,
     tmp: &Path,
@@ -384,12 +433,7 @@ fn a_file_whose_text_cannot_be_kept_does_not_stop_the_others() {
         // The recovery file of the first document cannot be replaced.
         let folder = app.controller().core().borrow().paths.recovery_dir();
         std::fs::create_dir_all(&folder).unwrap();
-        blocked = app
-            .controller()
-            .core()
-            .borrow()
-            .autosave
-            .recovery_id(&first);
+        blocked = app.controller().core().borrow().docs.recovery_id(&first);
         let data = folder.join(format!("{blocked}.txt"));
         std::fs::write(&data, "old").unwrap();
         let mut permissions = std::fs::metadata(&data).unwrap().permissions();
@@ -444,7 +488,7 @@ fn untitled_text_the_next_start_does_not_restore_is_offered_by_recovery() {
     let launch = std::slice::from_ref(&file);
     run_app(NEW_DOCUMENT, tmp.path(), launch, |app, services| {
         let (_, scratch) = unsaved_work(app, &file);
-        let id = scratch.untitled_id().expect("an untitled id");
+        let id = app.controller().docs().recovery_id(&scratch);
         // Text typed and deleted again leaves nothing to offer.
         let cell = Rc::clone(&app.controller().windows()[0]);
         app.controller().new_untitled(&cell);
@@ -481,7 +525,7 @@ fn a_session_that_cannot_be_stored_keeps_the_recovery_copies_and_offers_the_unti
     let launch = std::slice::from_ref(&file);
     run_app(AUTOSAVE_OFF, tmp.path(), launch, |app, _| {
         let (_, scratch) = unsaved_work(app, &file);
-        let id = scratch.untitled_id().expect("an untitled id");
+        let id = app.controller().docs().recovery_id(&scratch);
         // The 30-second backup of a buffer that was closed since.
         let backup = RecoveryDoc {
             id: "untitled-closed",
@@ -525,7 +569,7 @@ fn ends_with_the_core_held(writing: bool) {
     let launch = std::slice::from_ref(&file);
     run_app(AUTOSAVE_OFF, tmp.path(), launch, |app, services| {
         let (_, scratch) = unsaved_work(app, &file);
-        let id = scratch.untitled_id().expect("an untitled id");
+        let id = app.controller().docs().recovery_id(&scratch);
         // The tick copies the unsaved text for the crash handler.
         app.pump();
         // A change of the settings that waits for its write.
@@ -596,7 +640,10 @@ fn the_session_can_end_while_a_command_shows_a_dialog() {
     run_app_with(AUTOSAVE_OFF, tmp.path(), launch, &trigger, |app, _| {
         let (_, scratch) = unsaved_work(app, &file);
         let id = scratch.untitled_id().expect("an untitled id");
-        trigger.set(Some((DialogKind::OpenFile, window_of(app, 0))));
+        trigger.set(Some((
+            Question::Dialog(DialogKind::OpenFile),
+            window_of(app, 0),
+        )));
         let window = app.controller().windows()[0].id;
 
         // File → Open: the system ends the session while the dialog is up.
@@ -628,7 +675,10 @@ fn the_session_can_end_while_a_worker_result_shows_a_message_box() {
             services.answer(DialogKind::SaveFile, Answer::Paths(vec![exported.clone()]));
             let window = app.controller().windows()[0].id;
             app.controller().run_command(window, CommandId::ExportTxt);
-            trigger.set(Some((DialogKind::MessageBox, window_of(app, 0))));
+            trigger.set(Some((
+                Question::Dialog(DialogKind::MessageBox),
+                window_of(app, 0),
+            )));
 
             let deadline = Instant::now() + Duration::from_secs(30);
             while trigger.get().is_some() {
@@ -640,6 +690,53 @@ fn the_session_can_end_while_a_worker_result_shows_a_message_box() {
             let text = std::fs::read_to_string(&exported).unwrap();
             assert!(text.contains("scratch"), "{text}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+            assert_ended_like_a_quit(app, &id);
+        },
+    );
+}
+
+#[test]
+fn the_session_can_end_while_the_system_asks_before_it_deletes_for_good() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = note(tmp.path(), "a.md", "one\n");
+    let folder = tmp.path().join("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let spared = note(&folder, "spared.md", "text\n");
+    let launch = std::slice::from_ref(&file);
+    let trigger = Trigger::default();
+    run_app_with(
+        AUTOSAVE_OFF,
+        tmp.path(),
+        launch,
+        &trigger,
+        |app, services| {
+            let (_, scratch) = unsaved_work(app, &file);
+            let id = scratch.untitled_id().expect("an untitled id");
+            let cell = Rc::clone(&app.controller().windows()[0]);
+            app.controller().show_workspace(&cell, &folder);
+            app.pump();
+            let (key, _) = {
+                let tree = cell.tree.borrow();
+                let paths = tree.as_ref().expect("a workspace is shown");
+                (0..)
+                    .map_while(|key| paths.path(key).map(|path| (key, path)))
+                    .find(|(_, path)| path.file_name() == spared.file_name())
+                    .expect("the sidebar lists the note")
+            };
+            trigger.set(Some((Question::DeleteForGood, window_of(app, 0))));
+            services.answer(
+                DialogKind::MessageBox,
+                Answer::Button(MessageBoxResult::Yes),
+            );
+
+            // Delete in the sidebar: the system asks, ends the session meanwhile and gets a no.
+            let delete = ShellAction::Sidebar(SidebarEvent::DeleteRequested(key));
+            app.controller().push(Request::Action(cell.id, delete));
+            app.pump();
+
+            assert!(trigger.get().is_none(), "the question was up");
+            assert_eq!(std::fs::read_to_string(&spared).unwrap(), "text\n");
+            assert_eq!(services.dialog_log().len(), 1, "a no is not an error");
             assert_ended_like_a_quit(app, &id);
         },
     );
@@ -758,7 +855,10 @@ fn ends_with_a_settings_file_that_cannot_be_written(in_dialog: bool) {
             std::fs::create_dir(&settings).unwrap();
 
             if in_dialog {
-                trigger.set(Some((DialogKind::OpenFile, window_of(app, 0))));
+                trigger.set(Some((
+                    Question::Dialog(DialogKind::OpenFile),
+                    window_of(app, 0),
+                )));
                 let window = app.controller().windows()[0].id;
                 app.controller().run_command(window, CommandId::FileOpen);
                 assert!(trigger.get().is_none(), "the dialog was up");
@@ -799,7 +899,7 @@ fn a_quit_that_cannot_store_the_session_keeps_the_untitled_text_for_recovery() {
     let file = note(tmp.path(), "a.md", "one\n");
     let launch = std::slice::from_ref(&file);
     run_app(AUTOSAVE_ON, tmp.path(), launch, |app, services| {
-        let id = scratch_buffer(app).untitled_id().expect("an untitled id");
+        let id = app.controller().docs().recovery_id(&scratch_buffer(app));
         // Another connection takes the session table away.
         let database = app.controller().core().borrow().paths.state_db();
         rusqlite::Connection::open(database)

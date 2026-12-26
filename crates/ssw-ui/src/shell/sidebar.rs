@@ -30,16 +30,20 @@ use crate::widgets::scroll::{Axis, BAR_WIDTH, ScrollBar, scroll_info};
 use crate::widgets::textbox::TextBox;
 use crate::widgets::tree::DRAG_THRESHOLD;
 use crate::widgets::{
-    Control, FONT_SIZE, SharedClipboard, draw_left_centered, focus_ring, glyph, layout_line,
-    ui_style,
+    Control, SharedClipboard, TypeAhead, draw_left_centered, focus_ring, glyph, layout_line,
+    perform_focus, text_on_fill, ui_style,
 };
 
 /// Height of the header with the root name and the menu buttons.
 pub const HEADER_HEIGHT: f32 = 40.0;
+/// The font size a new sidebar draws names in, which the row heights below belong to.
+const BASE_FONT_SIZE: f32 = 13.0;
 /// Height of a row.
 pub const ROW_HEIGHT: f32 = 32.0;
 /// Height of a row that shows the modified date under the name.
 pub const ROW_HEIGHT_WITH_DATE: f32 = 48.0;
+/// How much taller a line of text gets per DIP of font size.
+const LINE_GROWTH: f32 = 4.0 / 3.0;
 /// Indentation per depth.
 const INDENT: f32 = 16.0;
 /// Width of the chevron zone.
@@ -265,7 +269,7 @@ pub enum SidebarEvent {
         menu: HeaderMenu,
         anchor: Point,
     },
-    /// Enter in the rename box: rename `key` to `name` (not validated).
+    /// Enter in the rename box, or the keyboard left it: rename `key` to `name` (not validated).
     RenameCommitted {
         key: NodeKey,
         name: String,
@@ -290,7 +294,8 @@ pub enum SidebarEvent {
         at: Point,
         copy: bool,
     },
-    /// The drag ended without a target (Escape, or released on an invalid target).
+    /// The drag ended without a target (Escape, released on an invalid target, or the system took
+    /// the pointer away).
     DragCancelled(NodeKey),
 }
 
@@ -355,6 +360,16 @@ fn parent_of(nodes: &[Node], key: NodeKey) -> Option<NodeKey> {
     })
 }
 
+/// Adds `nodes` and what the expanded ones among them list to `out`, in row order with their depth.
+fn shown<'a>(nodes: &'a [Node], depth: usize, out: &mut Vec<(&'a Node, usize)>) {
+    for node in nodes {
+        out.push((node, depth));
+        if let Some(children) = node.children.as_deref().filter(|_| node.expanded) {
+            shown(children, depth + 1, out);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Row {
     key: NodeKey,
@@ -386,12 +401,16 @@ pub struct SidebarView {
     source: Box<dyn TreeSource>,
     clipboard: SharedClipboard,
     options: SidebarOptions,
+    font_size: f32,
     root_name: String,
     root_key: NodeKey,
     roots: Vec<Node>,
     rows: Vec<Row>,
     selected: Option<NodeKey>,
-    hover: Option<usize>,
+    /// Where the pointer is over the sidebar: the row there is highlighted, also after the rows
+    /// moved under a pointer that rests.
+    hover: Option<Point>,
+    type_ahead: TypeAhead,
     more: Button,
     new: Button,
     rename: Option<Rename>,
@@ -435,10 +454,12 @@ impl SidebarView {
             source,
             clipboard,
             options,
+            font_size: BASE_FONT_SIZE,
             roots: Vec::new(),
             rows: Vec::new(),
             selected: None,
             hover: None,
+            type_ahead: TypeAhead::new(),
             rename: None,
             bar: ScrollBar::new(Axis::Vertical, ""),
             press: None,
@@ -475,6 +496,16 @@ impl SidebarView {
     pub fn set_options(&mut self, options: SidebarOptions) {
         self.options = options;
         self.refresh_all();
+    }
+
+    /// Draws the names at `size` DIPs. The rows grow and shrink with it, and the list stays
+    /// scrolled to the same entry.
+    pub fn set_font_size(&mut self, size: f32) {
+        let before = self.row_height();
+        self.font_size = size;
+        let offset = self.bar.offset() * self.row_height() / before;
+        self.sync_scroll();
+        self.bar.model_mut().jump(offset);
     }
 
     /// The root name shown in the header.
@@ -555,6 +586,21 @@ impl SidebarView {
         self.rename.as_ref().map(|rename| rename.key)
     }
 
+    /// The rename box, while it is open. The owner sends the sidebar `FocusEvent::Lost` when the
+    /// keyboard leaves it, which commits the rename.
+    #[must_use]
+    pub fn rename_box(&self) -> Option<WidgetId> {
+        self.rename.as_ref().map(|rename| rename.text_box.id())
+    }
+
+    /// Ends the drag in progress without an event and returns its entry: the app carries it on,
+    /// out of the window. The caller releases the pointer.
+    pub fn take_drag(&mut self) -> Option<NodeKey> {
+        let drag = self.drag.take()?;
+        self.press = None;
+        Some(drag.source)
+    }
+
     /// The folder a drop at `point` would land in: the folder under the pointer, the parent
     /// folder of a file under it, or the root over empty space. `None` outside the tree. External
     /// drags (files from Explorer) use this too.
@@ -574,11 +620,21 @@ impl SidebarView {
         }
     }
 
+    /// How much taller a line of text is than at [`BASE_FONT_SIZE`], in whole DIPs.
+    fn line_growth(&self) -> f32 {
+        ((self.font_size - BASE_FONT_SIZE) * LINE_GROWTH).round()
+    }
+
+    /// Height of the part of a row that shows the name: all of it without a date.
+    fn name_height(&self) -> f32 {
+        ROW_HEIGHT + self.line_growth()
+    }
+
     fn row_height(&self) -> f32 {
         if self.options.show_modified {
-            ROW_HEIGHT_WITH_DATE
+            ROW_HEIGHT_WITH_DATE + 2.0 * self.line_growth()
         } else {
-            ROW_HEIGHT
+            self.name_height()
         }
     }
 
@@ -656,25 +712,21 @@ impl SidebarView {
     }
 
     fn rebuild_rows(&mut self) {
-        fn walk(nodes: &[Node], depth: usize, out: &mut Vec<Row>) {
-            for node in nodes {
+        let mut nodes = Vec::new();
+        shown(&self.roots, 0, &mut nodes);
+        self.rows = nodes
+            .into_iter()
+            .map(|(node, depth)| {
                 let expandable = node.entry.is_folder();
-                out.push(Row {
+                Row {
                     key: node.entry.key,
                     id: node.id,
                     depth,
                     expandable,
                     expanded: expandable && node.expanded,
-                });
-                if let Some(children) = node.children.as_deref().filter(|_| node.expanded) {
-                    walk(children, depth + 1, out);
                 }
-            }
-        }
-        let mut rows = Vec::new();
-        walk(&self.roots, 0, &mut rows);
-        self.rows = rows;
-        self.hover = None;
+            })
+            .collect();
         if self
             .selected
             .is_some_and(|key| !self.rows.iter().any(|r| r.key == key))
@@ -856,21 +908,41 @@ impl SidebarView {
         }
     }
 
-    /// Opens the inline rename box for `key` (F2, or after creating a file). The box is focused
-    /// and its text is selected up to the extension. Returns whether `key` is visible.
-    pub fn begin_rename(&mut self, cx: &mut EventCx, key: NodeKey) -> bool {
-        let Some(node) = find(&self.roots, key) else {
-            return false;
-        };
-        if self.row_of(key).is_none() {
+    /// Selects the next entry whose name starts with what was typed in quick succession. Returns
+    /// whether `text` was part of a search.
+    fn select_typed(&mut self, cx: &mut EventCx, text: &str) -> bool {
+        if !self.type_ahead.push(cx, text) {
             return false;
         }
+        let mut nodes = Vec::new();
+        shown(&self.roots, 0, &mut nodes);
+        let current = self.selected.and_then(|key| self.row_of(key));
+        let extensions = self.options.show_extensions;
+        let found = self.type_ahead.find(nodes.len(), current, |index, needle| {
+            let name = nodes[index].0.entry.display_name(extensions);
+            name.to_lowercase().starts_with(needle)
+        });
+        if let Some(index) = found {
+            self.select_row(index);
+        }
+        true
+    }
+
+    /// Opens the inline rename box for `key` (F2, or after creating a file) and scrolls to it. The
+    /// box is focused and its text is selected up to the extension. A rename that is still open is
+    /// committed. Returns whether `key` has a row.
+    pub fn begin_rename(&mut self, cx: &mut EventCx, key: NodeKey) -> bool {
+        let (Some(node), Some(row)) = (find(&self.roots, key), self.row_of(key)) else {
+            return false;
+        };
         let name = node.entry.name.clone();
         let stem = if node.entry.is_folder() {
             name.len()
         } else {
             node.entry.display_name(false).len()
         };
+        self.end_rename(cx, true);
+        self.reveal_row(row);
         let mut text_box = TextBox::new(&self.strings.rename, &name, self.clipboard.clone())
             .with_motion(self.motion);
         text_box.set_selection(0, stem);
@@ -884,10 +956,30 @@ impl SidebarView {
             original: name,
             text_box,
         });
+        // The frame being painted may have been laid out already.
+        self.place_rename(&mut LayoutCx::new(
+            box_id,
+            cx.theme,
+            cx.scale,
+            cx.text,
+            &mut *cx.focus,
+            &mut *cx.requests,
+        ));
         cx.invalidate(self.bounds);
         true
     }
 
+    /// Puts the rename box over its row.
+    fn place_rename(&mut self, cx: &mut LayoutCx) {
+        if let Some(rect) = self.rename_rect()
+            && let Some(rename) = self.rename.as_mut()
+        {
+            let id = rename.text_box.id();
+            rename.text_box.arrange(&mut cx.for_widget(id), rect);
+        }
+    }
+
+    /// Closes the rename box. The keyboard goes back to the tree unless another control has it.
     fn end_rename(&mut self, cx: &mut EventCx, commit: bool) {
         let Some(rename) = self.rename.take() else {
             return;
@@ -901,7 +993,10 @@ impl SidebarView {
         } else {
             self.events.push(SidebarEvent::RenameCancelled(rename.key));
         }
-        cx.focus.focus(self.tree_id);
+        let box_id = rename.text_box.id();
+        if cx.focus.focused().is_none_or(|id| id == box_id) {
+            cx.focus.focus(self.tree_id);
+        }
         cx.invalidate(self.bounds);
     }
 
@@ -914,14 +1009,18 @@ impl SidebarView {
             x,
             row.y + 2.0,
             (row.right() - BAR_WIDTH - x - 4.0).max(0.0),
-            ROW_HEIGHT - 4.0,
+            self.name_height() - 4.0,
         ))
     }
 
-    fn valid_target(&self, source: NodeKey, folder: NodeKey) -> bool {
-        let inside_source = find(&self.roots, source).is_some_and(|node| node.contains(folder));
-        let current_parent = parent_of(&self.roots, source).unwrap_or(self.root_key);
-        !inside_source && folder != current_parent
+    /// The folder that takes `source` when it is dropped at `point`. A move into the folder it is
+    /// in changes nothing, a copy there does; a folder never goes into itself.
+    fn target_for(&self, source: NodeKey, point: Point, copy: bool) -> Option<NodeKey> {
+        self.drop_target_at(point).filter(|&folder| {
+            let inside_source = find(&self.roots, source).is_some_and(|node| node.contains(folder));
+            let current_parent = parent_of(&self.roots, source).unwrap_or(self.root_key);
+            !inside_source && (copy || folder != current_parent)
+        })
     }
 
     fn header_pointer(&mut self, cx: &mut EventCx, event: &PointerEvent) -> EventResult {
@@ -982,8 +1081,14 @@ impl SidebarView {
                 EventResult::handled_with_focus()
             }
             (PointerEventKind::Move, _) => self.pointer_move(cx, event, row),
-            (PointerEventKind::Enter, _) => self.hover_to(cx, row),
+            (PointerEventKind::Enter, _) => self.hover_to(cx, Some(event.position)),
             (PointerEventKind::Leave, _) if self.press.is_none() => self.hover_to(cx, None),
+            (PointerEventKind::Cancel, _) if self.press.is_some() => {
+                self.cancel_drag();
+                cx.release_pointer();
+                cx.invalidate(self.bounds);
+                EventResult::handled()
+            }
             (PointerEventKind::Up, Some(PointerButton::Left)) if self.press.is_some() => {
                 self.press = None;
                 cx.release_pointer();
@@ -1007,9 +1112,7 @@ impl SidebarView {
             cx.set_cursor(Cursor::Hand);
         }
         if let Some(drag) = self.drag {
-            let target = self
-                .drop_target_at(event.position)
-                .filter(|folder| self.valid_target(drag.source, *folder));
+            let target = self.target_for(drag.source, event.position, event.mods.ctrl());
             self.drag = Some(Drag { target, ..drag });
             cx.invalidate(self.bounds);
             return EventResult::handled();
@@ -1025,13 +1128,23 @@ impl SidebarView {
             }
             return EventResult::handled();
         }
-        self.hover_to(cx, row)
+        self.hover_to(cx, Some(event.position))
+    }
+
+    /// Ends the press or drag in progress without effect.
+    fn cancel_drag(&mut self) {
+        self.press = None;
+        if let Some(drag) = self.drag.take() {
+            self.events.push(SidebarEvent::DragCancelled(drag.source));
+        }
     }
 
     fn finish_drag(&mut self, drag: Drag, event: &PointerEvent) {
         let copy = event.mods.ctrl();
         let outside = !self.bounds.contains(event.position);
-        self.events.push(match drag.target {
+        // The release decides: no move may have come after the one that started the drag.
+        let target = self.target_for(drag.source, event.position, copy);
+        self.events.push(match target {
             Some(target_folder) => SidebarEvent::Dropped {
                 source: drag.source,
                 target_folder,
@@ -1046,11 +1159,16 @@ impl SidebarView {
         });
     }
 
-    fn hover_to(&mut self, cx: &mut EventCx, hover: Option<usize>) -> EventResult {
-        if hover == self.hover {
+    fn hovered_row(&self) -> Option<usize> {
+        self.hover.and_then(|at| self.row_at(at))
+    }
+
+    fn hover_to(&mut self, cx: &mut EventCx, hover: Option<Point>) -> EventResult {
+        let before = self.hovered_row();
+        self.hover = hover;
+        if self.hovered_row() == before {
             return EventResult::ignored();
         }
-        self.hover = hover;
         cx.invalidate(self.bounds);
         EventResult::handled()
     }
@@ -1062,15 +1180,14 @@ impl SidebarView {
     }
 
     fn key(&mut self, key: &KeyEvent, cx: &mut EventCx) -> bool {
-        if key.vk == vk::ESCAPE
-            && let Some(drag) = self.drag.take()
-        {
-            self.events.push(SidebarEvent::DragCancelled(drag.source));
-            self.press = None;
+        if key.vk == vk::ESCAPE && self.drag.is_some() {
+            self.cancel_drag();
             return true;
         }
         let current = self.selected.and_then(|k| self.row_of(k));
         if key.vk == vk::APPS || (key.vk == vk::F10 && key.mods == crate::input::Modifiers::SHIFT) {
+            // The menu opens at the entry, which may be scrolled out of view.
+            self.reveal_selection();
             let at = current.map_or(self.list_rect().origin(), |index| {
                 let rect = self.row_rect(index);
                 Point::new(rect.x + rect.width / 2.0, rect.bottom())
@@ -1124,9 +1241,13 @@ impl SidebarView {
             vk::RIGHT => {
                 let Some(index) = current else { return true };
                 let row = self.rows[index].clone();
+                let first_child = self
+                    .rows
+                    .get(index + 1)
+                    .is_some_and(|next| next.depth > row.depth);
                 if row.expandable && !row.expanded {
                     self.user_expand(row.key, true);
-                } else if row.expanded && index < last {
+                } else if first_child {
                     self.select_row(index + 1);
                 }
                 true
@@ -1165,20 +1286,57 @@ impl SidebarView {
         node
     }
 
-    /// Carries out an access action on the row whose access node has id `item`.
+    /// Carries out an access action on the row, the tree, the header button or the rename box
+    /// whose access node has id `item`.
     pub fn perform_item(
         &mut self,
         cx: &mut EventCx,
         item: WidgetId,
         action: &AccessAction,
     ) -> bool {
-        let Some(index) = self.rows.iter().position(|row| row.id == item) else {
-            return false;
+        let done = if let Some(index) = self.rows.iter().position(|row| row.id == item) {
+            self.perform_row(cx, index, action)
+        } else if item == self.tree_id {
+            self.perform_tree(cx, action)
+        } else if item == self.more.id() {
+            self.more.perform(&mut cx.for_widget(item), action)
+        } else if item == self.new.id() {
+            self.new.perform(&mut cx.for_widget(item), action)
+        } else if let Some(rename) = self
+            .rename
+            .as_mut()
+            .filter(|rename| rename.text_box.id() == item)
+        {
+            rename.text_box.perform(&mut cx.for_widget(item), action)
+        } else {
+            false
         };
+        self.collect_menus();
+        if done {
+            cx.invalidate(self.bounds);
+        }
+        done
+    }
+
+    fn perform_tree(&mut self, cx: &mut EventCx, action: &AccessAction) -> bool {
+        match action {
+            AccessAction::Focus => perform_focus(&mut cx.for_widget(self.tree_id)),
+            AccessAction::ScrollTo {
+                vertical: Some(percent),
+                ..
+            } => {
+                self.bar.model_mut().jump_percent(*percent);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn perform_row(&mut self, cx: &mut EventCx, index: usize, action: &AccessAction) -> bool {
         let key = self.rows[index].key;
         let expandable = self.rows[index].expandable;
-        let done = match action {
-            AccessAction::Select => {
+        match action {
+            AccessAction::Select | AccessAction::Focus => {
                 self.select_row(index);
                 cx.focus.focus(self.tree_id);
                 true
@@ -1200,11 +1358,7 @@ impl SidebarView {
                 true
             }
             _ => false,
-        };
-        if done {
-            cx.invalidate(self.bounds);
         }
-        done
     }
 
     fn paint_row(&self, cx: &PaintCx, canvas: &mut dyn Canvas, index: usize) {
@@ -1216,6 +1370,7 @@ impl SidebarView {
         let radius = CornerRadii::uniform(tokens.metrics.control_radius);
         let pill = rect.inset(Insets::symmetric(4.0, 2.0));
         let selected = self.selected == Some(row.key);
+        let hovered = self.hovered_row() == Some(index);
         if selected {
             canvas.fill_rounded_rect(pill, radius, tokens.pressed_bg);
             canvas.fill_rounded_rect(
@@ -1223,17 +1378,25 @@ impl SidebarView {
                 CornerRadii::uniform(1.5),
                 tokens.accent,
             );
-        } else if self.hover == Some(index) {
+        } else if hovered {
             canvas.fill_rounded_rect(pill, radius, tokens.hover_bg);
         }
+        let readable = |resting| {
+            if selected || hovered {
+                text_on_fill(cx.theme, resting)
+            } else {
+                resting
+            }
+        };
         let dragged = self.drag.is_some_and(|drag| drag.source == row.key);
-        let color = if entry.hidden {
+        let color = readable(if entry.hidden {
             tokens.text_disabled
         } else if entry.is_dimmed() || dragged {
             tokens.text_muted
         } else {
             tokens.text
-        };
+        });
+        let muted = readable(tokens.text_muted);
         let chevron = self.chevron_rect(index);
         if row.expandable {
             let symbol = if row.expanded {
@@ -1265,7 +1428,7 @@ impl SidebarView {
             Point::new(self.icon_x(index), rect.center().y),
         );
         let name = entry.display_name(self.options.show_extensions);
-        let label = layout_line(cx.text, cx.theme, name, FONT_SIZE);
+        let label = layout_line(cx.text, cx.theme, name, self.font_size);
         let label_x = self.label_x(index);
         let clip = Rect::new(
             label_x,
@@ -1283,8 +1446,8 @@ impl SidebarView {
                 rect.height / 2.0 - 2.0,
             );
             draw_left_centered(canvas, label.as_ref(), label_x, top, color);
-            let date = layout_line(cx.text, cx.theme, &entry.modified, 12.0);
-            draw_left_centered(canvas, date.as_ref(), label_x, bottom, tokens.text_muted);
+            let date = layout_line(cx.text, cx.theme, &entry.modified, self.font_size - 1.0);
+            draw_left_centered(canvas, date.as_ref(), label_x, bottom, muted);
         } else {
             draw_left_centered(canvas, label.as_ref(), label_x, rect, color);
         }
@@ -1294,7 +1457,7 @@ impl SidebarView {
                 CLOUD,
                 IconFont::SegoeFluent,
                 CHEVRON_SIZE,
-                tokens.text_muted,
+                muted,
                 Point::new(rect.right() - BAR_WIDTH - ICON, rect.center().y),
             );
         }
@@ -1358,12 +1521,7 @@ impl Widget for SidebarView {
             Rect::new(list.right() - BAR_WIDTH, list.y, BAR_WIDTH, list.height),
         );
         cx.for_widget(self.tree_id).add_tab_stop();
-        if let Some(rect) = self.rename_rect()
-            && let Some(rename) = self.rename.as_mut()
-        {
-            let id = rename.text_box.id();
-            rename.text_box.arrange(&mut cx.for_widget(id), rect);
-        }
+        self.place_rename(cx);
     }
 
     fn paint(&self, cx: &PaintCx, canvas: &mut dyn Canvas) {
@@ -1372,7 +1530,7 @@ impl Widget for SidebarView {
         }
         let tokens = &cx.theme.tokens;
         let header = self.header_rect();
-        let style = ui_style(cx.theme, FONT_SIZE).with_weight(FontWeight::SEMIBOLD);
+        let style = ui_style(cx.theme, self.font_size).with_weight(FontWeight::SEMIBOLD);
         let name = cx
             .text
             .layout(&self.root_name, &style, &[], &[], f32::INFINITY);
@@ -1390,8 +1548,8 @@ impl Widget for SidebarView {
         let list = self.list_rect();
         canvas.push_clip_rect(list);
         if self.rows.is_empty() {
-            let text = layout_line(cx.text, cx.theme, &self.strings.empty, FONT_SIZE);
-            let row = Rect::new(list.x, list.y, list.width, ROW_HEIGHT);
+            let text = layout_line(cx.text, cx.theme, &self.strings.empty, self.font_size);
+            let row = Rect::new(list.x, list.y, list.width, self.row_height());
             draw_left_centered(canvas, text.as_ref(), list.x + 12.0, row, tokens.text_muted);
         }
         for index in self.visible_range() {
@@ -1407,23 +1565,27 @@ impl Widget for SidebarView {
                 2.0,
             );
         }
-        canvas.pop_clip();
         if let Some(rename) = &self.rename {
             rename
                 .text_box
                 .paint(&cx.for_widget(rename.text_box.id()), canvas);
         }
+        canvas.pop_clip();
         self.bar.paint(&cx.for_widget(self.bar.id()), canvas);
     }
 
     fn event(&mut self, cx: &mut EventCx, e: &Event) -> EventResult {
+        let list = self.list_rect();
         if let Some(rename) = self.rename.as_mut() {
             let box_id = rename.text_box.id();
             let ends = match e {
                 Event::Key(key) if key.is_down && key.vk == vk::ESCAPE => Some(false),
+                Event::Focus(FocusEvent::Lost) => Some(true),
+                // The part of the box that is scrolled out of the list is not there.
                 Event::Pointer(p)
                     if p.kind == PointerEventKind::Down
-                        && !rename.text_box.bounds().contains(p.position) =>
+                        && !(list.contains(p.position)
+                            && rename.text_box.bounds().contains(p.position)) =>
                 {
                     Some(true)
                 }
@@ -1434,7 +1596,10 @@ impl Widget for SidebarView {
                 if matches!(e, Event::Key(_)) {
                     return EventResult::handled();
                 }
-            } else if !matches!(e, Event::Wheel(_) | Event::AnimationFrame(_)) {
+            } else if !matches!(
+                e,
+                Event::Wheel(_) | Event::AnimationFrame(_) | Event::Timer(_)
+            ) {
                 let result = rename.text_box.event(&mut cx.for_widget(box_id), e);
                 if rename.text_box.take_submitted() {
                     self.end_rename(cx, true);
@@ -1464,6 +1629,18 @@ impl Widget for SidebarView {
                     // Header buttons take Space/Enter through their own focus.
                     self.forward_to_buttons(cx, e)
                 }
+            }
+            Event::Text(text) if cx.focus.is_focused(self.tree_id) => {
+                if self.select_typed(cx, &text.0) {
+                    cx.invalidate(self.bounds);
+                    EventResult::handled()
+                } else {
+                    EventResult::ignored()
+                }
+            }
+            Event::Timer(id) => {
+                self.type_ahead.on_timer(*id);
+                EventResult::ignored()
             }
             Event::Key(_) | Event::Focus(FocusEvent::Gained | FocusEvent::Lost) => {
                 let result = self.forward_to_buttons(cx, e);
@@ -1531,10 +1708,13 @@ impl Widget for SidebarView {
         );
         let mut children = vec![self.header_id, self.tree_id];
         if let Some(rename) = &self.rename {
-            rename
-                .text_box
-                .access(&cx.for_widget(rename.text_box.id()), out);
-            children.push(rename.text_box.id());
+            let id = rename.text_box.id();
+            rename.text_box.access(&cx.for_widget(id), out);
+            let node = out.node(id).cloned();
+            let mut node = node.expect("a text box inserts its own node");
+            node.state.offscreen = !node.bounds.intersects(self.list_rect());
+            out.insert(node);
+            children.push(id);
         }
         out.insert(
             AccessNode::new(self.id, Role::Pane, self.strings.label.clone(), self.bounds)
@@ -1562,6 +1742,12 @@ impl SidebarView {
         let new_id = self.new.id();
         let more = self.more.event(&mut cx.for_widget(more_id), e);
         let new = self.new.event(&mut cx.for_widget(new_id), e);
+        self.collect_menus();
+        more.or(new)
+    }
+
+    /// Reports the menus of the header buttons that were activated.
+    fn collect_menus(&mut self) {
         for (menu, button) in [
             (HeaderMenu::Options, &mut self.more),
             (HeaderMenu::New, &mut self.new),
@@ -1574,7 +1760,6 @@ impl SidebarView {
                 });
             }
         }
-        more.or(new)
     }
 }
 
@@ -1584,7 +1769,7 @@ mod tests {
     use crate::canvas::DrawOp;
     use crate::input::{Modifiers, PointerType, TextInput, WheelEvent};
     use crate::services::MemoryClipboard;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1853,6 +2038,61 @@ mod tests {
         // Without dates the row is back to 32 DIPs.
         f.view.set_options(SidebarOptions::default());
         assert_eq!(f.view.row_rect(1).height, 32.0);
+    }
+
+    #[test]
+    fn the_font_size_scales_the_names_the_rows_and_the_rename_box() {
+        let mut f = fixture(SidebarOptions::default());
+        let name_height = |f: &mut Fixture, name: &str| {
+            f.harness
+                .paint(&f.view)
+                .ops()
+                .find_map(|op| match op {
+                    DrawOp::Text { text, size, .. } if text == name => Some(size.height),
+                    _ => None,
+                })
+                .expect("the text is painted")
+        };
+        let (row, root) = (name_height(&mut f, "docs"), name_height(&mut f, "Notes"));
+        f.view.set_font_size(24.0);
+        assert_eq!(f.view.row_rect(1).y, 120.0 + 47.0);
+        assert_eq!(f.view.row_rect(1).height, 47.0);
+        assert!(name_height(&mut f, "docs") > row);
+        assert!(name_height(&mut f, "Notes") > root);
+        // A click finds the taller row, and the rename box covers it.
+        f.click_row(2);
+        assert_eq!(f.view.selected_key(), f.view.row_key(2));
+        f.focus_tree();
+        assert!(f.key(vk::F2));
+        assert_eq!(f.view.rename_rect().map(|rect| rect.height), Some(43.0));
+        assert!(f.key(vk::ESCAPE));
+
+        // With dates both lines of a row grow; the smallest size shrinks them.
+        f.view.set_options(SidebarOptions {
+            show_modified: true,
+            ..SidebarOptions::default()
+        });
+        assert_eq!(f.view.row_rect(0).height, 78.0);
+        // Only rows in view are painted, and the one with the date is below the others.
+        f.view.select_key(7);
+        let date = name_height(&mut f, "1 Oct 2026");
+        f.view.set_font_size(9.0);
+        assert_eq!(f.view.row_rect(0).height, 38.0);
+        assert!(name_height(&mut f, "1 Oct 2026") < date);
+    }
+
+    #[test]
+    fn a_new_font_size_keeps_the_list_at_the_same_entry() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        f.layout();
+        f.view.bar.model_mut().jump(10.0 * ROW_HEIGHT);
+        assert_eq!(f.view.visible_range().start, 10);
+        f.view.set_font_size(24.0);
+        assert_eq!(f.view.scroll_offset(), 470.0);
+        assert_eq!(f.view.visible_range().start, 10);
+        f.view.set_font_size(13.0);
+        assert_eq!(f.view.scroll_offset(), 320.0);
     }
 
     #[test]
@@ -2508,6 +2748,34 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_the_app_takes_over_ends_without_an_event() {
+        let mut f = fixture(SidebarOptions::default());
+        assert_eq!(f.view.take_drag(), None);
+        let readme = f.row_center(5);
+        f.harness.pointer(
+            &mut f.view,
+            PointerEventKind::Down,
+            Some(PointerButton::Left),
+            readme,
+        );
+        assert_eq!(f.view.take_drag(), None, "a press is no drag yet");
+        let away = Point::new(readme.x + 30.0, readme.y);
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Move, None, away);
+        f.view.take_events();
+        assert_eq!(f.view.take_drag(), Some(7));
+        // The release that belonged to the drag does nothing any more.
+        let up = f.harness.pointer(
+            &mut f.view,
+            PointerEventKind::Up,
+            Some(PointerButton::Left),
+            away,
+        );
+        assert!(!up.handled);
+        assert!(f.view.take_events().is_empty());
+    }
+
+    #[test]
     fn refreshing_follows_changes_on_disk_and_drops_removed_selection() {
         let mut f = fixture(SidebarOptions::default());
         f.view.user_expand(1, true);
@@ -3001,5 +3269,360 @@ mod tests {
         assert!(!f.harness.requests.take_invalidation().is_clean());
         f.harness.run_animations(&mut f.view);
         assert_eq!(f.view.scroll_offset(), f.view.bar.model().target());
+    }
+
+    /// Scrolls the list by `down` DIPs at once and lays the sidebar out again.
+    fn scroll_down(f: &mut Fixture, down: f32) {
+        let position = f.view.list_rect().center();
+        f.harness.send(
+            &mut f.view,
+            Event::Wheel(WheelEvent {
+                delta: Point::new(0.0, -down),
+                precise: true,
+                position,
+                mods: Modifiers::NONE,
+            }),
+        );
+        f.layout();
+    }
+
+    fn rename(f: &mut Fixture, key: NodeKey) {
+        let id = f.view.id();
+        let mut cx = f.harness.event_cx(id);
+        assert!(f.view.begin_rename(&mut cx, key));
+    }
+
+    fn rename_bounds(f: &Fixture) -> Rect {
+        f.view.rename.as_ref().expect("renaming").text_box.bounds()
+    }
+
+    fn perform(f: &mut Fixture, item: WidgetId, action: AccessAction) -> bool {
+        let id = f.view.id();
+        let mut cx = f.harness.event_cx(id);
+        f.view.perform_item(&mut cx, item, &action)
+    }
+
+    fn release(f: &mut Fixture, position: Point, mods: Modifiers) {
+        f.harness.send(
+            &mut f.view,
+            Event::Pointer(PointerEvent {
+                kind: PointerEventKind::Up,
+                button: Some(PointerButton::Left),
+                position,
+                pointer_type: PointerType::Mouse,
+                click_count: 0,
+                mods,
+            }),
+        );
+    }
+
+    #[test]
+    fn typing_selects_the_entry_whose_name_starts_that_way() {
+        let mut f = fixture(SidebarOptions::default());
+        assert!(!f.harness.text(&mut f.view, "c").handled, "no keyboard yet");
+        f.focus_tree();
+        assert!(f.harness.text(&mut f.view, "D").handled);
+        assert_eq!(f.view.selected_key(), Some(1), "docs");
+        assert!(f.harness.text(&mut f.view, "a").handled);
+        assert_eq!(f.view.selected_key(), Some(10), "data.bin");
+        assert!(f.harness.text(&mut f.view, "x").handled);
+        assert_eq!(f.view.selected_key(), Some(10), "nothing starts with dax");
+        assert!(!f.harness.text(&mut f.view, "\u{8}").handled);
+        // After a pause the next letter starts a new search.
+        let timer = f.harness.requests.timers().last();
+        let pause = Event::Timer(timer.expect("a pause ends the search").id());
+        f.harness.send(&mut f.view, pause);
+        assert!(f.harness.text(&mut f.view, "re").handled);
+        assert_eq!(f.view.selected_key(), Some(7), "readme.md");
+    }
+
+    #[test]
+    fn a_rename_ends_with_the_new_name_when_the_keyboard_leaves_the_box() {
+        let mut f = fixture(SidebarOptions::default());
+        rename(&mut f, 7);
+        assert_eq!(f.view.rename_box(), f.harness.focus.focused());
+        f.harness.text(&mut f.view, "notes");
+        let elsewhere = f.view.new.id();
+        assert!(f.harness.focus.focus(elsewhere));
+        f.harness.send(&mut f.view, Event::Focus(FocusEvent::Lost));
+        assert_eq!(
+            f.view.take_events(),
+            vec![SidebarEvent::RenameCommitted {
+                key: 7,
+                name: "notes.md".to_owned()
+            }]
+        );
+        assert_eq!(f.view.rename_box(), None);
+        assert_eq!(
+            f.harness.focus.focused(),
+            Some(elsewhere),
+            "the tree does not take the keyboard back"
+        );
+    }
+
+    #[test]
+    fn a_second_rename_commits_the_one_that_is_open() {
+        let mut f = fixture(SidebarOptions::default());
+        rename(&mut f, 7);
+        f.harness.text(&mut f.view, "notes");
+        rename(&mut f, 9);
+        assert_eq!(
+            f.view.take_events(),
+            vec![SidebarEvent::RenameCommitted {
+                key: 7,
+                name: "notes.md".to_owned()
+            }]
+        );
+        assert_eq!(f.view.renaming(), Some(9));
+        assert_eq!(f.view.rename_box(), f.harness.focus.focused());
+    }
+
+    #[test]
+    fn the_rename_box_is_scrolled_to_and_then_scrolls_with_its_row_behind_the_list_edges() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        let list = f.view.list_rect();
+        f.view.select_key(139);
+        f.view.bar.model_mut().jump_percent(0.0);
+        f.focus_tree();
+        assert!(f.key(vk::F2));
+        // It is in place before the next layout, so the frame being painted shows it.
+        let opened = rename_bounds(&f);
+        assert!(opened.y > list.y && opened.bottom() < list.bottom());
+
+        f.harness.text(&mut f.view, "zz");
+        scroll_down(&mut f, -16.0);
+        let moved = rename_bounds(&f);
+        assert_eq!(moved.y, opened.y + 16.0);
+        assert!(moved.bottom() > list.bottom());
+        let canvas = f.harness.paint(&f.view);
+        let mut clips = Vec::new();
+        let mut painted = 0;
+        for op in canvas.ops() {
+            match op {
+                DrawOp::PushClipRect(rect) => clips.push(*rect),
+                DrawOp::PopClip => {
+                    clips.pop();
+                }
+                DrawOp::Text { text, .. } if text == "zz.md" => {
+                    painted += 1;
+                    assert!(clips.contains(&list), "cut off at the edge of the list");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(painted, 1);
+    }
+
+    #[test]
+    fn a_rename_box_scrolled_under_the_header_leaves_the_header_buttons_free() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        rename(&mut f, 1);
+        scroll_down(&mut f, 20.0);
+        let button = f.view.new.bounds();
+        let both = Point::new(button.x + 2.0, button.bottom() - 6.0);
+        assert!(rename_bounds(&f).contains(both));
+        f.harness.click(&mut f.view, both);
+        assert_eq!(
+            f.view.take_events(),
+            vec![
+                SidebarEvent::RenameCancelled(1),
+                SidebarEvent::HeaderMenu {
+                    menu: HeaderMenu::New,
+                    anchor: Point::new(button.x, button.bottom())
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn assistive_technology_presses_the_header_buttons_and_fills_in_the_rename_box() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        let (more, new) = (f.view.more.id(), f.view.new.id());
+        assert!(perform(&mut f, more, AccessAction::Invoke));
+        assert!(perform(&mut f, new, AccessAction::Invoke));
+        let menus = [
+            (HeaderMenu::Options, f.view.more.bounds()),
+            (HeaderMenu::New, f.view.new.bounds()),
+        ]
+        .map(|(menu, button)| SidebarEvent::HeaderMenu {
+            menu,
+            anchor: Point::new(button.x, button.bottom()),
+        });
+        assert_eq!(f.view.take_events(), menus);
+
+        rename(&mut f, 100);
+        let edit = f.view.rename_box().expect("renaming");
+        let shown = f.harness.tree(&f.view);
+        assert!(!shown.node(edit).expect("the box").state.offscreen);
+        scroll_down(&mut f, 600.0);
+        let scrolled = f.harness.tree(&f.view);
+        assert!(scrolled.node(edit).expect("the box").state.offscreen);
+        let name = AccessAction::SetValue("plan.md".to_owned());
+        assert!(perform(&mut f, edit, name));
+        assert!(f.key(vk::RETURN));
+        assert_eq!(
+            f.view.take_events(),
+            vec![SidebarEvent::RenameCommitted {
+                key: 100,
+                name: "plan.md".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn assistive_technology_focuses_and_scrolls_the_tree() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        let (tree, header) = (f.view.tree_id, f.view.new.id());
+        assert!(perform(&mut f, tree, AccessAction::Focus));
+        assert!(f.harness.focus.is_focused(tree));
+        let end = AccessAction::ScrollTo {
+            horizontal: None,
+            vertical: Some(100.0),
+        };
+        assert!(perform(&mut f, tree, end));
+        assert_eq!(
+            f.view.scroll_offset(),
+            f.view.bar.model().max_offset(),
+            "at the end"
+        );
+        assert!(!perform(&mut f, tree, AccessAction::Invoke));
+        // The focus of a row is its selection in the focused tree.
+        f.harness.focus.focus(header);
+        let row = f.view.rows[1].id;
+        assert!(perform(&mut f, row, AccessAction::Focus));
+        assert_eq!(f.view.selected_key(), Some(2));
+        assert!(f.harness.focus.is_focused(tree));
+    }
+
+    #[test]
+    fn the_selected_and_the_hovered_name_are_readable_in_high_contrast() {
+        let mut f = fixture(SidebarOptions::default());
+        f.harness.theme = contrast_theme();
+        let tokens = f.harness.theme.tokens;
+        f.view.select_key(1);
+        let at = f.row_center(1);
+        f.harness.hover(&mut f.view, at);
+        let canvas = f.harness.paint(&f.view);
+        let color_of = |name: &str| {
+            canvas.ops().find_map(|op| match op {
+                DrawOp::Text { text, color, .. } if text == name => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(color_of("docs"), Some(tokens.hover_text));
+        assert_eq!(color_of("empty"), Some(tokens.hover_text));
+        assert_eq!(color_of("readme.md"), Some(tokens.text));
+    }
+
+    #[test]
+    fn the_highlight_stays_under_the_pointer_while_the_list_scrolls() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        let at = f.row_center(2);
+        f.harness.hover(&mut f.view, at);
+        assert_eq!(f.view.hovered_row(), Some(2));
+        scroll_down(&mut f, 64.0);
+        assert_eq!(f.view.hovered_row(), Some(4));
+    }
+
+    #[test]
+    fn right_enters_an_expanded_folder_only_when_it_has_entries() {
+        let mut f = fixture(SidebarOptions::default());
+        f.focus_tree();
+        f.view.select_key(2);
+        assert!(f.key(vk::RIGHT));
+        assert_eq!(f.view.is_expanded(2), Some(true));
+        assert!(f.key(vk::RIGHT));
+        assert_eq!(f.view.selected_key(), Some(2), "not the entry below it");
+    }
+
+    #[test]
+    fn the_context_key_opens_the_menu_at_the_entry_even_when_it_was_scrolled_away() {
+        let mut f = fixture(SidebarOptions::default());
+        many_files(&mut f);
+        f.focus_tree();
+        f.view.select_key(1);
+        scroll_down(&mut f, 300.0);
+        assert!(f.key(vk::APPS));
+        let row = f.view.row_rect(0);
+        assert!(f.view.list_rect().contains(row.center()));
+        assert_eq!(
+            f.view.take_events(),
+            vec![SidebarEvent::ContextMenu {
+                key: Some(1),
+                at: Point::new(row.center().x, row.bottom())
+            }]
+        );
+    }
+
+    #[test]
+    fn a_drop_goes_where_the_button_is_released() {
+        let mut f = fixture(SidebarOptions::default());
+        let (readme, folder) = (f.row_center(5), f.row_center(1));
+        let blank = Point::new(100.0, 460.0);
+        let left = Some(PointerButton::Left);
+        // One quick move starts the drag; no other comes before the release.
+        let mut drag = |to: Point, mods: Modifiers| {
+            f.harness
+                .pointer(&mut f.view, PointerEventKind::Down, left, readme);
+            f.harness
+                .pointer(&mut f.view, PointerEventKind::Move, None, to);
+            release(&mut f, to, mods);
+            f.view.take_events().pop()
+        };
+        assert_eq!(
+            drag(folder, Modifiers::NONE),
+            Some(SidebarEvent::Dropped {
+                source: 7,
+                target_folder: 2,
+                copy: false
+            })
+        );
+        // In the folder it is in, there is nothing to move, but a copy to make.
+        assert_eq!(
+            drag(blank, Modifiers::NONE),
+            Some(SidebarEvent::DragCancelled(7))
+        );
+        assert_eq!(
+            drag(blank, Modifiers::CTRL),
+            Some(SidebarEvent::Dropped {
+                source: 7,
+                target_folder: 0,
+                copy: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_drag_that_loses_the_pointer_is_cancelled() {
+        let mut f = fixture(SidebarOptions::default());
+        let (readme, folder) = (f.row_center(5), f.row_center(1));
+        let left = Some(PointerButton::Left);
+        let gone = Point::new(-1.0, -1.0);
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Down, left, readme);
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Move, None, folder);
+        f.view.take_events();
+        let lost = f
+            .harness
+            .pointer(&mut f.view, PointerEventKind::Cancel, None, gone);
+        assert!(lost.handled);
+        assert_eq!(f.view.take_events(), vec![SidebarEvent::DragCancelled(7)]);
+        assert_eq!(f.harness.capture.owner(), None);
+        release(&mut f, folder, Modifiers::NONE);
+        assert!(f.view.take_events().is_empty());
+        // A press that has not become a drag ends as well: the next move starts none.
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Down, left, readme);
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Cancel, None, gone);
+        f.harness
+            .pointer(&mut f.view, PointerEventKind::Move, None, folder);
+        assert!(f.view.take_events().is_empty());
     }
 }

@@ -36,6 +36,12 @@ const POINTS_PER_INCH: f64 = 72.0;
 /// The virtual file a diagram picture export reads its SVG from.
 const DIAGRAM_PICTURE: &str = "ssw-diagram-0.svg";
 
+/// Most pixels of a rasterized page: they take 400 MB.
+const MAX_PAGE_PIXELS: f64 = 100_000_000.0;
+
+/// Most pixels along one side of a rasterized page.
+const MAX_PAGE_SIDE: f64 = 65_535.0;
+
 /// White space around an exported diagram picture, in points.
 const DIAGRAM_MARGIN_PT: f32 = 8.0;
 
@@ -206,7 +212,7 @@ impl Exporter {
     ) -> TypstDocument {
         let parsed = parse_document(markdown);
         markdown_to_typst(markdown, &parsed, options, diagrams, &|dest| {
-            self.world.file_available(dest)
+            self.world.image_format(dest)
         })
     }
 
@@ -294,15 +300,12 @@ impl Exporter {
             ),
             files: vec![(DIAGRAM_PICTURE.to_owned(), svg.as_bytes().to_vec())],
         })?;
-        let render = RenderOptions {
-            pixel_per_pt: Scalar::new(f64::from(dpi) / POINTS_PER_INCH),
-            render_bleed: false,
-        };
         // A document with one picture always has exactly one page.
         Ok(document
             .pages()
             .first()
             .map(|page| {
+                let render = render_options(page, f64::from(dpi) / POINTS_PER_INCH);
                 let pixmap = typst_render::render(page, &render);
                 encode(
                     RasterFormat::Png,
@@ -326,17 +329,35 @@ impl Exporter {
         check_resolution(dpi)?;
         let document = self.compile(markdown, options, diagrams)?;
         let selected = pages.indices(document.pages().len())?;
-        let render = RenderOptions {
-            pixel_per_pt: Scalar::new(f64::from(dpi) / POINTS_PER_INCH),
-            render_bleed: false,
-        };
         Ok(document.pages()[selected]
             .iter()
             .map(|page| {
+                let render = render_options(page, f64::from(dpi) / POINTS_PER_INCH);
                 let pixmap = typst_render::render(page, &render);
                 encode(format, pixmap.width(), pixmap.height(), pixmap.data())
             })
             .collect())
+    }
+}
+
+impl Drop for Exporter {
+    /// The decoded images of the exported documents live in Typst's cache; nobody needs them
+    /// after the export.
+    fn drop(&mut self) {
+        comemo::evict(0);
+    }
+}
+
+/// Options that rasterize `page` at `pixel_per_pt`, or as sharp as [`MAX_PAGE_PIXELS`] and
+/// [`MAX_PAGE_SIDE`] allow when that would be too large to hold.
+pub(crate) fn render_options(page: &Page, pixel_per_pt: f64) -> RenderOptions {
+    let (width, height) = (page.frame.width().to_pt(), page.frame.height().to_pt());
+    let sharpest = (MAX_PAGE_PIXELS / (width * height))
+        .sqrt()
+        .min(MAX_PAGE_SIDE / width.max(height));
+    RenderOptions {
+        pixel_per_pt: Scalar::new(pixel_per_pt.min(sharpest)),
+        render_bleed: false,
     }
 }
 
@@ -385,8 +406,8 @@ pub(crate) fn encode(
     premultiplied: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::new();
-    // The buffer length matches the size and the size is far below the codec limits (pages are
-    // at most a few thousand pixels wide), so encoding into memory cannot fail.
+    // The buffer length matches the size and the size is within the codec limits (see
+    // [`render_options`]), so encoding into memory cannot fail.
     match format {
         RasterFormat::Png => {
             let mut pixels = Vec::with_capacity(premultiplied.len());
@@ -601,6 +622,51 @@ mod tests {
                 .to_string()
                 .contains("bad")
         );
+    }
+
+    #[test]
+    fn a_page_too_large_for_the_resolution_is_rendered_less_sharp() {
+        let world = TypstWorld::new(None);
+        let page = |width: &str, height: &str| {
+            let source = format!("#set page(width: {width}, height: {height})\nx");
+            world.compile(&source).expect("compiles").pages()[0].clone()
+        };
+        let scale = |page: &Page, wanted| render_options(page, wanted).pixel_per_pt.get();
+        assert_eq!(scale(&page("100pt", "50pt"), 4.0), 4.0);
+        // 100 million square points at one pixel each.
+        assert!((scale(&page("10000pt", "10000pt"), 4.0) - 1.0).abs() < 1e-6);
+        assert!((scale(&page("131070pt", "10pt"), 4.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_huge_diagram_is_exported_within_the_size_limit() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"3000000\" height=\"900\">\
+                   <rect width=\"3000000\" height=\"900\"/></svg>";
+        let png = Exporter::new(None)
+            .export_diagram_png(svg, 300.0)
+            .expect("renders");
+        let (width, _) = image::ImageReader::new(std::io::Cursor::new(png))
+            .with_guessed_format()
+            .expect("format")
+            .into_dimensions()
+            .expect("png");
+        assert!((60_000..=65_536).contains(&width), "{width}");
+    }
+
+    #[test]
+    fn an_export_leaves_nothing_in_the_cache() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        #[comemo::memoize]
+        fn triple(value: usize) -> usize {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            3 * value
+        }
+
+        assert_eq!(triple(5), 15);
+        drop(Exporter::new(None));
+        assert_eq!(triple(5), 15);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]

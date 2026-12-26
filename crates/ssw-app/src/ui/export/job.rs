@@ -19,6 +19,7 @@ use ssw_convert::html::{HtmlOptions, render_document};
 use ssw_convert::import::Asset;
 use ssw_convert::markdown_export::{self, percent_decode};
 use ssw_convert::textbundle;
+use ssw_core::links::readable_file;
 use ssw_core::settings::{ExportFormat, PageSize};
 use ssw_io::fs::FileSystem;
 use ssw_io::save::{Sleeper, save_atomic};
@@ -221,14 +222,14 @@ struct Assets<'a> {
 }
 
 impl Assets<'_> {
-    /// The bytes of the local file `destination` names (below the document's folder).
+    /// The bytes of the local file `destination` names (relative to the document's folder).
     fn read(&self, destination: &str) -> Option<Vec<u8>> {
         if is_external_url(destination) {
             return None;
         }
         let dir = self.dir?;
-        let decoded = percent_decode(destination);
-        self.fs.read(&dir.join(Path::new(&decoded))).ok()
+        let file = readable_file(dir, &percent_decode(destination))?;
+        self.fs.read(&file).ok()
     }
 }
 
@@ -446,7 +447,9 @@ pub fn run_export(
     }
 }
 
-/// The document with its local files copied to `attachments/` beside the target.
+/// The document with its local files copied to `attachments/` beside the target. When another
+/// file of the same name is there already, which may belong to another document, the copies go
+/// to `attachments-2/`, `attachments-3/`…
 fn export_markdown(
     job: &ExportJob,
     fs: &dyn FileSystem,
@@ -459,10 +462,19 @@ fn export_markdown(
     }
     let dir = job.target.parent().unwrap_or(Path::new(""));
     let source_dir = job.source_dir.as_deref().unwrap_or(dir);
-    let plan = markdown_export::plan(&job.markdown, source_dir);
+    let mut plan = markdown_export::plan(&job.markdown, source_dir);
+    let mut number = 1;
+    while plan.copies.iter().any(|(from, relative)| {
+        fs.read(&dir.join(relative))
+            .is_ok_and(|there| !fs.read(from).is_ok_and(|bytes| bytes == there))
+    }) {
+        number += 1;
+        let folder = format!("{}-{number}", markdown_export::ATTACHMENTS_DIR);
+        plan = markdown_export::plan_with_folder(&job.markdown, source_dir, &folder);
+    }
     for (from, relative) in &plan.copies {
         let to = dir.join(relative);
-        // Every copy is `attachments/<file name>` below `dir`, so `to` always has a parent.
+        // Every copy is `<folder>/<file name>` below `dir`, so `to` always has a parent.
         let parent = to.parent().unwrap_or(dir);
         fs.create_dir_all(parent)
             .map_err(|error| ExportFailure::write(parent, error))?;

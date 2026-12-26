@@ -10,6 +10,7 @@ use rusqlite::Connection;
 use ssw_io::paths::{
     APP_DIR_NAME, AppPaths, Environment, PORTABLE_DATA_DIR, PORTABLE_MARKER, PathsError,
 };
+use ssw_io::session::RecentKind;
 use ssw_io::store::{MIGRATIONS, Store, StoreError, latest_schema_version, path_key};
 use tempfile::tempdir;
 
@@ -240,6 +241,104 @@ fn every_older_schema_is_migrated_to_the_latest() {
     }
 }
 
+/// A database as the schema version `version` left it.
+fn at_version(path: &Path, version: usize) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    for sql in &MIGRATIONS[..version] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", version as i64)
+        .unwrap();
+    conn
+}
+
+#[test]
+fn files_that_shared_a_key_are_separated_by_their_paths() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    {
+        // Version 5 had the Unicode uppercase as the key: one for `ısı.md` and `isi.md`.
+        let conn = at_version(&path, 5);
+        conn.execute_batch(
+            "INSERT INTO history_blobs (hash, content) VALUES (x'01', x'61'), (x'02', x'62');
+             INSERT INTO history_snapshots (key, path, created_at, reason, hash) VALUES
+                 ('C:\\N\\ISI.MD', 'C:\\n\\ısı.md', 10, 0, x'01'),
+                 ('C:\\N\\ISI.MD', 'C:\\n\\isi.md', 20, 0, x'02'),
+                 ('C:\\N\\ISI.MD', 'C:\\n\\ısı.md', 30, 1, x'02');
+             INSERT INTO recent_items (kind, key, path, opened_at) VALUES
+                 (0, 'C:\\N\\ISI.MD', 'C:\\n\\ısı.md', 30),
+                 (0, 'C:\\N\\PLAIN.MD', 'C:\\n\\plain.md', 20);
+             INSERT INTO file_view_state
+                 (key, path, caret, scroll_anchor, scroll_delta, folds, updated_at)
+                 VALUES ('C:\\N\\ISI.MD', 'C:\\n\\ısı.md', 7, 0, 0.0, '[]', 30);
+             INSERT INTO kv (key, value) VALUES
+                 ('language.C:\\N\\ISI.MD', 'tr'), ('language.C:\\N\\PLAIN.MD', 'en');
+             INSERT INTO index_roots (key, path, indexed_at) VALUES ('C:\\N', 'C:\\n', 30);",
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let (dotless, dotted) = (Path::new("C:\\n\\ısı.md"), Path::new("C:\\n\\isi.md"));
+    let times = |store: &Store, file: &Path| -> Vec<i64> {
+        let list = store.history_list(file).unwrap();
+        list.into_iter().map(|info| info.created_at).collect()
+    };
+    assert_eq!(times(&store, dotless), [30, 10]);
+    assert_eq!(times(&store, dotted), [20]);
+    assert_eq!(store.view_state(dotless).unwrap().unwrap().caret, 7);
+    assert_eq!(store.view_state(dotted).unwrap(), None);
+    // A value stored under the key of a path moves along.
+    let language = |file: &Path| {
+        let key = format!("language.{}", path_key(file).unwrap());
+        store.kv_get(&key).unwrap()
+    };
+    assert_eq!(language(dotless).as_deref(), Some("tr"));
+    assert_eq!(language(dotted), None);
+    assert_eq!(
+        language(Path::new("C:\\n\\plain.md")).as_deref(),
+        Some("en")
+    );
+    // The recent entry is found under its own path only; an unaffected one is as it was.
+    store.recent_remove(RecentKind::File, dotted).unwrap();
+    store
+        .recent_add(RecentKind::File, Path::new("C:\\n\\Plain.md"), 40)
+        .unwrap();
+    let recent: Vec<PathBuf> = store
+        .recent_items(RecentKind::File)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.path)
+        .collect();
+    assert_eq!(recent, [Path::new("C:\\n\\Plain.md"), dotless]);
+    // The index starts over: files with a shared key had replaced each other in it.
+    let roots: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM index_roots", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(roots, 0);
+}
+
+#[test]
+fn the_log_file_shrinks_again_after_a_big_transaction() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let store = Store::open(&path).unwrap();
+    let log_size = || {
+        std::fs::metadata(tmp.path().join("state.db-wal"))
+            .unwrap()
+            .len()
+    };
+    store.kv_set("big", &"x".repeat(12 * 1024 * 1024)).unwrap();
+    assert!(log_size() > 8 * 1024 * 1024, "{}", log_size());
+    // The commit above moved the content into the database, so the next one starts over.
+    store.kv_set("small", "1").unwrap();
+    assert!(log_size() <= 4 * 1024 * 1024, "{}", log_size());
+    assert_eq!(
+        store.kv_get("big").unwrap().unwrap().len(),
+        12 * 1024 * 1024
+    );
+}
+
 #[test]
 fn reopening_keeps_data_and_does_not_migrate_again() {
     let tmp = tempdir().unwrap();
@@ -362,6 +461,15 @@ fn path_keys_ignore_case_and_slash_direction() {
         a,
         path_key(Path::new("C:/Users/Ünal/Notes/Other.md")).unwrap()
     );
+}
+
+#[test]
+fn path_keys_differ_where_windows_keeps_two_files() {
+    let key = |path: &str| path_key(Path::new(path)).unwrap();
+    assert_ne!(key("C:/not/ısı.md"), key("C:/not/isi.md"));
+    assert_ne!(key("C:/not/İz.md"), key("C:/not/iz.md"));
+    assert_ne!(key("C:/not/straße.md"), key("C:/not/strasse.md"));
+    assert_eq!(key("C:/not/şeftali.md"), key("C:/NOT/ŞEFTALI.MD"));
 }
 
 #[test]

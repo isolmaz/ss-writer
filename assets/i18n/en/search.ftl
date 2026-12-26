@@ -26,7 +26,6 @@ search-replace-all = Replace all
 ## Go to line
 
 search-goto-label = Go to line
-search-goto-placeholder = Line number, 1 to { $count }
 search-goto-hint = Type a line number between 1 and { $count }
 search-goto-invalid = Not a valid line number
 
@@ -82,7 +81,6 @@ search-heading-menu = Heading level
 
 search-toolbar-label = Formatting
 search-toolbar-heading = Heading
-search-toolbar-task = Task
 search-toolbar-list = List
 search-toolbar-highlight = Highlight color
 search-toolbar-more = More formatting
@@ -92,10 +90,3 @@ search-color-yellow = Yellow
 search-color-green = Green
 search-color-blue = Blue
 search-color-purple = Purple
-
-## B I U pill
-
-search-pill-label = Text style
-search-pill-bold-glyph = B
-search-pill-italic-glyph = I
-search-pill-underline-glyph = U

@@ -26,7 +26,8 @@ use ssw_win::services::dialogs::{DialogStrings, WindowsDialogs};
 use ssw_win::window::current_os_version;
 
 fn main() -> ExitCode {
-    let args = Args::parse(std::env::args_os().skip(1));
+    let mut args = Args::parse(std::env::args_os().skip(1));
+    args.first_run = true;
     // The updater role (a copy of this executable started by `update_apply::start`) does its
     // work and leaves before anything else exists: no window, no single-instance handshake, no
     // settings, no session.

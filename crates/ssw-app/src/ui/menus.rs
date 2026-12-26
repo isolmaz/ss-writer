@@ -3,7 +3,8 @@
 
 use ssw_core::command::CommandId;
 use ssw_core::i18n::Localizer;
-use ssw_core::keymap::Keymap;
+use ssw_core::keymap::{Keymap, vk};
+use ssw_ui::input::{KeyEvent, Modifiers};
 use ssw_ui::shell::titlebar::MenuKind;
 use ssw_win::menus::{MenuEntry, MenuItem, MenuModel, Submenu};
 
@@ -14,6 +15,10 @@ use CommandId as C;
 pub struct MenuState {
     /// A document is open: editing, saving and exporting commands are enabled.
     pub has_document: bool,
+    /// The version history lies over the text: the commands that change the text do not apply.
+    pub text_covered: bool,
+    /// A text box has the keyboard: the editing commands it has itself act on it.
+    pub text_box: bool,
     /// The active document was imported from a Word / ODT / RTF file that can be written back.
     pub save_back: bool,
     /// The sidebar is shown.
@@ -76,11 +81,13 @@ impl MenuState {
     /// Whether `command` can run now: the document commands need a document, merging needs a
     /// second window, saving back needs an imported word-processor file, "Render as Markdown"
     /// needs a plain-text file, "Word wrap" a plain-text file that is shown as plain text and
-    /// "Format document" a JSON, XML or HTML document shown as plain text. The menus and the
-    /// command palette both ask this.
+    /// "Format document" a JSON, XML or HTML document shown as plain text. What changes the text
+    /// needs the text in view. The menus and the command palette both ask this.
     #[must_use]
     pub fn enabled(&self, command: CommandId) -> bool {
         match command {
+            _ if self.text_box && text_box_key(command).is_some() => true,
+            _ if self.text_covered && edits_text(command) => false,
             C::WindowMergeAll => self.other_windows,
             C::FileSaveBackToWord => self.save_back,
             C::EditFormatDocument => self.formattable,
@@ -96,6 +103,44 @@ impl MenuState {
             _ if command.group() == ssw_core::command::CommandGroup::Sidebar => self.sidebar_entry,
             _ => self.has_document || !needs_document(command),
         }
+    }
+}
+
+/// The key with which a text box carries out `command`; `None` when it has no such command.
+#[must_use]
+pub fn text_box_key(command: CommandId) -> Option<KeyEvent> {
+    let key = match command {
+        C::EditUndo => vk::Z,
+        C::EditRedo => vk::Y,
+        C::EditCut => vk::X,
+        C::EditCopy => vk::C,
+        C::EditPaste | C::EditPastePlain => vk::V,
+        C::EditSelectAll => vk::A,
+        _ => return None,
+    };
+    Some(KeyEvent::press(key, Modifiers::CTRL))
+}
+
+/// Commands that change the text of the active document, or open what changes it.
+#[must_use]
+pub fn edits_text(command: CommandId) -> bool {
+    use ssw_core::command::CommandGroup as G;
+    match command.group() {
+        G::Edit => !matches!(
+            command,
+            C::EditCopy
+                | C::EditSelectAll
+                | C::EditCopyAsPlainText
+                | C::EditCopyAsMarkdown
+                | C::EditCopyAsRichText
+                | C::EditCopyAsHtml
+        ),
+        G::Format => true,
+        G::Table => !matches!(
+            command,
+            C::TableCopyAsMarkdown | C::TableCopyAsCsv | C::TableCopyAsHtml | C::TableEditRaw
+        ),
+        _ => command == C::SearchReplace,
     }
 }
 
@@ -517,6 +562,41 @@ mod tests {
         // The other Edit commands do not look at the language.
         assert!(document.enabled(CommandId::EditInsertDate));
         assert!(!none.enabled(CommandId::EditInsertDate));
+    }
+
+    #[test]
+    fn over_the_version_history_only_a_text_box_can_be_edited_from_the_menus() {
+        let i18n = localizer_for("en");
+        let keymap = Keymap::default();
+        let covered = MenuState {
+            has_document: true,
+            formattable: true,
+            text_covered: true,
+            ..MenuState::default()
+        };
+        let in_text_box = MenuState {
+            text_box: true,
+            ..covered
+        };
+        // (menu, command, offered over the history, offered there with a text box focused)
+        for (kind, command, alone, with_text_box) in [
+            (MenuKind::Edit, CommandId::EditUndo, false, true),
+            (MenuKind::Edit, CommandId::EditPaste, false, true),
+            (MenuKind::Edit, CommandId::EditCopy, true, true),
+            (MenuKind::Edit, CommandId::EditFormatDocument, false, false),
+            (MenuKind::Edit, CommandId::SearchFind, true, true),
+            (MenuKind::Edit, CommandId::SearchReplace, false, false),
+            (MenuKind::Format, CommandId::FormatBold, false, false),
+        ] {
+            for (state, offered) in [(covered, alone), (in_text_box, with_text_box)] {
+                let menu = build_menu(kind, &i18n, &keymap, &state);
+                let found = items(&menu)
+                    .into_iter()
+                    .find(|entry| entry.id == menu_id(command))
+                    .expect("the menu lists the command");
+                assert_eq!(found.enabled, offered, "{command:?}");
+            }
+        }
     }
 
     #[test]

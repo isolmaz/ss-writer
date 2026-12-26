@@ -1721,6 +1721,20 @@ fn local_images_are_found_by_raw_or_percent_encoded_name_and_typed_by_content_fi
 }
 
 #[test]
+fn a_local_image_path_that_could_reach_another_computer_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("a.png");
+    std::fs::write(&picture, png(1)).unwrap();
+    let path = picture.to_string_lossy().replace('\\', "/");
+    let images = LocalImages::new(&RealFs, Some(tmp.path()));
+    assert_eq!(images.image(&path), Some((png(1), "image/png")));
+    // Windows opens the file by its device path too, but such a path can name a share.
+    let device = format!("//./{path}");
+    assert_eq!(std::fs::read(&device).unwrap(), png(1));
+    assert_eq!(images.image(&device), None);
+}
+
+#[test]
 fn local_images_respect_the_size_limits_and_survive_a_failing_read() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

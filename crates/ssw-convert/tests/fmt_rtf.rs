@@ -123,7 +123,7 @@ fn surrogate_pairs_combine_and_unpaired_ones_are_replaced() {
 fn tables_hyperlinks_footnotes_and_lists_survive() {
     let table = import("testRTFTableCellSeparation").markdown;
     assert!(
-        table.contains("| a | b |\n|---|---|\n| c | d |\n| ä | ë |\n| ö | ü |"),
+        table.contains("| a | b |\n| --- | --- |\n| c | d |\n| ä | ë |\n| ö | ü |"),
         "{table}"
     );
     let links = import("testRTFHyperlink").markdown;
@@ -136,7 +136,7 @@ fn tables_hyperlinks_footnotes_and_lists_survive() {
         various.contains("[^1]") && various.contains("[^1]:"),
         "{various}"
     );
-    assert!(various.contains("|---"), "{various}");
+    assert!(various.contains("| ---"), "{various}");
     for name in ["testRTFListMicrosoftWord", "testRTFListLibreOffice"] {
         let text = import(name).markdown;
         assert!(
@@ -186,7 +186,32 @@ fn markdown_round_trips_through_rtf_with_its_structure() {
     assert!(back.contains("[link](https://example.org/a)"), "{back}");
     assert!(back.contains("- one\n- two"), "{back}");
     assert!(back.contains("1. first\n2. second"), "{back}");
-    assert!(back.contains("| a | b |\n|---|---|\n| 1 | 2 |"), "{back}");
+    assert!(
+        back.contains("| a | b |\n| --- | --- |\n| 1 | 2 |"),
+        "{back}"
+    );
+}
+
+/// An RTF file is saved as RTF again: what the writer puts in, the reader must find.
+#[test]
+fn structure_is_the_same_after_export_and_import() {
+    let sources = [
+        "- a\n    - b\n\n    more\n- c\n",
+        "3. x\n4. y\n\n    z\n5. w\n",
+        "- [ ] open\n- [x] done\n- plain\n",
+        "- a\n-\n- b\n",
+        "- `cmd`\n\n# `head`\n\n> `quote`\n>\n> more\n",
+        "```\n\tcode\n\nend\n```\n\ntext `x*y`\n\n---\n\nend\n",
+        "=={orange}x== and ==y== and ~~z~~\n",
+        "| a | b |\n| :-: | --: |\n| 1\\|2 | **c** |\n",
+        "| k | v |\n| --- | --- |\n| `a\\\\|b` `c\\|d` | x\\|y \\\\\\|z |\n",
+        "x[^1]\n\n[^1]: a [b](http://c.org)\n\n    **d**\n",
+        "[l](C:\\\\a\\\\b.md)\n",
+    ];
+    for source in sources {
+        let rtf = markdown_to_rtf(source, &NoAssets);
+        assert_eq!(import_rtf(rtf.as_bytes()).unwrap().markdown, source);
+    }
 }
 
 #[test]

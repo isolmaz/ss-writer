@@ -25,16 +25,18 @@ use ssw_core::toc::Toc;
 use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::canvas::{Canvas, IconFont};
 use crate::geometry::{CornerRadii, Point, Rect, Size};
-use crate::input::{Event, PointerButton, PointerEventKind, vk};
+use crate::input::{Event, Modifiers, PointerButton, PointerEventKind, vk};
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use crate::widgets::anim::Motion;
 use crate::widgets::button::{Button, ButtonKind};
 use crate::widgets::menu::{Menu, MenuEntry, MenuEvent, MenuItem};
 use crate::widgets::textbox::TextBox;
-use crate::widgets::{CONTROL_HEIGHT, Control, ICON_SIZE, SharedClipboard, glyph, paint_overlay};
+use crate::widgets::{
+    CONTROL_HEIGHT, Control, ICON_SIZE, SharedClipboard, glyph, paint_overlay, step_focus,
+};
 
 use super::palette::ShortcutLabels;
-use super::picker::{Row, RowClick, RowList, RowOutcome, highlight_ranges};
+use super::picker::{ROW_HEIGHT, Row, RowClick, RowList, RowOutcome, highlight_ranges};
 
 /// Padding inside a popup.
 const PAD: f32 = 4.0;
@@ -157,6 +159,10 @@ fn place_near(anchor: Rect, window: Rect, size: Size, centered: bool) -> Rect {
     } else {
         above
     };
+    // An anchor as tall as the window leaves no room on either side of it.
+    let y = y
+        .min(window.bottom() - EDGE - size.height)
+        .max(window.y + EDGE);
     Rect::new(x, y, size.width, size.height)
 }
 
@@ -508,6 +514,7 @@ impl SelectionToolbar {
         if self.visible {
             self.visible = false;
             self.bounds = Rect::ZERO;
+            self.menu = CommandMenu::new(self.localizer.text("search-toolbar-label"));
             self.open_tool = None;
             self.events.push(ToolbarEvent::Hidden);
         }
@@ -641,11 +648,24 @@ impl SelectionToolbar {
         }
         let performed =
             if let Some(index) = self.tools.iter().position(|tool| tool.button.id() == child) {
-                let done = self.tools[index]
-                    .button
-                    .perform(&mut cx.for_widget(child), a);
-                self.collect(cx);
-                done
+                match (a, self.tools[index].item) {
+                    (AccessAction::Expand, Item::Dropdown(_)) => {
+                        self.activate(cx, index);
+                        true
+                    }
+                    (AccessAction::Collapse, _) if self.open_tool == Some(index) => {
+                        self.menu.close(cx);
+                        self.open_tool = None;
+                        true
+                    }
+                    _ => {
+                        let done = self.tools[index]
+                            .button
+                            .perform(&mut cx.for_widget(child), a);
+                        self.collect(cx);
+                        done
+                    }
+                }
             } else {
                 let done = self.menu.perform_item(cx, child, a);
                 self.drain_menu();
@@ -710,6 +730,8 @@ impl Widget for SelectionToolbar {
             place_near(self.anchor, bounds, size, true)
         };
         self.bounds = placed;
+        let menu = self.menu.id();
+        self.menu.arrange(&mut cx.for_widget(menu), bounds);
         let mut x = placed.x + PAD;
         for tool in &mut self.tools {
             let width = tool.width();
@@ -789,6 +811,29 @@ impl Widget for SelectionToolbar {
         let children = self.children_mut();
         let mut result = route(cx, children, e, false);
         self.collect(cx);
+        // These keys change or move the selection the toolbar belongs to; the editor gets them.
+        if let Event::Key(key) = e
+            && key.is_down
+            && !result.handled
+            && matches!(
+                key.vk,
+                vk::BACK
+                    | vk::DELETE
+                    | vk::RETURN
+                    | vk::TAB
+                    | vk::LEFT
+                    | vk::RIGHT
+                    | vk::UP
+                    | vk::DOWN
+                    | vk::HOME
+                    | vk::END
+                    | vk::PAGE_UP
+                    | vk::PAGE_DOWN
+            )
+        {
+            self.hide();
+            cx.invalidate_all();
+        }
         if let Event::Pointer(pointer) = e
             && self.bounds.contains(pointer.position)
         {
@@ -1100,18 +1145,30 @@ impl Widget for LinkEditPopup {
         if !self.visible {
             return EventResult::ignored();
         }
+        let stops = self.children().map(|child| child.id());
         if let Event::Key(key) = e
             && key.is_down
-            && key.vk == vk::ESCAPE
-            && key.mods.is_empty()
-            && self
-                .children()
-                .iter()
-                .any(|child| cx.focus.is_focused(child.id()))
+            && stops.iter().any(|id| cx.focus.is_focused(*id))
         {
-            self.finish(LinkEditEvent::Cancel);
-            cx.invalidate_all();
-            return EventResult::handled();
+            let plain = key.mods.is_empty();
+            match key.vk {
+                vk::ESCAPE if plain => {
+                    self.finish(LinkEditEvent::Cancel);
+                    cx.invalidate_all();
+                    return EventResult::handled();
+                }
+                vk::TAB if plain || key.mods == Modifiers::SHIFT => {
+                    step_focus(cx.focus, &stops, plain);
+                    for field in [&mut self.text, &mut self.url] {
+                        if cx.focus.is_focused(field.id()) {
+                            field.select_all();
+                        }
+                    }
+                    cx.invalidate(self.bounds);
+                    return EventResult::handled();
+                }
+                _ => {}
+            }
         }
         if let Event::Pointer(pointer) = e
             && pointer.kind == PointerEventKind::Down
@@ -1393,9 +1450,15 @@ impl Widget for WikilinkCompletion {
         if !self.is_visible() {
             return;
         }
+        // In a low window the list shows fewer rows, so that it never covers the caret's line.
+        let below = bounds.bottom() - self.anchor.bottom();
+        let above = self.anchor.y - bounds.y;
+        let room = below.max(above) - ANCHOR_GAP - EDGE - 2.0 * PAD;
+        let rows = (room / ROW_HEIGHT).floor().max(1.0);
+        let height = self.list.desired_height().min(rows * ROW_HEIGHT);
         let size = Size::new(
             COMPLETION_WIDTH.min((bounds.width - 2.0 * EDGE).max(0.0)),
-            self.list.desired_height() + 2.0 * PAD,
+            height + 2.0 * PAD,
         );
         let panel = place_near(self.anchor, bounds, size, false);
         self.bounds = panel;
@@ -1403,7 +1466,7 @@ impl Widget for WikilinkCompletion {
             panel.x + PAD,
             panel.y + PAD,
             (panel.width - 2.0 * PAD).max(0.0),
-            self.list.desired_height(),
+            height,
         ));
     }
 

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ssw_core::text::Buffer;
 use ssw_ui::access::{
     AccessAction, AccessNode, AccessState, AccessTree, Patterns, RangeValue, Role, ScrollInfo,
     TextPatternInfo, ToggleState as NodeToggle,
@@ -26,6 +27,7 @@ use ssw_ui::geometry::{Point, Rect};
 use ssw_ui::widget::WidgetId;
 use ssw_win::com::ComGuard;
 use ssw_win::uia::events::{PropertyValue, UiaChange, UiaProperty};
+use ssw_win::uia::text_pattern::Document;
 use ssw_win::uia::{ActionSink, TextSource, UiaBridge};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -60,16 +62,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
     UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
     UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
-    UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RangeValuePatternId, UIA_ScrollBarControlTypeId,
-    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
-    UIA_Text_TextSelectionChangedEventId, UIA_TextControlTypeId, UIA_TextPatternId,
-    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UiaPoint, UiaRect,
+    UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_LocalizedControlTypePropertyId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_RangeValuePatternId, UIA_ScrollBarControlTypeId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_Text_TextSelectionChangedEventId,
+    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UiaPoint, UiaRect,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -217,7 +219,7 @@ impl ActionSink for Recorder {
 /// An editor text with hard line breaks as visual lines; records what UIA selects and scrolls
 /// into view.
 struct Editor {
-    text: String,
+    document: Arc<Document>,
     selected: Mutex<Vec<Range<usize>>>,
     scrolled: Mutex<Vec<(Range<usize>, bool)>>,
     /// When set, no point of the window is over any text.
@@ -226,8 +228,16 @@ struct Editor {
 
 impl Editor {
     fn new(text: &str) -> Self {
+        let mut end = 0;
+        let lines = text
+            .split_inclusive('\n')
+            .map(|line| {
+                end += line.len();
+                end - line.len()..end
+            })
+            .collect();
         Self {
-            text: text.to_owned(),
+            document: Arc::new(Document::new(Buffer::from_text(text), lines)),
             selected: Mutex::default(),
             scrolled: Mutex::default(),
             blind: AtomicBool::new(false),
@@ -236,8 +246,8 @@ impl Editor {
 }
 
 impl TextSource for Editor {
-    fn text(&self) -> String {
-        self.text.clone()
+    fn document(&self) -> Arc<Document> {
+        self.document.clone()
     }
 
     fn bounding_rects(&self, _range: Range<usize>) -> Vec<Rect> {
@@ -246,20 +256,6 @@ impl TextSource for Editor {
 
     fn offset_from_point(&self, _point: Point) -> Option<usize> {
         (!self.blind.load(Ordering::SeqCst)).then_some(0)
-    }
-
-    fn line_range(&self, offset: usize) -> Range<usize> {
-        let bytes = self.text.as_bytes();
-        let offset = offset.min(bytes.len());
-        let start = bytes[..offset]
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(0, |at| at + 1);
-        let end = bytes[offset..]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(bytes.len(), |at| offset + at + 1);
-        start..end
     }
 
     fn select(&self, range: Range<usize>) {
@@ -818,7 +814,7 @@ fn uia_client_text_pattern_reads_text_selection_and_ranges() {
         uia!(document.GetText(5)).expect("text").to_string(),
         "Hello"
     );
-    // The selection is "wörld": bytes 6..12, UTF-16 units 6..11.
+    // The selection is "wörld": bytes 6..12.
     let selection = uia!(text.GetSelection()).expect("selection");
     assert_eq!(uia!(selection.Length()).expect("length"), 1);
     let selected = uia!(selection.GetElement(0)).expect("selected range");
@@ -1579,6 +1575,8 @@ fn uia_provider_patterns_read_the_node_and_post_actions() {
     );
     assert_code(uia!(range.SetValue(10.5)), E_INVALIDARG_BITS);
     assert_code(uia!(range.SetValue(-0.5)), E_INVALIDARG_BITS);
+    assert_code(uia!(range.SetValue(f64::NAN)), E_INVALIDARG_BITS);
+    assert!(sink.take().is_empty(), "nothing out of range is set");
     let none: IRangeValueProvider = plain.cast().expect("range");
     assert_code(uia!(none.Value()), NOT_SUPPORTED);
     assert_code(uia!(none.Minimum()), NOT_SUPPORTED);
@@ -1921,8 +1919,8 @@ fn uia_text_provider_ranges_compare_move_scroll_and_report_geometry() {
     assert_eq!(uia!(line.Move(TextUnit_Line, 0)).expect("move"), 0);
     assert_eq!(uia!(line.Move(TextUnit_Line, 2)).expect("move"), 2);
     assert_eq!(get(&line), "Third 👍 end");
-    // Moving past the last line stays on it.
-    uia!(line.Move(TextUnit_Line, 1)).expect("move");
+    // Moving past the last line stays on it and says so: a reader stops there.
+    assert_eq!(uia!(line.Move(TextUnit_Line, 1)).expect("move"), 0);
     assert_eq!(get(&line), "Third 👍 end");
     assert_eq!(uia!(line.Move(TextUnit_Line, -1)).expect("move"), -1);
     assert_eq!(get(&line), "Second line\n");
@@ -1971,6 +1969,23 @@ fn uia_text_provider_ranges_compare_move_scroll_and_report_geometry() {
         uia!(selected.GetAttributeValue(UIA_FontNameAttributeId)),
         NOT_SUPPORTED,
     );
+    // The read-only attribute follows the state of the editor's node.
+    let read_only = || {
+        let value = uia!(selected.GetAttributeValue(UIA_IsReadOnlyAttributeId)).expect("value");
+        bool::try_from(&value).expect("a boolean")
+    };
+    assert!(!read_only());
+    let mut locked = build_tree(fixture.ids, &initial());
+    let mut node = locked.node(fixture.ids.editor).expect("editor").clone();
+    node.state.read_only = true;
+    locked.insert(node);
+    publish(&fixture, locked);
+    assert!(read_only());
+    // A client keeps the ranges of an editor that is gone, but gets no new ones.
+    fixture.bridge.remove_text_source(fixture.ids.editor);
+    assert_eq!(get(&selected), "wörld");
+    assert_code(uia!(text.DocumentRange()), NOT_SUPPORTED);
+    assert_code(uia!(text.GetVisibleRanges()), NOT_SUPPORTED);
     // Once the editor left the tree, its range has no element and the text pattern no text.
     let mut gone = AccessTree::new(fixture.ids.root);
     gone.insert(AccessNode::new(
@@ -1981,12 +1996,16 @@ fn uia_text_provider_ranges_compare_move_scroll_and_report_geometry() {
     ));
     publish(&fixture, gone);
     assert_code(uia!(selected.GetEnclosingElement()), ELEMENT_NOT_AVAILABLE);
+    assert_code(
+        uia!(selected.GetAttributeValue(UIA_IsReadOnlyAttributeId)),
+        ELEMENT_NOT_AVAILABLE,
+    );
     assert_code(uia!(text.GetSelection()), ELEMENT_NOT_AVAILABLE);
     assert_code(uia!(text.GetVisibleRanges()), ELEMENT_NOT_AVAILABLE);
 }
 
 #[test]
-fn uia_text_find_matches_case_insensitively_and_exactly_when_folding_changes_lengths() {
+fn uia_text_find_ignores_case_also_where_lower_case_changes_lengths() {
     let fixture = Fixture::new();
     let element = child_named(&fixture.bridge.root_provider(), "Editor");
     let text: ITextProvider = element.cast().expect("text");
@@ -2034,8 +2053,18 @@ fn uia_text_find_matches_case_insensitively_and_exactly_when_folding_changes_len
         .expect("compare"),
         1
     );
-    // 'İ' lowercases to a longer string: the folded text would not line up with the original,
-    // so the match is exact.
+    // 'İ' gets longer in lower case and the angstrom sign 'Å' shorter: the text keeps its
+    // length, but nothing between the two is where its lower case is.
+    let drifting = "İ Word \u{212B}";
+    fixture
+        .bridge
+        .set_text_source(fixture.ids.editor, Arc::new(Editor::new(drifting)));
+    let whole = uia!(text.DocumentRange()).expect("document range");
+    let word = find(&whole, "wORD", false, true).expect("found");
+    assert_eq!(get(&word), "Word");
+    // The second half of the lower case of 'İ' belongs to the whole char.
+    let dotted = find(&whole, "\u{307} w", false, true).expect("found");
+    assert_eq!(get(&dotted), "İ W");
     fixture
         .bridge
         .set_text_source(fixture.ids.editor, Arc::new(Editor::new("xİyİ")));

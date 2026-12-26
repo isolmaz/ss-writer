@@ -585,9 +585,19 @@ fn volumes_decide_between_moving_and_copying() {
         .rev()
         .find(|letter| mounted & (1 << (letter - b'A')) == 0)
         .expect("a drive letter is free");
+    let free = PathBuf::from(format!("{}:\\", free as char));
+    assert!(!files_share_volume(&work.files, &free));
+    // Every file counts, whichever folder it is in, and so does every drive root.
+    let root = work.dir.ancestors().last().unwrap().to_owned();
+    let inside = subfolder.join("inside.md");
+    assert!(files_share_volume(
+        &[work.files[0].clone(), inside, root.clone()],
+        &work.dir
+    ));
+    assert!(!files_share_volume(&[root, free.clone()], &work.dir));
     assert!(!files_share_volume(
-        &work.files,
-        &PathBuf::from(format!("{}:\\", free as char))
+        &[work.files[0].clone(), free.join("x.md")],
+        &work.dir
     ));
     for letter in b'A'..=b'Z' {
         let root = format!("{}:\\", letter as char);

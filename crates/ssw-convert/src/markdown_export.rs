@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use ssw_core::links::readable_file;
 use ssw_core::markdown::ast::{BlockKind, ImageKind, InlineKind, LinkKind, iter_inlines};
 use ssw_core::markdown::parse_document;
 
@@ -164,18 +165,12 @@ pub fn plan_with_folder(src: &str, source_dir: &Path, folder: &str) -> ExportPla
         if decoded.is_empty() || is_note(&decoded) {
             continue;
         }
-        let candidate = Path::new(&decoded);
-        let full = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            source_dir.join(candidate)
-        };
-        if !full.is_file() {
+        let Some(full) = readable_file(source_dir, &decoded).filter(|file| file.is_file()) else {
             if !missing.contains(&dest) {
                 missing.push(dest.clone());
             }
             continue;
-        }
+        };
         let rel = match targets.get(&full) {
             Some(rel) => rel.clone(),
             None => {
@@ -358,6 +353,20 @@ mod tests {
             "{}",
             plan.markdown
         );
+    }
+
+    #[test]
+    fn a_path_that_could_reach_another_computer_is_not_looked_up() {
+        let tmp = source_tree();
+        // Windows opens the file by its device path too, but such a path can name a share.
+        let file = tmp.path().join("report.pdf");
+        let device = format!("//./{}", file.to_string_lossy().replace('\\', "/"));
+        assert!(Path::new(&device).is_file());
+        let md = format!("[x](<{device}>)");
+        let plan = plan(&md, tmp.path());
+        assert_eq!(plan.markdown, md);
+        assert!(plan.copies.is_empty());
+        assert_eq!(plan.missing, [device]);
     }
 
     #[test]

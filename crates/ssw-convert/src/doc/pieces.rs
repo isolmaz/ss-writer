@@ -1,13 +1,9 @@
 //! [MS-DOC] 2.9.38 Clx / 2.8.35 PlcPcd: the piece table (CP <-> file offset, 8-bit vs UTF-16
-//! pieces) and decoding of the text stream with the document's code page.
+//! pieces) and decoding of the text stream.
 
-use encoding_rs::Encoding;
+use encoding_rs::WINDOWS_1252;
 
 use super::fib::{Result, corrupt, slice, u16_at, u32_at};
-
-/// Placeholder written at the trail-byte position of a double-byte character in an 8-bit
-/// piece (every byte is its own CP); the converter skips it.
-pub(super) const SKIP: u16 = 0xFFFF;
 
 #[derive(Debug, Clone)]
 pub(super) struct Piece {
@@ -15,7 +11,7 @@ pub(super) struct Piece {
     pub cp1: u32,
     /// Byte offset in the WordDocument stream of the first character.
     pub fc: u32,
-    /// `true`: 1 byte per character (document code page); `false`: UTF-16LE.
+    /// `true`: 1 byte per character (windows-1252); `false`: UTF-16LE.
     pub compressed: bool,
     /// `Pcd.prm` resolved to a grpprl (Prm1 -> CLX RgPrc entry, Prm0 -> single sprm); empty
     /// when none. Applies to every paragraph/run whose characters live in this piece.
@@ -122,9 +118,13 @@ impl Pieces {
         self.pieces.last().map_or(0, |p| p.cp1)
     }
 
-    /// The whole text as UTF-16 code units indexed by CP, decoding 8-bit pieces with
-    /// `codepage`. Also returns how many characters lay beyond the end of the stream.
-    pub fn read_text(&self, word: &[u8], codepage: u16) -> Result<(Vec<u16>, u32)> {
+    /// The whole text as UTF-16 code units indexed by CP. Also returns how many characters lay
+    /// beyond the end of the stream.
+    ///
+    /// The bytes of 8-bit pieces are Unicode characters whatever the document's language, except
+    /// for a table of characters in 0x82..=0x9F ([MS-DOC] 2.9.73 FcCompressed) that is the one of
+    /// windows-1252.
+    pub fn read_text(&self, word: &[u8]) -> Result<(Vec<u16>, u32)> {
         let total = self.total_cp() as usize;
         if total > word.len() + 16 {
             return corrupt(format!(
@@ -132,7 +132,6 @@ impl Pieces {
                 word.len()
             ));
         }
-        let enc = encoding_for(codepage);
         let mut out = vec![0x20u16; total];
         let mut truncated = 0u32;
         for p in &self.pieces {
@@ -144,7 +143,12 @@ impl Pieces {
             truncated += (n - take) as u32;
             let dst = &mut out[p.cp0 as usize..p.cp0 as usize + take];
             if p.compressed {
-                decode_compressed(&word[start..start + take], enc, dst);
+                // a piece may start beyond the end of the stream
+                let bytes = word.get(start..start + take).unwrap_or_default();
+                let (text, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
+                for (d, unit) in dst.iter_mut().zip(text.encode_utf16()) {
+                    *d = unit;
+                }
             } else {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let o = start + i * 2;
@@ -179,68 +183,6 @@ impl Pieces {
                 ));
             }
         }
-    }
-}
-
-/// `Encoding` for a Windows code page; unknown values fall back to windows-1252.
-fn encoding_for(codepage: u16) -> &'static Encoding {
-    match codepage {
-        874 => encoding_rs::WINDOWS_874,
-        932 => encoding_rs::SHIFT_JIS,
-        936 => encoding_rs::GBK,
-        949 => encoding_rs::EUC_KR,
-        950 => encoding_rs::BIG5,
-        1250 => encoding_rs::WINDOWS_1250,
-        1251 => encoding_rs::WINDOWS_1251,
-        1253 => encoding_rs::WINDOWS_1253,
-        1254 => encoding_rs::WINDOWS_1254,
-        1255 => encoding_rs::WINDOWS_1255,
-        1256 => encoding_rs::WINDOWS_1256,
-        1257 => encoding_rs::WINDOWS_1257,
-        1258 => encoding_rs::WINDOWS_1258,
-        _ => encoding_rs::WINDOWS_1252,
-    }
-}
-
-/// Decodes one 8-bit piece into `dst` (`dst.len() == src.len()`): one UTF-16 unit per byte.
-/// Single-byte code pages are 1:1; for double-byte code pages a lead+trail pair yields the
-/// character at the lead position and [`SKIP`] at the trail position.
-fn decode_compressed(src: &[u8], enc: &'static Encoding, dst: &mut [u16]) {
-    let double_byte = [
-        encoding_rs::SHIFT_JIS,
-        encoding_rs::GBK,
-        encoding_rs::EUC_KR,
-        encoding_rs::BIG5,
-    ]
-    .contains(&enc);
-    if !double_byte {
-        let (s, _) = enc.decode_without_bom_handling(src);
-        for (d, c) in dst.iter_mut().zip(s.encode_utf16()) {
-            *d = c;
-        }
-        return;
-    }
-    let mut i = 0;
-    while i < src.len() {
-        let b = src[i];
-        if b < 0x80 {
-            dst[i] = u16::from(b);
-            i += 1;
-            continue;
-        }
-        if let Some(pair) = src.get(i..i + 2) {
-            let (s, had_errors) = enc.decode_without_bom_handling(pair);
-            let mut units = s.encode_utf16();
-            if let (false, Some(u), None) = (had_errors, units.next(), units.next()) {
-                dst[i] = u;
-                dst[i + 1] = SKIP;
-                i += 2;
-                continue;
-            }
-        }
-        let (s, _) = enc.decode_without_bom_handling(&src[i..=i]);
-        dst[i] = s.encode_utf16().next().unwrap_or(0xFFFD);
-        i += 1;
     }
 }
 
@@ -369,22 +311,46 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reads_text_with_code_pages_and_utf16() {
-        // piece 1: 8-bit "\xE0\xE1b" at fc 0; piece 2: UTF-16 "Hi" at fc 3 (+ padding byte)
-        let mut word = vec![0xE0, 0xE1, b'b', 0];
-        word.extend_from_slice(&[b'H', 0, b'i', 0]);
-        let t = clx(&[], &[(0, 3, 0x4000_0000, 0), (3, 5, 4, 0)]);
-        let p = parse(&t).unwrap();
-        let cases: [(u16, &str); 3] = [
-            (1252, "\u{e0}\u{e1}bHi"),
-            (1251, "\u{430}\u{431}bHi"),
-            (1253, "\u{3b0}\u{3b1}bHi"),
+    fn reads_8_bit_and_utf16_pieces() {
+        // the table of [MS-DOC] FcCompressed; every other byte is its own character
+        let table = [
+            (0x82u8, 0x201Au16),
+            (0x83, 0x0192),
+            (0x84, 0x201E),
+            (0x85, 0x2026),
+            (0x86, 0x2020),
+            (0x87, 0x2021),
+            (0x88, 0x02C6),
+            (0x89, 0x2030),
+            (0x8A, 0x0160),
+            (0x8B, 0x2039),
+            (0x8C, 0x0152),
+            (0x91, 0x2018),
+            (0x92, 0x2019),
+            (0x93, 0x201C),
+            (0x94, 0x201D),
+            (0x95, 0x2022),
+            (0x96, 0x2013),
+            (0x97, 0x2014),
+            (0x98, 0x02DC),
+            (0x99, 0x2122),
+            (0x9A, 0x0161),
+            (0x9B, 0x203A),
+            (0x9C, 0x0153),
+            (0x9F, 0x0178),
+            (0xA0, 0x00A0),
+            (0xE0, 0x00E0),
+            (0xFF, 0x00FF),
+            (0x62, 0x0062),
         ];
-        for (cp, want) in cases {
-            let (units, truncated) = p.read_text(&word, cp).unwrap();
-            assert_eq!(String::from_utf16_lossy(&units), want, "cp {cp}");
-            assert_eq!(truncated, 0);
-        }
+        let n = table.len() as u32;
+        let mut word: Vec<u8> = table.iter().map(|&(byte, _)| byte).collect();
+        word.extend_from_slice(&[b'H', 0, 0x30, 0x04]);
+        let t = clx(&[], &[(0, n, 0x4000_0000, 0), (n, n + 2, n, 0)]);
+        let (units, truncated) = parse(&t).unwrap().read_text(&word).unwrap();
+        let mut want: Vec<u16> = table.iter().map(|&(_, unit)| unit).collect();
+        want.extend_from_slice(&[0x48, 0x0430]);
+        assert_eq!((units, truncated), (want, 0));
     }
 
     #[test]
@@ -393,39 +359,18 @@ pub(super) mod tests {
         let t = clx(&[], &[(0, 6, 0x4000_0000 | 16, 0)]);
         let p = parse(&t).unwrap();
         let word = *b"abcdefghxy";
-        let (units, truncated) = p.read_text(&word, 1252).unwrap();
+        let (units, truncated) = p.read_text(&word).unwrap();
         assert_eq!(String::from_utf16_lossy(&units), "xy    ");
         assert_eq!(truncated, 4);
-        let huge = clx(&[], &[(0, 100_000, 0x4000_0000, 0)]);
-        assert!(parse(&huge).unwrap().read_text(&word, 1252).is_err());
-    }
-
-    #[test]
-    fn double_byte_pages_keep_one_unit_per_byte() {
-        // Shift-JIS: "A", katakana KA as a pair (0x83 0x4A), half-width katakana (0xB1), a lone
-        // trail-less lead byte at the end
-        let src = [b'A', 0x83, 0x4A, 0xB1, 0x81];
-        let mut dst = [0u16; 5];
-        decode_compressed(&src, encoding_rs::SHIFT_JIS, &mut dst);
-        assert_eq!(dst[0], 0x41);
-        assert_eq!(dst[1], 0x30AB);
-        assert_eq!(dst[2], SKIP);
-        assert_eq!(dst[3], 0xFF71);
-        assert_eq!(dst[4], 0xFFFD);
-        // an invalid pair degrades to two single-byte decodes
-        let mut dst = [0u16; 2];
-        decode_compressed(&[0x81, 0x20], encoding_rs::SHIFT_JIS, &mut dst);
-        assert_eq!(dst, [0xFFFD, 0x20]);
-    }
-
-    #[test]
-    fn unknown_code_page_is_latin1() {
-        assert_eq!(encoding_for(1), encoding_rs::WINDOWS_1252);
-        for cp in [
-            874, 932, 936, 949, 950, 1250, 1251, 1253, 1254, 1255, 1256, 1257, 1258,
-        ] {
-            assert_ne!(encoding_for(cp), encoding_rs::WINDOWS_1252, "{cp}");
+        // pieces of both kinds that start beyond the end of the stream
+        for fcc in [0x4000_0000 | 200, 100] {
+            let p = parse(&clx(&[], &[(0, 3, fcc, 0)])).unwrap();
+            let (units, truncated) = p.read_text(&word).unwrap();
+            assert_eq!(String::from_utf16_lossy(&units), "   ");
+            assert_eq!(truncated, 3);
         }
+        let huge = clx(&[], &[(0, 100_000, 0x4000_0000, 0)]);
+        assert!(parse(&huge).unwrap().read_text(&word).is_err());
     }
 
     #[test]

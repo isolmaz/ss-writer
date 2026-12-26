@@ -20,10 +20,14 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
+      # The build runs the code of every dependency: the token that can write to the repository
+      # stays out of its reach, and only the last step gets it. No cache either: GitHub never
+      # hands the cache of one tag to another.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       - name: Install WiX 7
         run: dotnet tool install --global wix --version 7.0.0
       - name: Docs are in sync

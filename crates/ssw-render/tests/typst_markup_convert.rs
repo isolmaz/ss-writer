@@ -42,7 +42,7 @@ fn compile_with(
 ) -> PagedDocument {
     let parsed = parse_document(markdown);
     let typst = markdown_to_typst(markdown, &parsed, options, diagrams, &|dest| {
-        world.file_available(dest)
+        world.image_format(dest)
     });
     for (path, bytes) in &typst.files {
         world
@@ -127,6 +127,7 @@ const TRICKY: &[&str] = &[
     "@a",
     "<a>",
     "a.b.c and 1.2.3",
+    "wait... what .. and ....",
 ];
 
 #[test]
@@ -149,6 +150,46 @@ fn escaped_text_survives_typst_unchanged() {
 }
 
 #[test]
+fn quotes_and_dots_are_printed_the_way_they_were_typed() {
+    let text = "\"Ja\", sagt's ... 'er'";
+    let printed = squash(&text_of(&compile(&world(), text)));
+    assert!(printed.contains(&squash(text)), "{printed}");
+}
+
+#[test]
+fn an_image_is_never_cut_off_at_the_end_of_the_page() {
+    let world = TypstWorld::new(None);
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"1000\">\
+               <rect width=\"100\" height=\"1000\"/></svg>";
+    world
+        .set_virtual_file("tall.svg", svg.as_bytes().to_vec())
+        .expect("path");
+    for markdown in [
+        "![](tall.svg)",
+        "![|400](tall.svg)",
+        "![|400x4000](tall.svg)",
+        "<img src=\"tall.svg\" height=\"4000\">",
+    ] {
+        let document = compile(&world, markdown);
+        assert_eq!(document.pages().len(), 1, "{markdown}");
+        visit(&document.pages()[0].frame, &mut |item| {
+            if let FrameItem::Image(_, size, _) = item {
+                // A4 with 20 mm margins leaves 170 mm x 257 mm.
+                assert!(
+                    size.x.to_mm() <= 170.01 && size.y.to_mm() <= 257.01,
+                    "{markdown}"
+                );
+                assert!(
+                    (size.y / size.x - 10.0).abs() < 0.01,
+                    "{markdown}: {size:?}"
+                );
+            }
+        });
+        assert_eq!(count_images(&document), 1, "{markdown}");
+    }
+}
+
+#[test]
 fn escaping_holds_for_generated_strings() {
     let world = TypstWorld::new(None);
     let alphabet: Vec<char> = "\\#$*_~`<>@[]{}/+-=.:(),;a1 2^&|%!".chars().collect();
@@ -168,10 +209,6 @@ fn escaping_holds_for_generated_strings() {
         let text: String = (0..length)
             .map(|_| alphabet[next() % alphabet.len()])
             .collect();
-        if text.contains("...") {
-            // Typst turns three dots into an ellipsis: a typographic change, not an escaping bug.
-            continue;
-        }
         source.push_str(&escape_markup(&text));
         source.push_str("\n\n");
         expected.push_str(&squash(&text));

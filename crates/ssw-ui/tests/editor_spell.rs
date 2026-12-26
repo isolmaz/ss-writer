@@ -17,6 +17,7 @@ use ssw_ui::canvas::{DrawOp, RecordingCanvas};
 use ssw_ui::editor::EditorEvent;
 use ssw_ui::editor::block::{BlockClass, ParagraphRenderer};
 use ssw_ui::editor::spell::{self, SpellCheck, SpellProvider, SpellRenderer, SpellStrings};
+use ssw_ui::editor::{blocks_table, blocks_text};
 use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{Cursor, Event, Modifiers, PointerButton, PointerEvent, PointerEventKind, vk};
 
@@ -391,6 +392,64 @@ fn only_the_blocks_near_the_viewport_are_checked_until_the_document_scrolls() {
     spell.pump(LONG);
     assert!(provider.checked().len() > first, "scrolling checks more");
     assert!(provider.checked().iter().any(|text| index(text) >= 50));
+}
+
+/// An editor that also renders lists, quotes, callouts and tables.
+fn rich_editor(text: &str, known: &[&str]) -> (Harness, Rc<Dictionary>, Rc<SpellCheck>) {
+    let mut harness = Harness::sized(text, Size::new(400.0, 600.0));
+    blocks_text::register(harness.view.registry_mut());
+    blocks_table::register(harness.view.registry_mut());
+    editor_with(harness, known)
+}
+
+const RICH: &str = "- helo one\n\n> # wrold\n\n> [!NOTE]\n> baad `cod`\n\n\
+                    | hed | two |\n|-----|-----|\n| one | celll |\n\nend\n";
+
+#[test]
+fn text_in_lists_quotes_callouts_and_tables_is_checked_piece_by_piece() {
+    let (h, provider, _) = rich_editor(RICH, &["one", "two", "end"]);
+    let canvas = h.paint();
+    assert_eq!(squiggles(&h, &canvas).len(), 5, "one per misspelled word");
+    // Every paragraph and cell is a text of its own: an edit checks only what it changed.
+    let checked = provider.checked();
+    for text in ["helo one", "wrold", "hed", "celll"] {
+        assert!(checked.iter().any(|asked| asked == text), "{checked:?}");
+    }
+}
+
+#[test]
+fn a_right_click_in_a_table_cell_offers_spelling_only_on_a_misspelled_word() {
+    let (mut h, _, _) = rich_editor(RICH, &["one", "two", "end"]);
+    let on = |h: &Harness, word: &str| {
+        let at = RICH.find(word).expect("the word");
+        let rect = h.view.rect_at(at).expect("the cell is in view");
+        Point::new(rect.x + 2.0, rect.y + rect.height / 2.0)
+    };
+    h.paint();
+    h.events();
+    let misspelled = on(&h, "celll");
+    right_click(&mut h, misspelled);
+    assert!(
+        h.events()
+            .iter()
+            .any(|event| matches!(event, EditorEvent::SpellMenu { word, .. } if word == "celll"))
+    );
+    h.arrange();
+    let correct = on(&h, "two");
+    right_click(&mut h, correct);
+    assert!(
+        h.events()
+            .iter()
+            .any(|event| matches!(event, EditorEvent::TableMenu { .. }))
+    );
+}
+
+#[test]
+fn only_the_visible_items_of_a_long_list_are_checked() {
+    let text: String = (0..300).map(|i| format!("- para{i}\n")).collect();
+    let (_, provider, _) = rich_editor(&text, &[]);
+    let checked = provider.checked().len();
+    assert!((1..40).contains(&checked), "{checked} of 300 items checked");
 }
 
 #[test]

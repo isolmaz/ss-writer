@@ -41,7 +41,7 @@ use crate::widgets::textbox::TextBox;
 use crate::widgets::{
     CONTROL_HEIGHT, Control, FONT_SIZE, ICON_SIZE, Interaction, PointerOutcome, SharedClipboard,
     control_state, draw_centered, draw_left_centered, focus_ring, glyph, layout_line,
-    outcome_result, paint_overlay, perform_focus,
+    outcome_result, paint_overlay, perform_focus, step_focus, text_on_fill,
 };
 
 /// The document handle shared between the editor view and the search widgets.
@@ -59,6 +59,11 @@ const GAP: f32 = 2.0;
 const ROW_HEIGHT: f32 = 40.0;
 /// Width reserved for the counter text.
 const COUNTER_WIDTH: f32 = 72.0;
+/// What a counter longer than that leaves of the find box.
+const MIN_FIND_WIDTH: f32 = 100.0;
+/// A narrower bar has its options, counter and arrows in a row below the find box, which would
+/// otherwise have no room left.
+const TWO_ROWS_BELOW: f32 = 400.0;
 /// Largest selection (bytes) that seeds the find box when the bar opens.
 const MAX_SEED: usize = 200;
 /// Side of a toggle chip.
@@ -188,6 +193,8 @@ impl Widget for ToggleChip {
         );
         let color = if accent_fill {
             tokens.accent_text_on
+        } else if self.interaction.pressed() || self.interaction.hover_amount() > 0.5 {
+            text_on_fill(cx.theme, tokens.text)
         } else {
             tokens.text
         };
@@ -289,7 +296,9 @@ pub struct FindBar {
     doc: SharedDocument,
     localizer: Rc<Localizer>,
     visible: bool,
+    /// The user's choice; [`FindBar::is_replace_open`] tells whether the row shows.
     replace_open: bool,
+    read_only: bool,
     expand: ToggleChip,
     find: TextBox,
     case: ToggleChip,
@@ -347,6 +356,7 @@ impl FindBar {
             localizer: Rc::clone(&localizer),
             visible: false,
             replace_open: false,
+            read_only: false,
             expand,
             find,
             case,
@@ -398,6 +408,12 @@ impl FindBar {
         }
     }
 
+    /// Whether the searched document is read-only: it is searched without the replace row and its
+    /// expander. The row comes back as it was with a document that can be edited.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
     #[must_use]
     pub fn is_visible(&self) -> bool {
         self.visible
@@ -405,7 +421,7 @@ impl FindBar {
 
     #[must_use]
     pub fn is_replace_open(&self) -> bool {
-        self.replace_open
+        self.replace_open && !self.read_only
     }
 
     /// The icon-only control under `point` and its name, the text of its tooltip: the replace
@@ -421,6 +437,7 @@ impl FindBar {
             .map(|button| (button.bounds(), button.label()));
         chips
             .into_iter()
+            .skip(usize::from(self.read_only))
             .chain(buttons)
             .find(|(bounds, _)| bounds.contains(point))
     }
@@ -542,17 +559,20 @@ impl FindBar {
     }
 
     /// Shows the bar (`Ctrl+F`, or `Ctrl+H` with `replace`). A single-line selection seeds the
-    /// find box; the box's text is selected so typing replaces it.
+    /// find box, unless it is the match an open bar selected: that one is not a new query. The
+    /// box's text is selected so typing replaces it.
     pub fn open(&mut self, replace: bool) {
+        self.refresh();
+        let shown = self.current_match().filter(|_| self.visible);
         self.visible = true;
-        if replace {
+        if replace && !self.read_only {
             self.replace_open = true;
             self.expand.set_on(true);
         }
         let seed = {
             let doc = self.doc.borrow();
             let range = doc.primary_selection().range();
-            (!range.is_empty() && range.len() <= MAX_SEED)
+            (!range.is_empty() && range.len() <= MAX_SEED && shown != Some(range))
                 .then(|| doc.buffer().slice(range).into_owned())
         };
         if let Some(seed) = seed.filter(|text| !text.contains(['\n', '\r'])) {
@@ -589,14 +609,18 @@ impl FindBar {
     /// Selects the next match after the selection (wrapping). Returns whether there is one.
     pub fn find_next(&mut self) -> bool {
         self.refresh();
-        let from = self.doc.borrow().primary_selection().end();
-        match self.nearest(from) {
-            Some(index) => {
-                self.goto(index);
-                true
-            }
-            None => false,
-        }
+        let selected = self.doc.borrow().primary_selection().range();
+        let Some(nearest) = self.nearest(selected.end) else {
+            return false;
+        };
+        // An empty match (`^`, `x*`) at the caret is where the last step ended.
+        let index = if self.matches[nearest] == selected {
+            (nearest + 1) % self.matches.len()
+        } else {
+            nearest
+        };
+        self.goto(index);
+        true
     }
 
     /// Selects the previous match before the selection (wrapping). Returns whether there is one.
@@ -617,6 +641,9 @@ impl FindBar {
     /// Replaces the current match with the replacement text and selects the next match. Returns
     /// whether a replacement was made.
     pub fn replace_current(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         self.refresh();
         let (text, before) = {
             let doc = self.doc.borrow();
@@ -645,6 +672,9 @@ impl FindBar {
 
     /// Replaces every match in one undo step. Returns the number of replacements.
     pub fn replace_all(&mut self) -> usize {
+        if self.read_only {
+            return 0;
+        }
         self.refresh();
         let (text, before) = {
             let doc = self.doc.borrow();
@@ -719,18 +749,28 @@ impl FindBar {
         }
     }
 
+    /// How many rows a bar of `width` has.
+    fn rows(&self, width: f32) -> f32 {
+        let options = if width < TWO_ROWS_BELOW { 1.0 } else { 0.0 };
+        let replace = if self.is_replace_open() { 1.0 } else { 0.0 };
+        1.0 + options + replace
+    }
+
     fn children(&self) -> Vec<&dyn Control> {
-        let mut children: Vec<&dyn Control> = vec![
-            &self.expand as &dyn Control,
-            &self.find,
+        let mut children: Vec<&dyn Control> = Vec::new();
+        if !self.read_only {
+            children.push(&self.expand);
+        }
+        children.extend([
+            &self.find as &dyn Control,
             &self.case,
             &self.word,
             &self.regex,
             &self.previous,
             &self.next,
             &self.close,
-        ];
-        if self.replace_open {
+        ]);
+        if self.is_replace_open() {
             children.extend([
                 &self.replace as &dyn Control,
                 &self.replace_one,
@@ -741,17 +781,21 @@ impl FindBar {
     }
 
     fn children_mut(&mut self) -> Vec<&mut dyn Control> {
-        let mut children: Vec<&mut dyn Control> = vec![
-            &mut self.expand as &mut dyn Control,
-            &mut self.find,
+        let replace_open = self.is_replace_open();
+        let mut children: Vec<&mut dyn Control> = Vec::new();
+        if !self.read_only {
+            children.push(&mut self.expand);
+        }
+        children.extend([
+            &mut self.find as &mut dyn Control,
             &mut self.case,
             &mut self.word,
             &mut self.regex,
             &mut self.previous,
             &mut self.next,
             &mut self.close,
-        ];
-        if self.replace_open {
+        ]);
+        if replace_open {
             children.extend([
                 &mut self.replace as &mut dyn Control,
                 &mut self.replace_one,
@@ -830,21 +874,31 @@ impl FindBar {
             vk::RETURN if shift_only && focused(self.find.id()) => {
                 self.find_previous();
             }
-            vk::RETURN if ctrl_only && self.replace_open && focused(self.replace.id()) => {
+            vk::RETURN if ctrl_only && self.is_replace_open() && focused(self.replace.id()) => {
                 self.replace_all();
             }
-            // Tab and Shift+Tab swap the two fields of the open replace row; the field entered
-            // is selected so typing replaces its text.
-            vk::TAB if (plain || shift_only) && self.replace_open => {
-                let to = if focused(self.find.id()) {
-                    &mut self.replace
-                } else if focused(self.replace.id()) {
-                    &mut self.find
-                } else {
-                    return false;
-                };
-                to.select_all();
-                cx.focus.focus(to.id());
+            // Tab and Shift+Tab walk through the controls, the two fields next to each other; a
+            // field entered is selected so typing replaces its text.
+            vk::TAB if plain || shift_only => {
+                let stops = [
+                    self.find.id(),
+                    self.replace.id(),
+                    self.case.id(),
+                    self.word.id(),
+                    self.regex.id(),
+                    self.previous.id(),
+                    self.next.id(),
+                    self.replace_one.id(),
+                    self.replace_all.id(),
+                    self.close.id(),
+                    self.expand.id(),
+                ];
+                step_focus(cx.focus, &stops, plain);
+                for field in [&mut self.find, &mut self.replace] {
+                    if cx.focus.is_focused(field.id()) {
+                        field.select_all();
+                    }
+                }
             }
             _ => return false,
         }
@@ -899,8 +953,7 @@ impl Widget for FindBar {
         } else {
             MAX_WIDTH
         };
-        let rows = if self.replace_open { 2.0 } else { 1.0 };
-        Size::new(width, rows * ROW_HEIGHT)
+        Size::new(width, self.rows(width) * ROW_HEIGHT)
     }
 
     /// `bounds` is the editor area; the bar floats at its top right.
@@ -910,7 +963,7 @@ impl Widget for FindBar {
             return;
         }
         let width = MAX_WIDTH.min((bounds.width - 2.0 * MARGIN).max(0.0));
-        let rows = if self.replace_open { 2.0 } else { 1.0 };
+        let rows = self.rows(width);
         let panel = Rect::new(
             bounds.right() - MARGIN - width,
             bounds.y + MARGIN,
@@ -919,38 +972,55 @@ impl Widget for FindBar {
         );
         self.panel = panel;
         let top = panel.y + PAD;
-        let chip_y = top + (CONTROL_HEIGHT - CHIP_SIZE) / 2.0;
+        let chip_inset = (CONTROL_HEIGHT - CHIP_SIZE) / 2.0;
         let close = Rect::new(
             panel.right() - PAD - CONTROL_HEIGHT,
             top,
             CONTROL_HEIGHT,
             CONTROL_HEIGHT,
         );
-        let next = close.translate(-CONTROL_HEIGHT, 0.0);
+        let find_x = if self.read_only {
+            panel.x + PAD
+        } else {
+            let expand = Rect::new(panel.x + PAD, top + chip_inset, CHIP_SIZE, CHIP_SIZE);
+            place(cx, &mut self.expand, expand);
+            expand.right() + GAP
+        };
+        // The options, the counter and the arrows: right of the find box, or a row of their own.
+        let options_width = 3.0 * CHIP_SIZE + 2.0 * GAP;
+        let two_rows = width < TWO_ROWS_BELOW;
+        let next = if two_rows {
+            close.translate(0.0, ROW_HEIGHT)
+        } else {
+            close.translate(-CONTROL_HEIGHT, 0.0)
+        };
         let previous = next.translate(-CONTROL_HEIGHT, 0.0);
+        let (options_x, find_end, counter_width) = if two_rows {
+            let left = previous.x - find_x - options_width - GAP;
+            (find_x, close.x, left.max(0.0))
+        } else {
+            // A long text (an invalid expression) takes room from the find box, not the buttons.
+            let text = layout_line(cx.text, cx.theme, &self.counter_text(), FONT_SIZE);
+            let most = previous.x - options_width - GAP - find_x - MIN_FIND_WIDTH;
+            let width = (text.size().width + GAP).min(most).max(COUNTER_WIDTH);
+            let options_x = previous.x - width - options_width;
+            (options_x, options_x, width)
+        };
         self.counter_rect = Rect::new(
-            previous.x - COUNTER_WIDTH,
-            top,
-            COUNTER_WIDTH,
+            previous.x - counter_width,
+            next.y,
+            counter_width,
             CONTROL_HEIGHT,
         );
-        let regex = Rect::new(
-            self.counter_rect.x - CHIP_SIZE,
-            chip_y,
-            CHIP_SIZE,
-            CHIP_SIZE,
-        );
-        let word = regex.translate(-(CHIP_SIZE + GAP), 0.0);
-        let case = word.translate(-(CHIP_SIZE + GAP), 0.0);
-        let expand = Rect::new(panel.x + PAD, chip_y, CHIP_SIZE, CHIP_SIZE);
-        let find_x = expand.right() + GAP;
+        let case = Rect::new(options_x, next.y + chip_inset, CHIP_SIZE, CHIP_SIZE);
+        let word = case.translate(CHIP_SIZE + GAP, 0.0);
+        let regex = word.translate(CHIP_SIZE + GAP, 0.0);
         let find = Rect::new(
             find_x,
             top,
-            (case.x - GAP - find_x).max(0.0),
+            (find_end - GAP - find_x).max(0.0),
             CONTROL_HEIGHT,
         );
-        place(cx, &mut self.expand, expand);
         place(cx, &mut self.find, find);
         place(cx, &mut self.case, case);
         place(cx, &mut self.word, word);
@@ -958,8 +1028,8 @@ impl Widget for FindBar {
         place(cx, &mut self.previous, previous);
         place(cx, &mut self.next, next);
         place(cx, &mut self.close, close);
-        if self.replace_open {
-            let row = top + ROW_HEIGHT;
+        if self.is_replace_open() {
+            let row = top + (rows - 1.0) * ROW_HEIGHT;
             let all_width = button_width(cx, &mut self.replace_all);
             let one_width = button_width(cx, &mut self.replace_one);
             let all = Rect::new(
@@ -993,6 +1063,7 @@ impl Widget for FindBar {
             } else {
                 tokens.text_muted
             };
+            canvas.push_clip_rect(self.counter_rect);
             draw_left_centered(
                 canvas,
                 layout.as_ref(),
@@ -1000,6 +1071,7 @@ impl Widget for FindBar {
                 self.counter_rect,
                 color,
             );
+            canvas.pop_clip();
         }
         if self.error.is_some() {
             canvas.stroke_rounded_rect(
@@ -1056,7 +1128,7 @@ impl Widget for FindBar {
             out.insert(node);
         }
         // The counter reads right after the option toggles.
-        children.insert(5, self.counter_id);
+        children.insert(if self.read_only { 4 } else { 5 }, self.counter_id);
         out.insert(AccessNode::new(
             self.counter_id,
             Role::Text,

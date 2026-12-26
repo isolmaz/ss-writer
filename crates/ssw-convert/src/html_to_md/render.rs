@@ -1,6 +1,6 @@
 //! Block/inline model of a converted HTML document and its rendering to Markdown.
 
-use crate::doc::md::flank;
+use crate::doc::md::{MAX_NUMBER, escape_pipes, flank, interrupts_paragraph};
 
 /// Character formatting that applies to a run of text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,6 +78,10 @@ pub(super) enum Block {
 /// Renders blocks as a Markdown document: blocks separated by a blank line, one trailing newline.
 pub(super) fn render_document(blocks: &[Block]) -> String {
     let mut out = render_blocks(blocks, false);
+    // A first line `---` would open front matter that lasts until the next rule.
+    if blocks.len() > 1 && blocks[0] == Block::Rule {
+        out.replace_range(..3, "***");
+    }
     if !out.is_empty() {
         out.push('\n');
     }
@@ -136,8 +140,10 @@ fn render_blocks(blocks: &[Block], in_item: bool) -> String {
         };
         let rendered = render_block(block, symbol);
         if let Some(prev) = previous {
-            let tight =
-                in_item && matches!(prev, Block::Paragraph(_)) && matches!(block, Block::List(_));
+            let tight = in_item
+                && matches!(prev, Block::Paragraph(_))
+                && matches!(block, Block::List(_))
+                && interrupts_paragraph(&rendered);
             out.push_str(if tight { "\n" } else { "\n\n" });
         }
         out.push_str(&rendered);
@@ -191,7 +197,8 @@ fn render_list(list: &List, symbol: char) -> String {
     let mut out = String::new();
     for (index, item) in list.items.iter().enumerate() {
         let marker = if list.ordered {
-            format!("{}{symbol} ", list.start + index as u64)
+            let number = list.start.saturating_add(index as u64);
+            format!("{}{symbol} ", number.min(u64::from(MAX_NUMBER)))
         } else {
             format!("{symbol} ")
         };
@@ -391,18 +398,18 @@ fn flank_marks(items: &[Inline]) -> Vec<Inline> {
             out.push(item.clone());
             continue;
         };
-        let core = text.trim_matches(' ');
-        if core.is_empty() || !marks(fmt).iter().any(|m| !matches!(m, Mark::Link(_))) {
+        if !marks(fmt).iter().any(|m| !matches!(m, Mark::Link(_))) {
             out.push(item.clone());
             continue;
         }
-        let lead = text.len() - text.trim_start_matches(' ').len();
-        let trail = text.len() - text.trim_end_matches(' ').len();
+        let core = text.trim();
+        let lead = &text[..text.len() - text.trim_start().len()];
+        let trail = &text[lead.len() + core.len()..];
         let before = match i.checked_sub(1) {
-            Some(previous) if lead == 0 => touching(items.get(previous), fmt, true),
+            Some(previous) if lead.is_empty() => touching(items.get(previous), fmt, true),
             _ => None,
         };
-        let after = if trail == 0 {
+        let after = if trail.is_empty() {
             touching(items.get(i + 1), fmt, false)
         } else {
             None
@@ -420,15 +427,17 @@ fn flank_marks(items: &[Inline]) -> Vec<Inline> {
             out.push(Inline::Text(text.clone(), plain));
             continue;
         }
-        if !pre.is_empty() {
-            out.push(Inline::Text(pre.to_string(), plain.clone()));
-        }
-        out.push(Inline::Text(
-            format!("{}{inner}{}", &text[..lead], &text[text.len() - trail..]),
-            fmt.clone(),
-        ));
-        if !post.is_empty() {
-            out.push(Inline::Text(post.to_string(), plain));
+        // White space inside the delimiters would keep them from opening or closing.
+        for (part, fmt) in [
+            (lead, &plain),
+            (pre, &plain),
+            (inner, fmt),
+            (post, &plain),
+            (trail, &plain),
+        ] {
+            if !part.is_empty() {
+                out.push(Inline::Text(part.to_string(), fmt.clone()));
+            }
         }
     }
     out
@@ -510,13 +519,9 @@ impl Emitter {
         }
         self.transition(marks(fmt));
         if fmt.code {
-            self.out.push_str(&code_span(&if self.cell {
-                core.replace('|', "\\|")
-            } else {
-                core.to_string()
-            }));
+            self.out.push_str(&code_span(core));
         } else {
-            self.out.push_str(&escape_inline(core, self.cell));
+            self.out.push_str(&escape_inline(core, false));
         }
         self.pending_space = text.ends_with(' ');
     }
@@ -552,7 +557,11 @@ impl Emitter {
         for mark in self.open.drain(..).rev() {
             self.out.push_str(&mark.close());
         }
-        self.out
+        if self.cell {
+            escape_pipes(&self.out)
+        } else {
+            self.out
+        }
     }
 }
 
@@ -635,6 +644,7 @@ pub(super) fn destination(url: &str) -> String {
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
+            '|' => out.push_str("%7C"),
             c if c.is_control() => {
                 let mut buf = [0u8; 4];
                 for byte in c.encode_utf8(&mut buf).bytes() {
@@ -742,8 +752,8 @@ mod tests {
     fn destination_table() {
         let table = [
             (
-                "https://x.org/a b(c)<d>\\e",
-                "https://x.org/a%20b%28c%29%3Cd%3E%5Ce",
+                "https://x.org/a b(c)<d>\\e|f",
+                "https://x.org/a%20b%28c%29%3Cd%3E%5Ce%7Cf",
             ),
             ("a\u{1}b\u{85}", "a%01b%C2%85"),
             ("https://x.org/ä", "https://x.org/ä"),
@@ -852,9 +862,9 @@ mod tests {
             (vec![bold("a"), text(" "), italic("b")], "**a** *b*"),
             (
                 vec![styled("x", |f| {
-                    (f.strike, f.underline, f.highlight) = (true, true, true)
+                    (f.strike, f.highlight, f.bold) = (true, true, true)
                 })],
-                "~~~==x==~~~",
+                "~~==**x**==~~",
             ),
         ];
         for (items, expected) in table {
@@ -947,6 +957,55 @@ mod tests {
             nested,
         ])]);
         assert_eq!(render_document(&[code]), "- ```\n  x\n  ```\n\n  - child\n");
+    }
+
+    #[test]
+    fn a_leading_rule_does_not_open_front_matter() {
+        let blocks = [Block::Rule, para("a"), Block::Rule, para("b")];
+        assert_eq!(render_document(&blocks), "***\n\na\n\n---\n\nb\n");
+        assert_eq!(render_document(&[Block::Rule]), "---\n");
+    }
+
+    #[test]
+    fn a_nested_list_that_cannot_interrupt_a_paragraph_follows_a_blank_line() {
+        let ordered = |start| {
+            Block::List(List {
+                ordered: true,
+                start,
+                paren: false,
+                items: vec![item(vec![para("b")])],
+            })
+        };
+        let empty = bullets(vec![item(vec![]), item(vec![para("c")])]);
+        let cases = [
+            (ordered(1), "- a\n  1. b\n"),
+            (ordered(4), "- a\n\n  4. b\n"),
+            // a `-` right below the text would make it a heading
+            (empty, "- a\n\n  -\n  - c\n"),
+        ];
+        for (nested, want) in cases {
+            let list = bullets(vec![item(vec![para("a"), nested])]);
+            assert_eq!(render_document(&[list]), want);
+        }
+    }
+
+    #[test]
+    fn item_numbers_stay_within_the_nine_digits_of_commonmark() {
+        let list = |start| {
+            Block::List(List {
+                ordered: true,
+                start,
+                paren: false,
+                items: vec![item(vec![para("a")]), item(vec![para("b")])],
+            })
+        };
+        assert_eq!(render_document(&[list(8)]), "8. a\n9. b\n");
+        for start in [999_999_999, u64::MAX] {
+            assert_eq!(
+                render_document(&[list(start)]),
+                "999999999. a\n999999999. b\n"
+            );
+        }
     }
 
     #[test]

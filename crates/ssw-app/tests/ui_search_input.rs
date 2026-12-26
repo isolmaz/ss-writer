@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 
 use ssw_app::app::{AppCore, ShellHost, run};
 use ssw_app::args::Args;
+use ssw_app::commands::Dispatch;
 use ssw_app::startup::ProcessEnv;
 use ssw_app::ui::controller::{Controller, WindowCell};
 use ssw_app::ui::scripted_services::ScriptedServices;
+use ssw_app::workers::WindowId;
+use ssw_core::command::CommandId;
 use ssw_core::edit::Selection;
 use ssw_ui::access::{AccessTree, Role};
 use ssw_ui::canvas::{DrawOp, RecordingCanvas};
@@ -22,6 +25,7 @@ use ssw_ui::input::{
     Event, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind, TextInput, vk,
 };
 use ssw_ui::services::{Clock, FakeClock, MemoryClipboard};
+use ssw_ui::shell::layout::Pane;
 use ssw_ui::shortcuts::{CharProbe, ShortcutOutcome};
 use ssw_ui::text::MonoTextEngine;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
@@ -138,12 +142,33 @@ impl Rig {
     fn press(&self, key: u16, mods: Modifiers) {
         let event = KeyEvent::press(key, mods);
         match self.controller.route_key(&event, &NoAltGr, false) {
-            ShortcutOutcome::Command(command) => {
-                self.controller.run_command(self.window().id, command);
-            }
+            ShortcutOutcome::Command(command) => self.run(command),
             ShortcutOutcome::Unhandled => self.deliver(Event::Key(event)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// Runs `command` like the host does for a shortcut and the menu bar.
+    fn run(&self, command: CommandId) {
+        self.controller
+            .run_for_focus(self.window().id, command, &self.engine);
+    }
+
+    /// The role and the text of the control that has the keyboard.
+    fn focused(&self) -> (Role, String) {
+        self.paint();
+        let window = self.window();
+        let tree = window.view.borrow().access_tree(&self.engine, "SS Writer");
+        let node = tree.focused().expect("a control has the keyboard");
+        (node.role, node.value.clone().unwrap_or_default())
+    }
+
+    /// The text of the active document.
+    fn document(&self) -> String {
+        let window = self.window();
+        let view = window.view.borrow();
+        let tab = view.active_tab().expect("a tab is open");
+        tab.entry.document().borrow().text()
     }
 
     /// One text event per character, like typing.
@@ -303,6 +328,149 @@ fn a_click_on_the_find_box_gives_it_the_keyboard_back() {
             "{:?}",
             rig.window().view.borrow().overlays()
         );
+    });
+}
+
+const KEY_Y: u16 = b'Y' as u16;
+const KEY_Z: u16 = b'Z' as u16;
+
+type Open<'a> = &'a dyn Fn(&Rig);
+
+#[test]
+fn undo_and_redo_belong_to_the_text_box_that_has_the_keyboard() {
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    let letter = |rig: &Rig, key: u8, mods: Modifiers| rig.press(u16::from(key), mods);
+    let boxes: [(&str, Open<'_>); 7] = [
+        ("find", &|rig| letter(rig, b'F', Modifiers::CTRL)),
+        ("replace", &|rig| {
+            letter(rig, b'H', Modifiers::CTRL);
+            rig.paint();
+            rig.press(vk::TAB, Modifiers::NONE);
+        }),
+        ("Quick Open", &|rig| letter(rig, b'E', Modifiers::CTRL)),
+        ("go to line", &|rig| letter(rig, b'G', Modifiers::CTRL)),
+        ("folder search", &|rig| letter(rig, b'F', ctrl_shift)),
+        ("link", &|rig| letter(rig, b'K', Modifiers::CTRL)),
+        ("rename", &|rig| {
+            while rig.window().view.borrow_mut().next_pane(true) != Pane::Sidebar {}
+            rig.paint();
+            rig.press(vk::DOWN, Modifiers::NONE);
+            rig.run(CommandId::SidebarRename);
+        }),
+    ];
+    for (name, open) in boxes {
+        with_rig(&[("a.md", "alpha\n")], |rig| {
+            rig.controller.show_workspace(&rig.window(), &rig.work);
+            rig.settle();
+            rig.paint();
+            rig.type_text("x");
+            assert_eq!(rig.document(), "xalpha\n", "there is an edit to undo");
+
+            open(rig);
+            let (role, before) = rig.focused();
+            assert_eq!(role, Role::Edit, "{name}");
+            // "Go to line" starts with the 1 of the first line.
+            rig.type_text("2");
+            let (_, typed) = rig.focused();
+            assert_ne!(typed, before, "{name}");
+            for (key, mods, expected) in [
+                (KEY_Z, Modifiers::CTRL, &before),
+                (KEY_Y, Modifiers::CTRL, &typed),
+                (KEY_Z, Modifiers::CTRL, &before),
+                (KEY_Z, ctrl_shift, &typed),
+            ] {
+                rig.press(key, mods);
+                assert_eq!(&rig.focused().1, expected, "{name}");
+            }
+            assert_eq!(rig.document(), "xalpha\n", "{name}");
+        });
+    }
+}
+
+#[test]
+fn the_edit_menu_acts_on_the_text_box_that_has_the_keyboard() {
+    with_rig(&[("a.md", "alpha\n")], |rig| {
+        rig.paint();
+        rig.type_text("x");
+        rig.press(u16::from(b'F'), Modifiers::CTRL);
+        rig.paint();
+        rig.type_text("word");
+        for (command, expected) in [
+            (CommandId::EditSelectAll, "word"),
+            (CommandId::EditCut, ""),
+            (CommandId::EditPaste, "word"),
+            (CommandId::EditSelectAll, "word"),
+            (CommandId::EditCopy, "word"),
+            (CommandId::EditPastePlain, "word"),
+            (CommandId::EditPastePlain, "wordword"),
+            (CommandId::EditUndo, "word"),
+            (CommandId::EditRedo, "wordword"),
+        ] {
+            rig.run(command);
+            assert_eq!(rig.focused().1, expected, "{command:?}");
+        }
+        assert_eq!(rig.document(), "xalpha\n");
+
+        // Also over the version history, under which the document cannot be edited.
+        let window = rig.window();
+        let enabled = |command| rig.controller.menu_state(&window).enabled(command);
+        rig.controller.open_history(window.id, None);
+        rig.paint();
+        rig.press(u16::from(b'F'), Modifiers::CTRL);
+        rig.paint();
+        assert!(enabled(CommandId::EditUndo) && !enabled(CommandId::FormatBold));
+        rig.press(KEY_Z, Modifiers::CTRL);
+        assert_ne!(rig.focused().1, "wordword");
+        assert_eq!(rig.document(), "xalpha\n");
+        // The palette runs its commands on the document: a disabled one leaves it open.
+        rig.press(u16::from(b'P'), Modifiers::CTRL | Modifiers::SHIFT);
+        rig.paint();
+        rig.type_text("Undo");
+        rig.press(vk::RETURN, Modifiers::NONE);
+        assert!(window.view.borrow().overlays().quick_open().is_visible());
+    });
+}
+
+#[test]
+fn undo_is_for_the_document_when_no_text_box_has_the_keyboard() {
+    with_rig(&[("a.md", "alpha\n")], |rig| {
+        let window = rig.window();
+        rig.controller.show_workspace(&window, &rig.work);
+        rig.controller.refresh_all();
+        rig.paint();
+        rig.type_text("x");
+        // From the tree of the sidebar.
+        while window.view.borrow_mut().next_pane(true) != Pane::Sidebar {}
+        rig.paint();
+        rig.press(KEY_Z, Modifiers::CTRL);
+        assert_eq!(rig.document(), "alpha\n");
+        rig.press(KEY_Y, Modifiers::CTRL);
+        assert_eq!(rig.document(), "xalpha\n");
+
+        // From the command palette, whose own box is closed by then, with the find bar behind it.
+        rig.press(u16::from(b'F'), Modifiers::CTRL);
+        rig.paint();
+        rig.type_text("word");
+        rig.press(u16::from(b'P'), Modifiers::CTRL | Modifiers::SHIFT);
+        rig.paint();
+        rig.type_text("Undo");
+        rig.press(vk::RETURN, Modifiers::NONE);
+        assert_eq!(rig.document(), "alpha\n");
+        let query = window.view.borrow().overlays().find().query();
+        assert_eq!(query.pattern, "word");
+
+        // A box that just opened has the keyboard before its first frame.
+        rig.paint();
+        rig.press(u16::from(b'G'), Modifiers::CTRL);
+        rig.press(KEY_Y, Modifiers::CTRL);
+        assert_eq!(rig.document(), "alpha\n");
+
+        // A window that is gone has neither.
+        let gone = WindowId(u64::MAX);
+        let outcome = rig
+            .controller
+            .run_for_focus(gone, CommandId::EditUndo, &rig.engine);
+        assert!(matches!(outcome, Dispatch::Unhandled));
     });
 }
 

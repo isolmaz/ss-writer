@@ -6,6 +6,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3117,15 +3118,8 @@ fn cache_io_failures_are_reported_with_the_path() {
         matches!(&error, ImageError::Io { path, .. } if path == &c.dir.join(cache_key(a))),
         "{error:?}"
     );
-    assert!(!c.dir.join(format!("{}.tmp", cache_key(a))).exists());
+    assert_eq!(cached_names(&c.dir), [cache_key(a)], "only the folder");
     assert_eq!(rows(&c.db), 0);
-
-    // The temp file name is taken by a folder.
-    let c = cache(CACHE_LIMIT_BYTES);
-    std::fs::create_dir_all(c.dir.join(format!("{}.tmp", cache_key(a)))).unwrap();
-    serve_image(&http, a, &image(10, 3));
-    let error = c.images.load(&c.store, &http, a, false, 1).unwrap_err();
-    assert!(matches!(error, ImageError::Io { .. }), "{error:?}");
 
     // The cache folder cannot be created.
     let c = cache(CACHE_LIMIT_BYTES);
@@ -3142,6 +3136,24 @@ fn cache_io_failures_are_reported_with_the_path() {
         matches!(&error, ImageError::Io { path, .. } if path == &blocker.join("images")),
         "{error:?}"
     );
+}
+
+#[test]
+fn an_image_another_document_is_loading_too_is_not_disturbed_by_it() {
+    let http = ScriptedHttp::new();
+    let url = "https://img.example.com/a.png";
+    let c = cache(CACHE_LIMIT_BYTES);
+    // The other load is still writing its temporary file.
+    std::fs::create_dir_all(&c.dir).unwrap();
+    let _writing = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(c.dir.join(format!("{}.tmp", cache_key(url))))
+        .unwrap();
+    serve_image(&http, url, &image(10, 3));
+    loaded(c.images.load(&c.store, &http, url, false, 1));
+    assert!(loaded(c.images.load(&c.store, &http, url, false, 2)).from_cache);
 }
 
 #[test]

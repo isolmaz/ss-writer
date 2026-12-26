@@ -663,7 +663,7 @@ impl UiApp {
                 }
             }
             Request::Command(id, command) => {
-                self.controller.run_command(id, command);
+                self.controller.run_for_focus(id, command, &self.env.text);
             }
             Request::Action(id, action) => self.action(id, action),
             Request::CloseRequested(id) => self.close_requested(id),
@@ -675,6 +675,19 @@ impl UiApp {
             Request::CloseSettings => self.close_settings(),
             Request::Activated(id) => self.controller.check_external_changes(id),
             Request::OpenFiles(id, paths) => self.controller.open_files(id, &paths),
+            Request::FilesIntoFolder {
+                window,
+                folder,
+                files,
+                copy,
+            } => self
+                .controller
+                .files_into_folder(window, &folder, &files, copy),
+            Request::LinkEntry(id, path, at) => {
+                if let Some(cell) = self.controller.window(id) {
+                    self.controller.link_dropped_entry(&cell, &path, at);
+                }
+            }
             Request::Deactivated(id) => self.controller.window_deactivated(id),
         }
     }
@@ -720,7 +733,7 @@ impl UiApp {
             return;
         };
         if let Some(command) = command_for_menu_id(chosen) {
-            self.controller.run_command(id, command);
+            self.controller.run_for_focus(id, command, &self.env.text);
         }
     }
 
@@ -852,6 +865,9 @@ impl UiApp {
                 cell.cursor.set(cursor);
             }
             native.host.set_cursor(cell.cursor.get());
+            // The size messages of the change reach the view, so it is not borrowed here.
+            let framed = cell.view.borrow().layout().mode().has_window_frame();
+            native.host.set_full_screen(!framed);
             if repaint || cell.dirty.take() {
                 native.host.invalidate();
                 self.last_repaint.set(Instant::now());
@@ -915,21 +931,17 @@ impl UiApp {
         if !self.recent_stale.take() {
             return;
         }
-        let recent: Vec<PathBuf> = self
-            .controller
-            .docs()
-            .env()
-            .store
-            .borrow()
-            .recent_items(RecentKind::File)
-            .map(|items| {
-                items
-                    .into_iter()
-                    .take(JUMP_LIST_RECENT)
-                    .map(|item| item.path)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let recent: Vec<PathBuf> = {
+            let store = self.controller.docs().env().store.borrow();
+            let mut items = store.recent_items(RecentKind::File).unwrap_or_default();
+            items.extend(store.recent_items(RecentKind::Folder).unwrap_or_default());
+            items.sort_by_key(|item| std::cmp::Reverse(item.opened_at));
+            items
+                .into_iter()
+                .take(JUMP_LIST_RECENT)
+                .map(|item| item.path)
+                .collect()
+        };
         if *self.shown_recent.borrow() == recent {
             return;
         }
@@ -1006,7 +1018,11 @@ impl UiApp {
         let jobs = workers.poll();
         let report = self.controller.core().borrow_mut().housekeeping(jobs);
         self.controller.pump_files();
-        if report.jobs > 0 || !report.external.is_empty() || !report.tick.saved.is_empty() {
+        if report.jobs > 0
+            || !report.external.is_empty()
+            || !report.tick.saved.is_empty()
+            || self.controller.update_progressed()
+        {
             self.controller.refresh_all();
         }
         if report.jobs > 0 {
@@ -1020,6 +1036,7 @@ impl UiApp {
         for (_, error) in &report.tick.failed {
             self.controller.report(error);
         }
+        self.controller.sync_file_names();
         self.open_launches();
         self.drain_requests();
         let frames = self.deliver_frames();
@@ -1074,12 +1091,16 @@ impl UiApp {
             .clone()
             .unwrap_or_else(|| self.controller.session());
         self.controller.flush_settings();
+        self.controller.stop_indexing();
         let mut core = self.controller.core().borrow_mut();
         if !core.shutdown(&session)
             && self.controller.settings().general.on_startup == StartupBehavior::RestoreSession
         {
             keep_text_of(&core, &self.final_untitled.borrow(), true);
         }
+        drop(core);
+        // Last, because it can take a while: everything else is stored by now.
+        self.controller.finish_exports();
     }
 }
 
@@ -1355,7 +1376,7 @@ fn keep_text_of(core: &AppCore, entries: &[Rc<DocEntry>], untitled: bool) {
             None => continue,
         };
         unsaved.put(
-            &core.autosave.recovery_id(entry),
+            &core.docs.recovery_id(entry),
             CachedDoc {
                 kind,
                 original_path,
@@ -1396,6 +1417,35 @@ fn write_recovery(unsaved: &EmergencyCache, recovery: &RecoveryStore, logger: &L
 mod tests {
     use super::*;
     use crate::ui::platform::tests::with_app;
+
+    #[test]
+    fn full_screen_and_zen_take_the_frame_of_the_native_window_and_give_it_back() {
+        use ssw_ui::shell::layout::ShellMode;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, WS_THICKFRAME,
+        };
+
+        with_app("text\n", |app, _, _| {
+            let (hwnd, cell) = {
+                let windows = app.windows.borrow();
+                (windows[0].host.hwnd(), Rc::clone(&windows[0].cell))
+            };
+            let framed = || {
+                // SAFETY: plain state query on the live window of this test.
+                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+                style & WS_THICKFRAME.0 as isize != 0
+            };
+            assert!(framed());
+            for mode in [ShellMode::FullScreen, ShellMode::Zen] {
+                cell.view.borrow_mut().set_mode(mode);
+                app.sync_windows();
+                assert!(!framed(), "{mode:?}");
+                cell.view.borrow_mut().set_mode(ShellMode::Normal);
+                app.sync_windows();
+                assert!(framed(), "{mode:?}");
+            }
+        });
+    }
 
     #[test]
     fn a_window_the_system_cannot_describe_keeps_the_placement_it_had() {

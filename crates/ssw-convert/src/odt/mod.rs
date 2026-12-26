@@ -2,8 +2,8 @@
 
 mod package;
 mod read;
-mod slug;
-mod styles;
+pub(crate) mod slug;
+pub(crate) mod styles;
 mod write;
 mod xml;
 

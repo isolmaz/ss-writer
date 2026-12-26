@@ -29,7 +29,7 @@ pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI";
 #[error("invalid SVG: {0}")]
 pub struct SvgError(#[from] usvg::Error);
 
-static SYSTEM_FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+pub(crate) static SYSTEM_FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = usvg::fontdb::Database::new();
     db.load_system_fonts();
     Arc::new(db)

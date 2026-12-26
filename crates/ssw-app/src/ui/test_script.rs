@@ -83,7 +83,7 @@ use ssw_ui::text::{MonoTextEngine, TextLayoutEngine};
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widgets::SharedClipboard;
 use ssw_ui::widgets::anim::Motion;
-use ssw_win::chrome::{ChromeState, paint_caption_buttons};
+use ssw_win::chrome::{ChromeState, paint_buttons_in_strip, paint_caption_buttons};
 
 use super::controller::{Controller, Request, WindowCell};
 use super::screenshot::{Geometry, Visuals};
@@ -1132,7 +1132,9 @@ impl ScriptRunner {
 
     fn command(&mut self, command: CommandId) -> StepResult {
         let window = self.window()?;
-        match self.controller.run_command(window.id, command) {
+        // The way a shortcut and the menu bar run it.
+        let text = self.engine.as_ref();
+        match self.controller.run_for_focus(window.id, command, text) {
             Dispatch::Handled => Ok(()),
             Dispatch::Unhandled => Err(format!("{command} was not handled")),
             Dispatch::Failed(error) => Err(format!("{command} failed: {error}")),
@@ -1328,8 +1330,7 @@ impl ScriptRunner {
             tab.editor.invalidate_objects();
         }
         view.resize(geometry.size(), geometry.scale());
-        let width = geometry.size().width;
-        let chrome = view.layout().mode().shows_chrome();
+        let strip = view.layout().rects().caption_buttons;
         let text = visuals.text().clone();
         write_shot(
             &visuals,
@@ -1339,8 +1340,8 @@ impl ScriptRunner {
             &mut |canvas| {
                 view.paint(canvas, &text, false);
                 view.requests_mut().take_invalidation();
-                if chrome {
-                    paint_caption_buttons(canvas, width, ChromeState::default(), &theme.tokens);
+                if let Some(strip) = strip {
+                    paint_buttons_in_strip(canvas, strip, ChromeState::default(), &theme.tokens);
                 }
             },
         )
@@ -3085,13 +3086,28 @@ quit
     }
 
     #[test]
-    fn a_session_file_that_vanished_fails_at_startup_with_the_unexpected_dialog() {
+    fn a_session_file_that_vanished_is_dropped_without_a_dialog() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("vanishing.md");
         std::fs::write(&file, "here\n").unwrap();
         let profile = tmp.path().join("profile");
         run(&profile, &format!("open {}\n", quoted(&file))).unwrap();
         std::fs::remove_file(&file).unwrap();
+        // A dialog nobody answered would fail the script.
+        let runner = ran(&profile, "new\n");
+        let documents = runner.controller().docs().all();
+        assert!(documents.iter().all(|entry| entry.path().is_none()));
+    }
+
+    #[test]
+    fn a_session_file_that_no_longer_opens_fails_at_startup_with_the_unexpected_dialog() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Without a known type the content decides whether it is text.
+        let file = tmp.path().join("notes");
+        std::fs::write(&file, "here\n").unwrap();
+        let profile = tmp.path().join("profile");
+        run(&profile, &format!("open {}\n", quoted(&file))).unwrap();
+        std::fs::write(&file, b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00").unwrap();
         let (line, message) = failure(run(&profile, "new\n"));
         assert_eq!(line, 0);
         assert!(

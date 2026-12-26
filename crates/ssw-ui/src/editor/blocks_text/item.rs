@@ -17,7 +17,7 @@ use crate::geometry::{CornerRadii, Point, Rect};
 use crate::text::TextLayout;
 
 use super::stack::{self, Spec, Stack, forward_backdrop, forward_links};
-use super::{Ctx, MIN_WIDTH, style};
+use super::{Ctx, MIN_WIDTH, composed_paragraph, style};
 
 /// How the marker of an item is drawn while its source is hidden.
 pub(super) enum Shape {
@@ -258,10 +258,19 @@ pub(super) fn measure(ctx: &Ctx<'_>, spec: ItemSpec<'_>) -> ItemLayout {
         },
         ..*ctx
     };
+    let composed = if block.children.is_empty() {
+        let line = cx.buffer.line_range(cx.buffer.line_of(content_start));
+        composed_paragraph(cx, TextRange::new(content_start, line.end))
+    } else {
+        None
+    };
+    let children = composed
+        .as_ref()
+        .map_or(block.children.as_slice(), std::slice::from_ref);
     let stack = stack::build(
         &item_ctx,
         &Spec {
-            children: &block.children,
+            children,
             from: content_start,
             first_gap_line: cx.buffer.line_of(block.range.start) + 1,
             until: block.range.end,

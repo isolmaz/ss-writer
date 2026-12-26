@@ -1,7 +1,8 @@
 //! Export, print and share through the real controller, and the adapters behind its seams
 //! (spec §9): what the user is told when there is no document, no printer, no sheet, a
 //! picture that cannot be laid out, a target that cannot be written, a window that no longer
-//! takes work; how the taskbar progress follows several exports; the Mermaid menu; the export
+//! takes work or closes during an export; how the taskbar progress follows several exports; the
+//! Mermaid menu; the export
 //! dialog's input routing. Scripted dialogs and shell, a headless controller, hidden windows
 //! that are never shown; nothing reaches the screen, the printer queue or the share sheet.
 
@@ -319,10 +320,10 @@ fn an_export_that_cannot_write_names_the_file() {
 }
 
 #[test]
-fn a_picture_that_cannot_be_laid_out_is_reported_for_export_and_print() {
+fn a_document_that_cannot_be_laid_out_is_reported_for_export_and_print() {
     with_rig(|rig, work| {
-        std::fs::write(work.join("broken.png"), b"this is not a picture").unwrap();
-        rig.set_text("![x](broken.png)\n");
+        // Typst gives up on quotes nested this deep.
+        rig.set_text(&format!("{}x\n", "> ".repeat(200)));
 
         rig.answer_save(&work.join("out.pdf"));
         rig.answer_box(MessageBoxResult::Ok);
@@ -352,19 +353,13 @@ fn a_picture_that_cannot_be_laid_out_is_reported_for_export_and_print() {
 }
 
 #[test]
-fn a_closed_window_refuses_the_work_and_the_taskbar_progress_ends() {
-    with_rig(|rig, work| {
+fn a_closed_window_refuses_to_print_and_the_taskbar_progress_ends() {
+    with_rig(|rig, _| {
         rig.controller
             .core()
             .borrow()
             .workers
             .cancel_window(rig.id());
-        rig.answer_save(&work.join("out.txt"));
-        rig.answer_box(MessageBoxResult::Ok);
-        rig.run(CommandId::ExportTxt);
-        assert_eq!(rig.progress(), [Progress::Indeterminate, Progress::None]);
-        assert!(!work.join("out.txt").exists());
-
         let jobs = Rc::new(RefCell::new(Vec::new()));
         rig.controller.set_printing(Box::new(ScriptedPrinting {
             jobs: Rc::clone(&jobs),
@@ -375,25 +370,57 @@ fn a_closed_window_refuses_the_work_and_the_taskbar_progress_ends() {
         assert_eq!(rig.progress(), [Progress::Indeterminate, Progress::None]);
 
         let boxes = rig.boxes();
-        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].title, "Print");
+        assert!(boxes[0].message.contains("could not be printed"));
         assert!(
             boxes[0]
-                .message
-                .contains("The export could not be started.")
-        );
-        assert!(
-            boxes[0]
-                .message
-                .contains("the window of the job was closed")
-        );
-        assert_eq!(boxes[1].title, "Print");
-        assert!(boxes[1].message.contains("could not be printed"));
-        assert!(
-            boxes[1]
                 .message
                 .contains("the window of the job was closed")
         );
         assert!(jobs.borrow().is_empty());
+    });
+}
+
+#[test]
+fn an_export_goes_on_when_its_window_closes_and_still_reports() {
+    with_rig(|rig, work| {
+        let size = Size::new(800.0, 600.0);
+        rig.controller.create_window(None, size, 1.0);
+        let targets: Vec<PathBuf> = (0..12).map(|n| work.join(format!("out-{n}.txt"))).collect();
+        for target in &targets {
+            rig.answer_save(target);
+            rig.answer_box(MessageBoxResult::Cancel);
+            rig.run(CommandId::ExportTxt);
+        }
+        // More exports than workers: some still wait for one when the window goes.
+        rig.controller.close_window(rig.id());
+        assert_eq!(rig.controller.windows().len(), 1);
+        rig.settle();
+        for target in &targets {
+            assert!(std::fs::read_to_string(target).unwrap().contains("Title"));
+        }
+        let boxes = rig.boxes();
+        assert_eq!(boxes.len(), targets.len());
+        assert!(boxes.iter().all(|shown| shown.title == "Export finished"));
+    });
+}
+
+#[test]
+fn leaving_waits_for_the_exports_and_tells_only_what_failed() {
+    with_rig(|rig, work| {
+        let target = work.join("out.txt");
+        rig.answer_save(&target);
+        rig.run(CommandId::ExportTxt);
+        rig.answer_save(&work.join("missing").join("out.txt"));
+        rig.run(CommandId::ExportTxt);
+        rig.answer_box(MessageBoxResult::Ok);
+        rig.controller.close_window(rig.id());
+        rig.controller.finish_exports();
+        assert!(std::fs::read_to_string(target).unwrap().contains("Title"));
+        let boxes = rig.boxes();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        assert_eq!(boxes[0].title, "Export failed");
     });
 }
 
@@ -453,36 +480,55 @@ fn a_long_document_reports_its_pages_and_yes_opens_the_first() {
     });
 }
 
+/// Drops the controller of `rig` while its one job is under way and delivers the result of the
+/// job to nobody. Returns the kinds of the dialogs that were shown.
+fn finish_without_controller(rig: Rig) -> Vec<DialogKind> {
+    let workers = Rc::clone(&rig.controller.core().borrow().workers);
+    assert_eq!(workers.pending(), 1);
+    let Rig {
+        controller,
+        services,
+    } = rig;
+    let Ok(controller) = Rc::try_unwrap(controller) else {
+        panic!("the controller is shared");
+    };
+    drop(controller);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while workers.pending() > 0 {
+        workers.poll();
+        assert!(Instant::now() < deadline, "the worker did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(workers.stats().delivered, 1);
+    let dialogs = services.dialog_log();
+    dialogs.into_iter().map(|dialog| dialog.kind).collect()
+}
+
 #[test]
 fn the_result_of_an_export_is_dropped_with_its_controller() {
     with_rig_owned(|rig, work| {
         let target = work.join("late.txt");
         rig.answer_save(&target);
         rig.run(CommandId::ExportTxt);
-        let workers = Rc::clone(&rig.controller.core().borrow().workers);
-        let Rig {
-            controller,
-            services,
-        } = rig;
-        let Ok(controller) = Rc::try_unwrap(controller) else {
-            panic!("the controller is shared");
-        };
-        drop(controller);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while workers.pending() > 0 {
-            workers.poll();
-            assert!(Instant::now() < deadline, "the worker did not finish");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // The worker ran and its result was delivered to nobody: no message box.
-        assert_eq!(workers.stats().delivered, 1);
+        // The file is there, and no message box says so.
+        assert_eq!(finish_without_controller(rig), [DialogKind::SaveFile]);
         assert!(std::fs::read_to_string(target).unwrap().contains("Title"));
-        assert!(
-            services
-                .dialog_log()
-                .iter()
-                .all(|dialog| dialog.kind == DialogKind::SaveFile)
-        );
+    });
+}
+
+#[test]
+fn the_result_of_an_import_is_dropped_with_its_controller() {
+    with_rig_owned(|rig, work| {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/rtf/testRTFBoldItalic.rtf");
+        let source = work.join("late.rtf");
+        std::fs::copy(fixture, &source).unwrap();
+        let paths = Answer::Paths(vec![source.clone()]);
+        rig.services.answer(DialogKind::OpenFile, paths);
+        rig.run(CommandId::FileOpen);
+        let docs = Rc::clone(rig.controller.docs());
+        assert_eq!(finish_without_controller(rig), [DialogKind::OpenFile]);
+        assert!(docs.find(&source).is_none(), "nobody is there to show it");
     });
 }
 

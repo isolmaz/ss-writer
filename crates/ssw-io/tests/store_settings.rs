@@ -1,7 +1,9 @@
 //! `settings.json`: loading, unknown-key preservation, atomic saving, corrupt-file backup.
 
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use ssw_core::settings::Settings;
@@ -144,6 +146,26 @@ fn an_unreadable_settings_path_is_an_io_error() {
         "{error:?}"
     );
     assert!(error.to_string().contains("settings.json"));
+}
+
+#[test]
+fn a_file_another_program_holds_for_a_moment_is_still_loaded() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("settings.json");
+    std::fs::write(&path, "{\"general\": {\"language\": \"tr\"}}").unwrap();
+    // A virus scanner or a sync client that opened it without sharing.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    let loaded = load_settings(&path).unwrap();
+    release.join().unwrap();
+    assert_eq!(loaded.settings.general.language.as_deref(), Some("tr"));
 }
 
 #[test]

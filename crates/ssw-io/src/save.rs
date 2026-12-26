@@ -20,6 +20,10 @@ pub const SHARING_BACKOFF: [Duration; 5] = [
 /// How many temp-file names are tried before giving up on `AlreadyExists`.
 const TEMP_NAME_ATTEMPTS: usize = 8;
 
+/// How many characters of the target's name a temp-file name repeats. What it adds (at most 41
+/// characters) still fits into the 255 UTF-16 units of a file name.
+const TEMP_NAME_CHARS: usize = 100;
+
 /// Sleeping seam so tests can run the backoff without waiting.
 pub trait Sleeper: Send + Sync {
     /// Blocks for `duration`.
@@ -42,7 +46,8 @@ impl Sleeper for ThreadSleeper {
 pub struct SaveStamp {
     /// Size in bytes.
     pub size: u64,
-    /// Last write time after the write.
+    /// Last write time of the content. A save takes it before the file is moved into place, so it
+    /// is never the time of a write by another program.
     pub mtime: FileTime,
     /// BLAKE3 hash of the content.
     pub hash: [u8; 32],
@@ -119,7 +124,10 @@ impl From<FsError> for SaveError {
 }
 
 /// Runs `op`, retrying after sharing violations with [`SHARING_BACKOFF`].
-fn with_retry<T>(
+///
+/// # Errors
+/// The error of `op`; a sharing violation only when it outlasts the retries.
+pub fn with_retry<T>(
     sleeper: &dyn Sleeper,
     mut op: impl FnMut() -> Result<T, FsError>,
 ) -> Result<T, FsError> {
@@ -137,24 +145,33 @@ fn with_retry<T>(
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target
+/// A name next to `target` that no other save uses.
+pub(crate) fn temp_path(target: &Path) -> PathBuf {
+    let name: String = target
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(TEMP_NAME_CHARS)
+        .collect();
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     target.with_file_name(format!(".{name}.{}-{unique}.ssw-tmp", std::process::id()))
 }
 
-fn write_temp(fs: &dyn FileSystem, target: &Path, data: &[u8]) -> Result<PathBuf, FsError> {
+/// Writes `data` to a new file next to `target`; returns its path and its last write time.
+fn write_temp(
+    fs: &dyn FileSystem,
+    target: &Path,
+    data: &[u8],
+) -> Result<(PathBuf, FileTime), FsError> {
     let mut last = FsError::AlreadyExists(target.to_path_buf());
     for _ in 0..TEMP_NAME_ATTEMPTS {
         let temp = temp_path(target);
-        match fs.write_new(&temp, data) {
-            Ok(()) => return Ok(temp),
+        match fs.write_new(&temp, data).and_then(|()| fs.metadata(&temp)) {
+            Ok(meta) => return Ok((temp, meta.modified)),
             Err(error @ FsError::AlreadyExists(_)) => last = error,
             Err(error) => {
-                // A partially written temp file must not be left behind (best effort).
+                // The temp file, partially written or not, must not be left behind (best effort).
                 let _ = fs.delete_file(&temp);
                 return Err(error);
             }
@@ -229,7 +246,7 @@ pub fn save_atomic(
     if existing.is_some_and(|meta| meta.attrs.is_readonly()) {
         return Err(SaveError::ReadOnly(path.to_path_buf()));
     }
-    let temp = write_temp(fs, path, data)?;
+    let (temp, mtime) = write_temp(fs, path, data)?;
     let outcome = match existing {
         Some(meta) => replace_existing(fs, sleeper, path, &temp, meta.attrs),
         None => with_retry(sleeper, || fs.rename(&temp, path)),
@@ -237,10 +254,12 @@ pub fn save_atomic(
     if let Err(error) = outcome {
         settle_failed_move(fs, sleeper, path, &temp, existing.is_some(), error)?;
     }
-    let meta = fs.metadata(path)?;
+    // Nothing here is read back from `path`: another program can have written it since, and its
+    // content must not pass for ours. The move keeps the time of the temp file. Only named streams
+    // that `ReplaceFileW` carries over change it, and then the hash recognizes the content.
     Ok(SaveStamp {
-        size: meta.size,
-        mtime: meta.modified,
+        size: data.len() as u64,
+        mtime,
         hash: content_hash(data),
     })
 }

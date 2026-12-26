@@ -19,9 +19,12 @@ use ssw_core::command::CommandId;
 use ssw_io::net::WinHttp;
 use ssw_ui::canvas::RecordingCanvas;
 use ssw_ui::geometry::{Point, Size};
-use ssw_ui::input::{Event, KeyEvent, Modifiers, PointerEvent, PointerEventKind, vk};
+use ssw_ui::input::{
+    Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
+    WheelEvent, vk,
+};
 use ssw_ui::services::{Clock, FakeClock, MemoryClipboard};
-use ssw_ui::shell::layout::{CaptionButton, ChromeHit, ResizeEdge};
+use ssw_ui::shell::layout::{CaptionButton, ChromeHit, ResizeEdge, ShellMode};
 use ssw_ui::shell::titlebar::{MenuKind, TitleEvent};
 use ssw_ui::shortcuts::CharProbe;
 use ssw_ui::text::MonoTextEngine;
@@ -31,7 +34,10 @@ use ssw_win::gfx::Driver;
 use ssw_win::taskbar::SystemTaskbars;
 use ssw_win::window::current_os_version;
 use ssw_win::window::{HitRegion, ResizeEdge as WinEdge, WindowHandler, WindowInfo};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN,
+};
 
 /// A keyboard layout that answers every "does Ctrl+Alt+key type a character" the same way.
 struct Layout(bool);
@@ -222,6 +228,60 @@ fn f10_and_the_menu_letters_open_their_menus_below_their_buttons() {
 }
 
 #[test]
+fn alt_held_for_a_press_the_wheel_or_another_window_opens_no_menu() {
+    with_controller(|controller| {
+        let mut fx = fixture(controller, Layout(false));
+        let alt = KeyEvent::press(vk::MENU, Modifiers::ALT);
+        let release = |fx: &mut Fixture| {
+            fx.glue.on_event(
+                &info(),
+                Event::Key(KeyEvent {
+                    is_down: false,
+                    mods: Modifiers::NONE,
+                    ..alt
+                }),
+            );
+            fx.controller.take_request()
+        };
+        let position = Point::new(640.0, 400.0);
+        let pointer = |kind, button| Event::Pointer(PointerEvent::mouse(kind, button, position));
+        let wheel = Event::Wheel(WheelEvent {
+            delta: Point::new(0.0, -1.0),
+            precise: false,
+            position,
+            mods: Modifiers::ALT,
+        });
+        for event in [
+            pointer(PointerEventKind::Down, Some(PointerButton::Left)),
+            wheel,
+            Event::Focus(FocusEvent::Lost),
+        ] {
+            fx.glue.on_event(&info(), Event::Key(alt));
+            fx.glue.on_event(&info(), event.clone());
+            while fx.controller.take_request().is_some() {}
+            assert_eq!(release(&mut fx), None, "{event:?}");
+        }
+        // The title bar is not part of the client area: its presses arrive as messages.
+        for msg in [
+            WM_NCLBUTTONDOWN,
+            WM_NCMBUTTONDOWN,
+            WM_NCRBUTTONDOWN,
+            WM_NCXBUTTONDOWN,
+        ] {
+            fx.glue.on_event(&info(), Event::Key(alt));
+            let answer = fx.glue.on_message(&info(), msg, WPARAM(0), LPARAM(0));
+            assert_eq!(answer, None, "the window handles the press itself");
+            assert_eq!(release(&mut fx), None, "message {msg:#x}");
+        }
+        // Moving the pointer changes nothing.
+        fx.glue.on_event(&info(), Event::Key(alt));
+        fx.glue
+            .on_event(&info(), pointer(PointerEventKind::Move, None));
+        assert_eq!(release(&mut fx), Some(open_menu(&fx, MenuKind::File)));
+    });
+}
+
+#[test]
 fn ctrl_alt_keys_that_type_a_character_are_text_and_queue_nothing() {
     with_controller(|controller| {
         let mut fx = fixture(controller, Layout(true));
@@ -237,6 +297,7 @@ fn a_view_that_is_borrowed_drops_input_answers_client_and_skips_the_paint() {
         let view = fx.cell.view.borrow_mut();
         let point = Point::new(1250.0, 12.0);
         assert_eq!(fx.glue.hit_test(point, &info()), HitRegion::Client);
+        assert_eq!(fx.glue.caption_buttons(&info()), None);
 
         // No anchor can be computed: the menu keys fall through to the (borrowed) view.
         fx.glue.on_event(
@@ -291,6 +352,42 @@ fn hit_tests_follow_the_chrome_of_the_view() {
         assert_eq!(
             fx.glue.hit_test(Point::new(640.0, 400.0), &info()),
             HitRegion::Client
+        );
+    });
+}
+
+#[test]
+fn the_caption_buttons_are_the_strip_the_hit_test_answers_for() {
+    with_controller(|controller| {
+        let fx = fixture(controller, Layout(false));
+        let strip = fx.glue.caption_buttons(&info()).unwrap();
+        let low_in_close = Point::new(strip.right() - 2.0, strip.bottom() - 2.0);
+        assert_eq!(fx.glue.hit_test(low_in_close, &info()), HitRegion::Close);
+
+        fx.cell.view.borrow_mut().set_mode(ShellMode::Zen);
+        assert_eq!(fx.glue.caption_buttons(&info()), None);
+    });
+}
+
+#[test]
+fn a_maximized_window_has_no_resize_border_at_its_top() {
+    with_controller(|controller| {
+        let mut fx = fixture(controller, Layout(false));
+        let corner = Point::new(1279.0, 1.0);
+        assert_eq!(
+            fx.glue.hit_test(corner, &info()),
+            HitRegion::Resize(WinEdge::TopRight)
+        );
+
+        let mut maximized = info();
+        maximized.maximized = true;
+        fx.glue.on_resize(&maximized);
+        assert_eq!(fx.glue.hit_test(corner, &maximized), HitRegion::Close);
+
+        fx.glue.on_resize(&info());
+        assert_eq!(
+            fx.glue.hit_test(corner, &info()),
+            HitRegion::Resize(WinEdge::TopRight)
         );
     });
 }

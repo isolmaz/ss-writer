@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 use ssw_core::markdown::ast::{Block, BlockKind, Document as Ast};
@@ -25,7 +26,7 @@ use crate::canvas::{Canvas, IconFont};
 use crate::geometry::{Color, CornerRadii, Point, Rect};
 use crate::input::{Cursor, Modifiers};
 use crate::text::{FontWeight, TextLayout, TextLayoutEngine, TextStyle};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
 
 use super::config::{
     Composition, DocumentKind, EditorConfig, EditorEvent, EditorStrings, LinkTarget,
@@ -33,6 +34,7 @@ use super::config::{
 use super::display::{Display, DisplayParams, GapPolicy, Reveal, SegmentKind, build, raw};
 use super::highlight::{SyntaxColors, Token};
 use super::object::InlineObjectProvider;
+use super::spell::SpellCheck;
 
 /// Heading sizes as multiples of the body size (spec §3).
 pub const HEADING_SCALE: [f32; 6] = [1.75, 1.45, 1.25, 1.1, 1.0, 1.0];
@@ -154,6 +156,39 @@ pub struct BlockPaintCx<'a> {
     pub text: &'a dyn TextLayoutEngine,
     /// The pointer is over the block (or its gutter).
     pub hovered: bool,
+    /// The top and bottom of the viewport in block-local coordinates: what lies outside need not
+    /// be drawn.
+    pub visible: (f32, f32),
+}
+
+impl BlockPaintCx<'_> {
+    /// Whether anything between the block-local heights `top` and `bottom` is in the viewport.
+    #[must_use]
+    pub fn shows(&self, top: f32, bottom: f32) -> bool {
+        top < self.visible.1 && bottom > self.visible.0
+    }
+
+    /// The context of a part of the block whose own origin is `top` further down.
+    #[must_use]
+    pub fn moved_down(self, top: f32) -> Self {
+        Self {
+            visible: (self.visible.0 - top, self.visible.1 - top),
+            ..self
+        }
+    }
+
+    /// The color of text on [`ThemeTokens::hover_bg`]: `color`, but in high contrast, where that
+    /// fill is the system highlight, the text color that belongs to it.
+    ///
+    /// [`ThemeTokens::hover_bg`]: crate::theme::ThemeTokens::hover_bg
+    #[must_use]
+    pub fn on_hover_fill(&self, color: Color) -> Color {
+        if self.theme.mode == ThemeMode::HighContrast {
+            self.theme.tokens.hover_text
+        } else {
+            color
+        }
+    }
 }
 
 impl fmt::Debug for BlockPaintCx<'_> {
@@ -240,6 +275,13 @@ pub trait BlockLayout {
     /// selection before and the caret after this call.
     fn paint(&self, cx: &BlockPaintCx<'_>, canvas: &mut dyn Canvas);
 
+    /// The source of everything between the block-local heights `top` and `bottom`, when the
+    /// layout can tell without looking at all it holds. It may start before and end after what
+    /// is there.
+    fn source_between(&self, _top: f32, _bottom: f32) -> Option<TextRange> {
+        None
+    }
+
     /// The source offset a caret placed at block-local `point` goes to.
     fn hit_test(&self, point: Point) -> usize;
 
@@ -308,12 +350,36 @@ pub trait SpecialRenderer {
     fn try_measure(&self, cx: &BlockCx<'_>, block: &Block) -> Option<Box<dyn BlockLayout>>;
 }
 
+/// Lays the items of a long list out one by one, so that a change in it costs what is visible.
+/// Each row looks like its part of the list laid out as a whole.
+pub(super) trait RowRenderer {
+    /// What the rows of `block` share: computed once per version of the document.
+    fn rows(&self, cx: &BlockCx<'_>, block: &Block) -> Rc<dyn BlockRows>;
+}
+
+/// The rows of one long list.
+pub(super) trait BlockRows {
+    /// Lays out the items `rows` of `block`, the block these rows were made for, which cover the
+    /// source `range`. Without items, `range` is a blank line that holds an IME composition.
+    fn measure(
+        &self,
+        cx: &BlockCx<'_>,
+        block: &Block,
+        rows: Range<usize>,
+        range: TextRange,
+    ) -> Box<dyn BlockLayout>;
+}
+
 /// Renderers by block class, with a fallback for classes without one.
 pub struct BlockRegistry {
     renderers: HashMap<BlockClass, Rc<dyn BlockRenderer>>,
+    /// The classes whose long blocks are laid out row by row.
+    rows: HashMap<BlockClass, Rc<dyn RowRenderer>>,
     specials: HashMap<BlockClass, Vec<Rc<dyn SpecialRenderer>>>,
     documents: HashMap<DocumentKind, Rc<dyn BlockRenderer>>,
     fallback: Rc<dyn BlockRenderer>,
+    /// Checks the text inside containers and tables.
+    spell: Option<Rc<SpellCheck>>,
 }
 
 impl fmt::Debug for BlockRegistry {
@@ -347,10 +413,22 @@ impl BlockRegistry {
         documents.insert(DocumentKind::PlainText, Rc::new(PlainTextRenderer));
         Self {
             renderers,
+            rows: HashMap::new(),
             specials: HashMap::new(),
             documents,
             fallback: Rc::new(FallbackRenderer),
+            spell: None,
         }
+    }
+
+    /// Has the renderers of containers and tables check their text with `spell`.
+    pub(super) fn set_spell(&mut self, spell: Rc<SpellCheck>) {
+        self.spell = Some(spell);
+    }
+
+    /// The service that checks the text inside containers and tables.
+    pub(super) fn spell(&self) -> Option<&Rc<SpellCheck>> {
+        self.spell.as_ref()
     }
 
     /// Registers the renderer of the blocks of a document presented as `kind` (see
@@ -377,6 +455,23 @@ impl BlockRegistry {
     /// Registers `renderer` for `class`, replacing the previous one.
     pub fn register(&mut self, class: BlockClass, renderer: Rc<dyn BlockRenderer>) {
         self.renderers.insert(class, renderer);
+        self.rows.remove(&class);
+    }
+
+    /// Has `renderer` lay out the rows of long blocks of `class`, beside the renderer that is
+    /// registered for the class and lays out the others.
+    pub(super) fn register_rows(&mut self, class: BlockClass, renderer: Rc<dyn RowRenderer>) {
+        self.rows.insert(class, renderer);
+    }
+
+    /// Whether `block` can be laid out row by row.
+    pub(super) fn splits(&self, block: &Block) -> bool {
+        self.rows.contains_key(&BlockClass::of(&block.kind))
+    }
+
+    /// The rows of `block`, which the registry [splits](Self::splits).
+    pub(super) fn rows(&self, cx: &BlockCx<'_>, block: &Block) -> Rc<dyn BlockRows> {
+        self.rows[&BlockClass::of(&block.kind)].rows(cx, block)
     }
 
     /// Adds `renderer` to the special renderers of `class`; they are tried in registration
@@ -504,7 +599,7 @@ impl BlockLayout for TextBlock {
                     rect.x + (rect.width - size.width) / 2.0,
                     rect.y + (rect.height - size.height) / 2.0,
                 ),
-                tokens.accent,
+                cx.on_hover_fill(tokens.link),
             );
         }
         if cx.hovered || folded {
@@ -539,7 +634,7 @@ impl BlockLayout for TextBlock {
             canvas.draw_text_layout(
                 label.as_ref(),
                 Point::new(pill.x + 6.0, pill.y + 2.0),
-                tokens.text_muted,
+                cx.on_hover_fill(tokens.text_muted),
             );
         }
     }
@@ -712,7 +807,8 @@ impl BlockRenderer for FallbackRenderer {
             .with_line_height(cx.config.line_height_for(size, 1.2));
         let source = cx.buffer.slice(block.range);
         let composition = composition_in(cx, block.range);
-        let display = raw(&source, block.range, composition);
+        let mut display = raw(&source, block.range, composition);
+        display.color_selection(cx.reveal, tokens, &base);
         let layout = display.layout(cx.text, &base, cx.width);
         let height = layout.size().height;
         Box::new(TextBlock {
@@ -773,6 +869,7 @@ impl BlockRenderer for PlainTextRenderer {
             let colors = SyntaxColors::calm(cx.theme);
             color_tokens(&mut display, cx.plain_tokens, &colors, &base);
         }
+        display.color_selection(cx.reveal, &cx.theme.tokens, &base);
         let width = if cx.config.wrap {
             cx.width
         } else {

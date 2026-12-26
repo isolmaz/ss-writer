@@ -6,6 +6,7 @@
 //! on this thread in parallel with it.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,7 +28,8 @@ use crate::args::{Args, Launch};
 use crate::clock::{AppClock, SystemAppClock};
 use crate::documents::SharedStore;
 use crate::emergency::EmergencyCache;
-use crate::i18n::{localizer_for, resolve_locale};
+use crate::i18n::{localizer_for, resolve_locale, welcome_text};
+use crate::session::first_run_workspace;
 
 /// Process exit code when this launch was handed to the running instance.
 pub const EXIT_FORWARDED: i32 = 0;
@@ -95,6 +97,9 @@ pub struct Started {
     pub settings: Settings,
     /// Set when `settings.json` was unreadable: where its content was moved to.
     pub settings_backup: Option<std::path::PathBuf>,
+    /// `settings.json` is there but could not be read or moved: `settings` are the defaults, and
+    /// the first write has to keep the file ([`crate::app::AppCore::keep_unread_settings`]).
+    pub settings_unread: bool,
     /// The locale in use.
     pub locale: String,
     /// Messages for the locale (fallback `en`).
@@ -113,6 +118,8 @@ pub struct Started {
     pub session: Session,
     /// What this launch asks to open.
     pub launch: Launch,
+    /// The workspace the first run of this profile created; `None` on every other start.
+    pub first_run: Option<PathBuf>,
     /// Clocks.
     pub clock: Rc<dyn AppClock>,
     /// The Direct3D device being created in parallel.
@@ -196,6 +203,10 @@ pub fn boot(
     let devices = DeviceStartup::spawn_with(process.driver);
 
     let paths = AppPaths::resolve(&process.env)?;
+    // An update starts with the data of the version before it: only a profile without any is new.
+    let new_profile = [paths.state_db(), paths.settings_file()]
+        .iter()
+        .all(|file| matches!(file.try_exists(), Ok(false)));
     paths.ensure_dirs()?;
     let logger = Arc::new(Logger::new(&paths.logs_dir(), LogOptions::default())?);
     logger.log(Level::Info, "startup", "SS Writer starting");
@@ -218,11 +229,11 @@ pub fn boot(
         });
     }
 
-    let (settings, settings_backup) = match load_settings(&paths.settings_file()) {
-        Ok(loaded) => (loaded.settings, loaded.backup),
+    let (settings, settings_backup, unread) = match load_settings(&paths.settings_file()) {
+        Ok(loaded) => (loaded.settings, loaded.backup, false),
         Err(error) => {
             log_settings_failure(&logger, &error);
-            (Settings::default(), None)
+            (Settings::default(), None, true)
         }
     };
     if let Some(backup) = &settings_backup {
@@ -266,10 +277,29 @@ pub fn boot(
         Vec::new()
     });
 
+    // Portable mode leaves nothing outside its own folder.
+    let documents = if new_profile && !paths.is_portable() && launch.items.is_empty() {
+        args.first_run_documents()
+    } else {
+        None
+    };
+    let first_run = documents.and_then(|documents| {
+        let welcome = welcome_text(&locale);
+        first_run_workspace(&store, &RealFs, &documents, welcome).unwrap_or_else(|error| {
+            logger.log(
+                Level::Warn,
+                "startup",
+                &format!("the first workspace was not created: {error}"),
+            );
+            None
+        })
+    });
+
     Ok(Boot::Ready(Box::new(Started {
         paths,
         settings,
         settings_backup,
+        settings_unread: unread,
         locale,
         i18n,
         logger,
@@ -279,6 +309,7 @@ pub fn boot(
         recoverable,
         session,
         launch,
+        first_run,
         clock,
         devices,
     })))
@@ -302,7 +333,9 @@ mod tests {
 
     use super::*;
     use crate::app::{AppCore, EXIT_STARTUP_FAILED, ShellHost, run};
+    use crate::session::{PlannedDocument, StartupPlan};
     use crate::ui::scripted_services::ScriptedServices;
+    use crate::workers::DeferredWaker;
 
     /// Dialogs nobody answers (and nobody expects).
     fn quiet() -> Box<dyn Dialogs> {
@@ -542,6 +575,126 @@ mod tests {
                 .is_file()
         );
         assert!(!tmp.path().join("local").exists());
+    }
+
+    /// Starts with `paths` on the command line and `root` as profile and home of the Documents
+    /// folder, as the executable does.
+    fn first_start(root: &Path, paths: &[PathBuf]) -> Box<Started> {
+        let mut args = Args {
+            paths: paths.to_vec(),
+            first_run: true,
+            ..Args::default()
+        };
+        args.test.profile = Some(root.to_path_buf());
+        let booted = boot(&args, process(root, 22621), &mut *quiet(), None);
+        ready(booted.unwrap())
+    }
+
+    /// The plan of the application `started` belongs to.
+    fn plan_of(started: Box<Started>) -> StartupPlan {
+        AppCore::new(*started, Arc::new(DeferredWaker::new())).plan
+    }
+
+    /// The document and the workspace of the only tab of `plan`.
+    fn only_tab(plan: &StartupPlan) -> (PlannedDocument, Option<PathBuf>) {
+        assert_eq!((plan.windows.len(), plan.active_window), (1, Some(0)));
+        assert_eq!(plan.windows[0].tabs.len(), 1);
+        assert_eq!(plan.windows[0].active_tab, Some(0));
+        let tab = &plan.windows[0].tabs[0];
+        (tab.document.clone(), tab.workspace.clone())
+    }
+
+    #[test]
+    fn the_first_run_of_a_new_profile_opens_the_welcome_document_in_its_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Documents").join("SS Writer");
+        let welcome = folder.join("Welcome.md");
+        let started = first_start(tmp.path(), &[]);
+        assert_eq!(started.first_run.as_deref(), Some(folder.as_path()));
+        assert_eq!(
+            std::fs::read_to_string(&welcome).unwrap(),
+            welcome_text("en")
+        );
+        assert_eq!(
+            only_tab(&plan_of(started)),
+            (PlannedDocument::File(welcome.clone()), Some(folder))
+        );
+
+        // Any later start is an ordinary one.
+        std::fs::remove_file(&welcome).unwrap();
+        let started = first_start(tmp.path(), &[]);
+        assert_eq!(started.first_run, None);
+        assert!(!welcome.exists());
+        assert_eq!(
+            only_tab(&plan_of(started)),
+            (PlannedDocument::NewUntitled, None)
+        );
+    }
+
+    #[test]
+    fn a_welcome_document_that_is_there_already_is_opened_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("Documents").join("SS Writer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let welcome = folder.join("Welcome.md");
+        std::fs::write(&welcome, "my notes\n").unwrap();
+        assert_eq!(first_start(tmp.path(), &[]).first_run, Some(folder));
+        assert_eq!(std::fs::read_to_string(&welcome).unwrap(), "my notes\n");
+    }
+
+    #[test]
+    fn a_first_run_that_opens_something_or_is_portable_creates_no_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.md");
+        std::fs::write(&file, "a").unwrap();
+        let started = first_start(tmp.path(), std::slice::from_ref(&file));
+        assert_eq!(started.first_run, None);
+        assert_eq!(
+            only_tab(&plan_of(started)),
+            (PlannedDocument::File(file), None)
+        );
+        assert!(!tmp.path().join("Documents").exists());
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("exe")).unwrap();
+        std::fs::write(tmp.path().join("exe").join("portable"), "").unwrap();
+        assert_eq!(first_start(tmp.path(), &[]).first_run, None);
+        assert!(!tmp.path().join("Documents").exists());
+    }
+
+    #[test]
+    fn a_profile_of_an_earlier_version_gets_no_workspace() {
+        // The database alone, as a version that recorded no first run left it.
+        let tmp = tempfile::tempdir().unwrap();
+        let db = AppPaths::resolve(&process(tmp.path(), 22621).env)
+            .unwrap()
+            .state_db();
+        drop(Store::open(&db).unwrap());
+        assert_eq!(first_start(tmp.path(), &[]).first_run, None);
+        assert!(!tmp.path().join("Documents").exists());
+
+        // The settings alone: the database was deleted.
+        let tmp = tempfile::tempdir().unwrap();
+        let roaming = tmp.path().join("roaming").join("SS Writer");
+        std::fs::create_dir_all(&roaming).unwrap();
+        std::fs::write(roaming.join("settings.json"), "{}").unwrap();
+        assert_eq!(first_start(tmp.path(), &[]).first_run, None);
+        assert!(!tmp.path().join("Documents").exists());
+    }
+
+    #[test]
+    fn a_documents_folder_that_cannot_be_written_means_an_ordinary_empty_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A file is in the way of the folder; no dialog is expected.
+        std::fs::write(tmp.path().join("Documents"), "a file").unwrap();
+        let started = first_start(tmp.path(), &[]);
+        assert_eq!(started.first_run, None);
+        let log = std::fs::read_to_string(started.paths.logs_dir().join("ssw.log")).unwrap();
+        assert!(log.contains("the first workspace was not created"), "{log}");
+        assert_eq!(
+            only_tab(&plan_of(started)),
+            (PlannedDocument::NewUntitled, None)
+        );
     }
 
     struct ExitCodeShell {

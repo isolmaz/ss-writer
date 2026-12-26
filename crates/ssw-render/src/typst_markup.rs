@@ -8,9 +8,9 @@
 //! also makes them work inside words.
 //!
 //! Content that cannot be typeset degrades instead of failing the export: formulas MiTeX or
-//! Typst reject appear as their source in the error color, images that are missing, outside the
-//! document directory or of an unsupported type appear as their alt text, and diagrams that
-//! cannot be drawn appear as a code block with a note.
+//! Typst reject appear as their source in the error color, images that are missing, damaged,
+//! outside the document directory or of an unsupported type appear as their alt text, and
+//! diagrams that cannot be drawn appear as a code block with a note.
 
 use std::collections::HashMap;
 
@@ -32,11 +32,11 @@ const UNSUPPORTED_DIAGRAM: &str = "Unsupported diagram";
 /// File name stem of diagram images in [`TypstDocument::files`].
 const DIAGRAM_FILE_PREFIX: &str = "ssw-diagram-";
 
-/// Image file extensions Typst can decode.
-const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "svg", "webp"];
-
 /// URL schemes that become links in the exported document.
 const LINK_SCHEMES: [&str; 5] = ["http", "https", "mailto", "tel", "ftp"];
+
+/// Longest link destination Typst accepts, in bytes; it rejects a document with a longer one.
+const MAX_LINK_BYTES: usize = 8000;
 
 /// CSS pixels to points.
 const PX_TO_PT: f32 = 0.75;
@@ -80,14 +80,15 @@ pub struct TypstDocument {
 
 /// Converts `doc` (parsed from `src`) to Typst.
 ///
-/// `image_exists` tells whether an image destination (percent-decoded, `/`-separated) can be
-/// read by the Typst world; destinations it rejects are shown as alt text.
+/// `image_format` names the format (as Typst calls it) of the picture at an image destination
+/// (percent-decoded, `/`-separated); destinations without a picture that Typst can draw are shown
+/// as alt text.
 pub fn markdown_to_typst(
     src: &str,
     doc: &Document,
     options: &ExportOptions,
     diagrams: &dyn DiagramSvg,
-    image_exists: &dyn Fn(&str) -> bool,
+    image_format: &dyn Fn(&str) -> Option<&'static str>,
 ) -> TypstDocument {
     let palette = if options.black_text {
         &BLACK
@@ -105,9 +106,10 @@ pub fn markdown_to_typst(
     let mut converter = Converter {
         src,
         diagrams,
-        image_exists,
+        image_format,
         palette,
         text_width_pt: text_width_pt(options),
+        text_height_pt: text_height_pt(options),
         footnote_defs,
         footnote_ids: HashMap::new(),
         footnotes_open: Vec::new(),
@@ -148,13 +150,15 @@ fn visible_title(options: &ExportOptions) -> Option<&str> {
 /// Escapes `text` so that Typst markup shows exactly these characters.
 ///
 /// Every character that can start markup anywhere (`\ # $ * _ ~ ` < @ [ ] / + =`) is escaped,
-/// plus `-` unless a letter follows (dashes, `-?`, minus signs, list markers) and the `.` of a
-/// leading number, indentation allowed (numbered list marker). Control characters other than
-/// tab and line feed are dropped.
+/// plus `-` unless a letter follows (dashes, `-?`, minus signs, list markers), the `.` after a
+/// leading number or at the start, indentation allowed (numbered list marker; the number may be
+/// in the text before this one), and a `.` before another one (ellipsis). Control characters
+/// other than tab and line feed are dropped.
 pub fn escape_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
-    // Number of digits at the very start of `text`, while no other character was seen.
-    let mut leading_digits = Some(0usize);
+    // Whether everything so far can belong to the number of a list item: `Some(true)` once a
+    // digit was seen.
+    let mut list_number = Some(false);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -165,14 +169,14 @@ pub fn escape_markup(text: &str) -> String {
             '-' if !chars.peek().is_some_and(|next| next.is_alphabetic()) => {
                 out.push_str("\\-");
             }
-            '.' if leading_digits.is_some_and(|digits| digits > 0) => out.push_str("\\."),
+            '.' if list_number.is_some() || chars.peek() == Some(&'.') => out.push_str("\\."),
             c if c.is_control() && c != '\n' && c != '\t' => {}
             c => out.push(c),
         }
-        leading_digits = match leading_digits {
-            Some(digits) if c.is_ascii_digit() => Some(digits + 1),
+        list_number = match list_number {
+            Some(_) if c.is_ascii_digit() => Some(true),
             // Indentation does not stop a line from being a numbered list item.
-            Some(0) if c == ' ' || c == '\t' => Some(0),
+            Some(false) if c == ' ' || c == '\t' => Some(false),
             _ => None,
         };
     }
@@ -221,6 +225,8 @@ struct Palette {
     callouts: [&'static str; 5],
     /// Highlight backgrounds: yellow (also the default), red, orange, green, blue, purple.
     highlights: [&'static str; 6],
+    /// The Typst theme of highlighted code. Typst's own has colors for light paper only.
+    code_theme: &'static str,
 }
 
 impl Palette {
@@ -274,6 +280,7 @@ const COLOR: Palette = Palette {
     callout_fill: LIGHT_CALLOUT_FILL,
     callouts: ["#0969da", "#1a7f37", "#8250df", "#9a6700", "#cf222e"],
     highlights: LIGHT_HIGHLIGHTS,
+    code_theme: "auto",
 };
 
 /// The colors of the editor's dark theme (`ssw_ui::theme::Theme::dark`) on dark pages: the
@@ -297,6 +304,7 @@ const DARK: Palette = Palette {
     highlights: [
         "#5e5420", "#6b2a2a", "#6b4620", "#2f5a25", "#254a75", "#5a2f66",
     ],
+    code_theme: "none",
 };
 
 /// Everything black or gray (the "black text" export option).
@@ -317,6 +325,7 @@ const BLACK: Palette = Palette {
     callout_fill: LIGHT_CALLOUT_FILL,
     callouts: ["#000000"; 5],
     highlights: LIGHT_HIGHLIGHTS,
+    code_theme: "none",
 };
 
 fn callout_label(kind: CalloutKind) -> &'static str {
@@ -343,8 +352,21 @@ fn text_width_pt(options: &ExportOptions) -> f32 {
         PageSize::A4 => 210.0,
         PageSize::Letter => 215.9,
     };
-    let text_mm = (page_mm - 2.0 * options.margin_mm()).max(10.0);
-    text_mm * 72.0 / 25.4
+    text_length_pt(page_mm, options)
+}
+
+/// Height of the text column in whole points.
+fn text_height_pt(options: &ExportOptions) -> f32 {
+    let page_mm = match options.page {
+        PageSize::A4 => 297.0,
+        PageSize::Letter => 279.4,
+    };
+    text_length_pt(page_mm, options).floor()
+}
+
+/// What the margins leave of `page_mm` millimetres, in points.
+fn text_length_pt(page_mm: f32, options: &ExportOptions) -> f32 {
+    (page_mm - 2.0 * options.margin_mm()).max(10.0) * 72.0 / 25.4
 }
 
 /// A number for Typst source: at most two decimals, no exponent.
@@ -397,6 +419,7 @@ fn preamble(options: &ExportOptions, palette: &Palette) -> String {
         ("@ZEBRA@", palette.zebra.to_owned()),
         ("@ERROR@", palette.error.to_owned()),
         ("@DIM@", palette.dim.to_owned()),
+        ("@CODE_THEME@", palette.code_theme.to_owned()),
         ("@DOCUMENT@", document),
     ];
     let mut out = PREAMBLE.to_owned();
@@ -409,6 +432,7 @@ fn preamble(options: &ExportOptions, palette: &Palette) -> String {
 /// The preamble template; `@NAME@` placeholders are filled by [`preamble`].
 const PREAMBLE: &str = r#"@DOCUMENT@#set page(paper: "@PAPER@", margin: @MARGIN@mm@NUMBERING@@PAGE_FILL@)
 #set text(font: ("@FONT@", "@MONO@"), size: @SIZE@pt, fill: rgb("@TEXT@"))
+#set smartquote(enabled: false)
 #set par(leading: 0.65em, spacing: 1em, justify: false)
 #set list(indent: 0.3em, body-indent: 0.5em, marker: ([•], [–]))
 #set enum(indent: 0.3em, body-indent: 0.5em)
@@ -420,6 +444,7 @@ const PREAMBLE: &str = r#"@DOCUMENT@#set page(paper: "@PAPER@", margin: @MARGIN@
 #show heading.where(level: 3): set text(size: 1.25em)
 #show heading.where(level: 4): set text(size: 1.1em)
 @LINK_RULE@
+#set raw(theme: @CODE_THEME@)
 #show raw: set text(font: ("@MONO@", "@FONT@"), size: 0.9em)
 #show raw.where(block: false): box.with(fill: rgb("@INLINE_BG@"), inset: (x: 3pt, y: 0pt), outset: (y: 3pt), radius: 2pt)
 #show raw.where(block: true): block.with(fill: rgb("@CODE_BG@"), inset: 8pt, radius: 3pt, width: 100%)
@@ -442,9 +467,10 @@ const PREAMBLE: &str = r#"@DOCUMENT@#set page(paper: "@PAPER@", margin: @MARGIN@
 struct Converter<'a> {
     src: &'a str,
     diagrams: &'a dyn DiagramSvg,
-    image_exists: &'a dyn Fn(&str) -> bool,
+    image_format: &'a dyn Fn(&str) -> Option<&'static str>,
     palette: &'static Palette,
     text_width_pt: f32,
+    text_height_pt: f32,
     /// Footnote definition blocks by normalized label.
     footnote_defs: HashMap<String, &'a Block>,
     /// Numbers of the footnotes written so far, by normalized label.
@@ -714,18 +740,15 @@ impl Converter<'_> {
                 out.push_str(&escape_markup(&text));
             }
             InlineKind::FootnoteRef { label } => self.footnote(label, out),
-            InlineKind::InlineMath => {
-                let latex = self.slice(node.content).to_owned();
-                match export_expression(&latex, false) {
-                    Ok(expression) => {
-                        self.uses_math = true;
-                        out.push_str(&format!("#{expression};"));
-                    }
-                    Err(_) => {
-                        out.push_str(&format!("#ssw-error(raw({}));", string_literal(&latex)));
-                    }
+            InlineKind::InlineMath { text: latex } => match export_expression(latex, false) {
+                Ok(expression) => {
+                    self.uses_math = true;
+                    out.push_str(&format!("#{expression};"));
                 }
-            }
+                Err(_) => {
+                    out.push_str(&format!("#ssw-error(raw({}));", string_literal(latex)));
+                }
+            },
             InlineKind::HardBreak => out.push_str("\\\n"),
             InlineKind::SoftBreak => out.push('\n'),
             InlineKind::RawHtml => {
@@ -765,20 +788,27 @@ impl Converter<'_> {
             alt = self.slice(image.alt).to_owned();
         }
         let dest = normalize_dest(&image.dest);
-        if !is_supported_image(&dest) || !(self.image_exists)(&dest) {
+        let format =
+            named_image_format(&dest.to_ascii_lowercase()).and_then(|_| (self.image_format)(&dest));
+        let Some(format) = format else {
             let shown = if alt.is_empty() { &image.dest } else { &alt };
             return format!("#emph[{}];", escape_markup(shown));
-        }
+        };
         let mut args = vec![string_literal(&dest)];
+        if named_image_format(&dest) != Some(format) {
+            // Typst goes by the extension unless it is told the format.
+            args.push(format!("format: {}", string_literal(format)));
+        }
         if !alt.is_empty() {
             args.push(format!("alt: {}", string_literal(&alt)));
         }
-        let max = self.text_width_pt;
+        // Typst keeps an image on its page by cutting it off: one side alone needs `contain`.
+        let (max, max_height) = (self.text_width_pt, self.text_height_pt);
         match (image.width, image.height) {
             (Some(width), Some(height)) => {
                 let width = width as f32 * PX_TO_PT;
                 let height = height as f32 * PX_TO_PT;
-                let scale = (max / width).min(1.0);
+                let scale = (max / width).min(max_height / height).min(1.0);
                 args.push(format!("width: {}pt", number(width * scale)));
                 args.push(format!("height: {}pt", number(height * scale)));
                 args.push("fit: \"stretch\"".to_owned());
@@ -788,9 +818,14 @@ impl Converter<'_> {
                     "width: {}pt",
                     number((width as f32 * PX_TO_PT).min(max))
                 ));
+                args.push("fit: \"contain\"".to_owned());
             }
             (None, Some(height)) => {
-                args.push(format!("height: {}pt", number(height as f32 * PX_TO_PT)));
+                args.push(format!(
+                    "height: {}pt",
+                    number((height as f32 * PX_TO_PT).min(max_height))
+                ));
+                args.push("fit: \"contain\"".to_owned());
             }
             (None, None) => {}
         }
@@ -837,11 +872,9 @@ fn plain_text(inlines: &[Inline], src: &str) -> String {
     for inline in inlines {
         match &inline.kind {
             InlineKind::Text => out.push_str(inline.range.get(src).unwrap_or_default()),
-            InlineKind::Escape | InlineKind::InlineMath => {
-                out.push_str(inline.content.get(src).unwrap_or_default());
-            }
+            InlineKind::Escape => out.push_str(inline.content.get(src).unwrap_or_default()),
             InlineKind::Entity { decoded } => out.push_str(decoded),
-            InlineKind::Code { text } => out.push_str(text),
+            InlineKind::Code { text } | InlineKind::InlineMath { text } => out.push_str(text),
             InlineKind::SoftBreak | InlineKind::HardBreak => out.push(' '),
             InlineKind::WikiLink(wiki) => {
                 out.push_str(wiki.alias.as_deref().unwrap_or(&wiki.target));
@@ -866,7 +899,7 @@ fn linkable(dest: &str) -> Option<&str> {
     let known = LINK_SCHEMES
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(scheme));
-    (known && !rest.is_empty()).then_some(dest)
+    (known && !rest.is_empty() && dest.len() <= MAX_LINK_BYTES).then_some(dest)
 }
 
 /// Image destination as a project-relative path: percent-decoded, `/` separators.
@@ -874,11 +907,16 @@ fn normalize_dest(dest: &str) -> String {
     percent_decode(dest.trim()).replace('\\', "/")
 }
 
-fn is_supported_image(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        IMAGE_EXTENSIONS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(extension))
+/// The format Typst takes a file for because of its (lowercase) extension; `None` for other
+/// files.
+fn named_image_format(path: &str) -> Option<&'static str> {
+    Some(match path.rsplit_once('.')?.1 {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        "gif" => "gif",
+        "svg" => "svg",
+        "webp" => "webp",
+        _ => return None,
     })
 }
 
@@ -910,21 +948,21 @@ mod tests {
     use super::*;
 
     fn convert(markdown: &str) -> TypstDocument {
-        convert_with(markdown, &ExportOptions::default(), &NoDiagrams, &|_| false)
+        convert_with(markdown, &ExportOptions::default(), &NoDiagrams, &|_| None)
     }
 
     fn convert_with(
         markdown: &str,
         options: &ExportOptions,
         diagrams: &dyn DiagramSvg,
-        image_exists: &dyn Fn(&str) -> bool,
+        image_format: &dyn Fn(&str) -> Option<&'static str>,
     ) -> TypstDocument {
         markdown_to_typst(
             markdown,
             &parse_document(markdown),
             options,
             diagrams,
-            image_exists,
+            image_format,
         )
     }
 
@@ -966,7 +1004,10 @@ mod tests {
             ("  \t12. x", "  \t12\\. x"),
             (" a 1. not leading", " a 1. not leading"),
             ("v1.2 and 3.14", "v1.2 and 3.14"),
-            (".5 and a.", ".5 and a."),
+            (".5 and a.", r"\.5 and a."),
+            (". foo", r"\. foo"),
+            ("wait... what", r"wait\.\.. what"),
+            ("..", r"\.."),
             ("1.2", r"1\.2"),
             ("https://x.org/a?b=c", r"https:\/\/x.org\/a?b\=c"),
             ("quotes \"a\" 'b'", "quotes \"a\" 'b'"),
@@ -1034,11 +1075,24 @@ mod tests {
         for (dest, expected) in links {
             assert_eq!(linkable(dest), expected, "{dest:?}");
         }
-        for ok in ["a.png", "a/b.JPG", "x.jpeg", "x.gif", "d.svg", "w.webp"] {
-            assert!(is_supported_image(ok), "{ok}");
-        }
-        for bad in ["a.bmp", "a.pdf", "noext", "a.png.txt", ""] {
-            assert!(!is_supported_image(bad), "{bad}");
+        // Typst refuses a document with a URL over 8000 bytes.
+        let url = |length: usize| format!("https://x.org/{}", "a".repeat(length - 14));
+        assert_eq!(linkable(&url(8000)), Some(&url(8000)[..]));
+        assert_eq!(linkable(&url(8001)), None);
+        for (path, format) in [
+            ("a.png", Some("png")),
+            ("a/b.jpg", Some("jpg")),
+            ("x.jpeg", Some("jpg")),
+            ("x.gif", Some("gif")),
+            ("d.svg", Some("svg")),
+            ("w.webp", Some("webp")),
+            ("a.bmp", None),
+            ("a.pdf", None),
+            ("noext", None),
+            ("a.png.txt", None),
+            ("", None),
+        ] {
+            assert_eq!(named_image_format(path), format, "{path}");
         }
     }
 
@@ -1063,7 +1117,7 @@ mod tests {
             include_title: false,
             title: Some("  My \"Doc\"  ".to_owned()),
         };
-        let source = convert_with("x", &options, &NoDiagrams, &|_| false).source;
+        let source = convert_with("x", &options, &NoDiagrams, &|_| None).source;
         assert!(
             source.starts_with("#set document(title: \"My \\\"Doc\\\"\")\n"),
             "{source}"
@@ -1080,7 +1134,7 @@ mod tests {
             light_theme: false,
             ..ExportOptions::default()
         };
-        let source = convert_with("x", &dark, &NoDiagrams, &|_| false).source;
+        let source = convert_with("x", &dark, &NoDiagrams, &|_| None).source;
         assert!(
             source.contains(
                 "#set page(paper: \"a4\", margin: 20mm, numbering: \"1\", number-align: center, \
@@ -1110,7 +1164,7 @@ mod tests {
             black_text: true,
             ..ExportOptions::default()
         };
-        let source = convert_with("x", &black, &NoDiagrams, &|_| false).source;
+        let source = convert_with("x", &black, &NoDiagrams, &|_| None).source;
         assert!(
             !source.contains("#272727") && !source.contains("#e4e4e4"),
             "{source}"
@@ -1126,7 +1180,7 @@ mod tests {
         };
         let markdown = "> [!TIP]\n> x\n\n==a== =={red}b== =={orange}c== =={green}d== \
                         =={blue}e== =={purple}f==";
-        let source = convert_with(markdown, &dark, &NoDiagrams, &|_| false).source;
+        let source = convert_with(markdown, &dark, &NoDiagrams, &|_| None).source;
         assert!(
             source.contains("#ssw-callout(rgb(\"#3fb950\"), \"Tip\")"),
             "{source}"
@@ -1139,7 +1193,7 @@ mod tests {
         }
         for kind in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
             let source =
-                convert_with(&format!("> [!{kind}]\n> x"), &dark, &NoDiagrams, &|_| false).source;
+                convert_with(&format!("> [!{kind}]\n> x"), &dark, &NoDiagrams, &|_| None).source;
             let accent = source
                 .split("#ssw-callout(rgb(\"")
                 .nth(1)
@@ -1155,18 +1209,18 @@ mod tests {
             title: Some("A *title*".to_owned()),
             ..ExportOptions::default()
         };
-        let source = convert_with("text", &options, &NoDiagrams, &|_| false).source;
+        let source = convert_with("text", &options, &NoDiagrams, &|_| None).source;
         assert!(
             source.contains("#ssw-title[A \\*title\\*]\n\ntext\n"),
             "{source}"
         );
         options.include_title = false;
-        let source = convert_with("text", &options, &NoDiagrams, &|_| false).source;
+        let source = convert_with("text", &options, &NoDiagrams, &|_| None).source;
         assert!(!source.contains("#ssw-title["));
         assert!(source.contains("#set document(title: \"A *title*\")"));
         options.include_title = true;
         options.title = Some("   ".to_owned());
-        let source = convert_with("text", &options, &NoDiagrams, &|_| false).source;
+        let source = convert_with("text", &options, &NoDiagrams, &|_| None).source;
         assert!(!source.contains("#ssw-title[") && !source.contains("#set document("));
     }
 
@@ -1178,7 +1232,7 @@ mod tests {
             title: Some("T".to_owned()),
             ..ExportOptions::default()
         };
-        let source = convert_with("", &options, &NoDiagrams, &|_| false).source;
+        let source = convert_with("", &options, &NoDiagrams, &|_| None).source;
         assert!(!source.contains("#box()"));
         assert!(source.ends_with("#ssw-title[T]\n\n\n"), "{source:?}");
     }
@@ -1203,6 +1257,9 @@ mod tests {
             ),
             ("`a \"b\" #c`", "#raw(\"a \\\"b\\\" #c\");"),
             ("a\\*b &amp; &#35; c", r"a\*b & \# c"),
+            // The number and the dot of what would be a list item come from two nodes.
+            (r"26\. Dezember", r"26\. Dezember"),
+            ("[26](notes.md). Dezember", r"26\. Dezember"),
             ("line one\nline two", "line one\nline two"),
             (
                 "hard  \nbreak and back\\\nslash",
@@ -1302,7 +1359,7 @@ mod tests {
             black_text: true,
             ..ExportOptions::default()
         };
-        let black = convert_with("> [!TIP]\n> x", &options, &NoDiagrams, &|_| false).source;
+        let black = convert_with("> [!TIP]\n> x", &options, &NoDiagrams, &|_| None).source;
         assert!(black.contains("#ssw-callout(rgb(\"#000000\"), \"Tip\")"));
     }
 
@@ -1340,9 +1397,10 @@ mod tests {
         let mut converter = Converter {
             src: "- a *b*",
             diagrams: &NoDiagrams,
-            image_exists: &|_| false,
+            image_format: &|_| None,
             palette: &COLOR,
             text_width_pt: 400.0,
+            text_height_pt: 600.0,
             footnote_defs: HashMap::new(),
             footnote_ids: HashMap::new(),
             footnotes_open: Vec::new(),
@@ -1404,14 +1462,22 @@ mod tests {
             "{broken}"
         );
         assert!(!convert("no math").source.contains("mitex"));
+        // In a cell `\|` is a plain bar, outside of a table it is a double one.
+        let bars = export_expression("|x|", false).unwrap();
+        assert!(body("| $\\|x\\|$ |\n| - |\n").contains(&bars));
+        assert!(!body("$\\|x\\|$\n").contains(&bars));
     }
 
     #[test]
     fn images_need_a_supported_readable_file() {
-        let exists = |dest: &str| dest == "pic.png" || dest == "my pic.png" || dest == "a.bmp";
+        let format = |dest: &str| match dest {
+            "pic.png" | "my pic.png" | "a.bmp" | "PIC.PNG" => Some("png"),
+            "photo.png" => Some("jpg"),
+            _ => None,
+        };
         let options = ExportOptions::default();
         let md = |markdown: &str| {
-            content(&convert_with(markdown, &options, &NoDiagrams, &exists).source)
+            content(&convert_with(markdown, &options, &NoDiagrams, &format).source)
         };
         assert_eq!(
             md("![alt *text*](pic.png)"),
@@ -1430,25 +1496,36 @@ mod tests {
         assert_eq!(md("![bmp](a.bmp)"), "#emph[bmp];");
         assert_eq!(
             md("<img src=\"pic.png\" alt=\"html\" width=\"100\">"),
-            "#align(center, image(\"pic.png\", alt: \"html\", width: 75pt))"
+            "#align(center, image(\"pic.png\", alt: \"html\", width: 75pt, fit: \"contain\"))"
+        );
+        // The content decides, not the name.
+        assert_eq!(
+            md("![](photo.png)"),
+            "#align(center, image(\"photo.png\", format: \"jpg\"))"
+        );
+        assert_eq!(
+            md("![](PIC.PNG)"),
+            "#align(center, image(\"PIC.PNG\", format: \"png\"))"
         );
     }
 
     #[test]
     fn image_sizes_are_scaled_to_the_text_width() {
-        let exists = |_: &str| true;
+        let format = |_: &str| Some("png");
         let options = ExportOptions::default();
         let md = |markdown: &str| {
-            content(&convert_with(markdown, &options, &NoDiagrams, &exists).source)
+            content(&convert_with(markdown, &options, &NoDiagrams, &format).source)
         };
         let max = number(text_width_pt(&options));
         assert_eq!(
             md("![a|200](p.png)"),
-            "#align(center, image(\"p.png\", alt: \"a\", width: 150pt))"
+            "#align(center, image(\"p.png\", alt: \"a\", width: 150pt, fit: \"contain\"))"
         );
         assert_eq!(
             md("![a|2000](p.png)"),
-            format!("#align(center, image(\"p.png\", alt: \"a\", width: {max}pt))")
+            format!(
+                "#align(center, image(\"p.png\", alt: \"a\", width: {max}pt, fit: \"contain\"))"
+            )
         );
         assert_eq!(
             md("![a|200x100](p.png)"),
@@ -1460,7 +1537,12 @@ mod tests {
             "{scaled}"
         );
         let html = md("<img src=\"p.png\" height=\"40\">");
-        assert!(html.contains("height: 30pt"), "{html}");
+        assert!(html.contains("height: 30pt, fit: \"contain\""), "{html}");
+        // A4 with 20 mm margins leaves 257 mm, 728 points, for the text.
+        let tall = md("<img src=\"p.png\" height=\"4000\">");
+        assert!(tall.contains("height: 728pt, fit: \"contain\""), "{tall}");
+        let tall = md("![a|400x1456](p.png)");
+        assert!(tall.contains("width: 200pt, height: 728pt"), "{tall}");
         let letter = ExportOptions {
             page: PageSize::Letter,
             margin_mm: 30.0,
@@ -1483,7 +1565,7 @@ mod tests {
             seen.borrow_mut().push(source.to_owned());
             Some(svg.to_owned())
         };
-        let doc = convert_with(md, &ExportOptions::default(), &diagrams, &|_| false);
+        let doc = convert_with(md, &ExportOptions::default(), &diagrams, &|_| None);
         assert_eq!(*seen.borrow(), ["graph TD\n  A-->B", "flowchart LR"]);
         assert_eq!(
             content(&doc.source),
@@ -1504,7 +1586,7 @@ mod tests {
                 "```mermaid\nsankey-beta\n```",
                 &ExportOptions::default(),
                 diagrams,
-                &|_| false,
+                &|_| None,
             );
             assert!(doc.files.is_empty());
             assert_eq!(
@@ -1518,7 +1600,7 @@ mod tests {
             "```rust\nx\n```",
             &ExportOptions::default(),
             &diagrams,
-            &|_| false,
+            &|_| None,
         );
         assert_eq!(seen.borrow().len(), requests);
         assert!(doc.files.is_empty());

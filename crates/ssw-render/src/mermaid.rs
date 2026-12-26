@@ -9,7 +9,10 @@
 //! * light and dark palettes in Segoe UI, with a readable pie palette;
 //! * a guard around everything: the work runs on a worker thread with a large stack, panics are
 //!   caught and a diagram that takes longer than [`RENDER_LIMIT`] is abandoned (the worker cannot
-//!   be cancelled; it finishes in the background and its result is dropped);
+//!   be cancelled; it finishes in the background and its result is dropped). Sources over
+//!   [`MAX_SOURCE_CHARS`] are not started, which bounds what an abandoned worker can use;
+//! * a check that the SVG is only a picture: it is embedded in exported pages, where a script
+//!   would run;
 //! * a fallback for diagram types whose output is known to be wrong
 //!   (`sankey-beta`, `block`): the caller shows the source instead, see
 //!   [`MermaidOutcome`].
@@ -25,6 +28,7 @@ use mermaid_rs_renderer::{
 };
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
+use usvg::roxmltree::Document;
 
 use crate::scene::Scene;
 use crate::svg_to_scene::svg_to_scene;
@@ -36,6 +40,9 @@ pub const RENDER_LIMIT: Duration = if cfg!(debug_assertions) {
 } else {
     Duration::from_millis(500)
 };
+
+/// Longest diagram source that is rendered, in characters (Mermaid's own `maxTextSize`).
+pub const MAX_SOURCE_CHARS: usize = 50_000;
 
 /// Font family of every diagram (a user `fontFamily` overrides it).
 pub const FONT_FAMILY: &str = "\"Segoe UI\", sans-serif";
@@ -58,6 +65,30 @@ const PIE_DARK: [&str; 12] = [
     "#B8957A", "#C8C2BE", "#8EC6EA", "#B5E3AB",
 ];
 
+/// Every element the renderer draws with.
+const DRAWN_ELEMENTS: [&str; 20] = [
+    "a",
+    "circle",
+    "defs",
+    "ellipse",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "path",
+    "polygon",
+    "polyline",
+    "rect",
+    "stop",
+    "style",
+    "svg",
+    "symbol",
+    "text",
+    "title",
+    "tspan",
+];
+
 /// Which palette a diagram is drawn with unless its own configuration names a theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MermaidTheme {
@@ -72,6 +103,9 @@ pub enum UnsupportedReason {
     /// The diagram type is recognized but renders wrongly, so it is not drawn.
     #[error("{0} diagrams are not supported")]
     DiagramType(&'static str),
+    /// The source is longer than [`MAX_SOURCE_CHARS`].
+    #[error("the diagram is longer than {} characters", MAX_SOURCE_CHARS)]
+    TooLarge,
     /// The source is not valid Mermaid (message of the parser).
     #[error("invalid Mermaid source: {0}")]
     Syntax(String),
@@ -106,6 +140,11 @@ pub fn render_mermaid(src: &str, theme: MermaidTheme) -> MermaidOutcome {
 /// Like [`render_mermaid`] with an explicit time limit (export may allow more than an editor
 /// preview).
 pub fn render_mermaid_within(src: &str, theme: MermaidTheme, limit: Duration) -> MermaidOutcome {
+    if src.chars().count() > MAX_SOURCE_CHARS {
+        return MermaidOutcome::Unsupported {
+            reason: UnsupportedReason::TooLarge,
+        };
+    }
     // The font list is loaded once per process; it does not count against the limit.
     crate::svg_to_scene::load_system_fonts();
     let src = src.to_owned();
@@ -201,9 +240,41 @@ fn is_safe_link(url: &str) -> bool {
 
 /// The scene of the renderer's SVG, and the SVG itself.
 fn scene_from_svg(svg: String) -> Result<(Scene, String), UnsupportedReason> {
-    svg_to_scene(svg.as_bytes())
-        .map(|scene| (scene, svg))
-        .map_err(|err| UnsupportedReason::Svg(err.to_string()))
+    let scene =
+        svg_to_scene(svg.as_bytes()).map_err(|err| UnsupportedReason::Svg(err.to_string()))?;
+    if is_picture(&svg) {
+        Ok((scene, svg))
+    } else {
+        Err(UnsupportedReason::Svg("it is more than a picture".into()))
+    }
+}
+
+/// Whether `svg` holds nothing but what the renderer draws. Colors and fonts of a diagram go into
+/// attributes the way they were written, so a value can close its attribute and bring its own
+/// elements along.
+fn is_picture(svg: &str) -> bool {
+    // An HTML parser ends comments and CDATA sections in other places than an XML parser, which
+    // would hide elements from the check below. The renderer writes neither.
+    !svg.contains("<!")
+        && Document::parse(svg).is_ok_and(|document| {
+            document
+                .descendants()
+                .filter(|node| node.is_element())
+                .all(|element| {
+                    DRAWN_ELEMENTS.contains(&element.tag_name().name())
+                        && element.attributes().all(|attribute| {
+                            let value = attribute.value();
+                            match attribute.name() {
+                                // The person icon of C4 diagrams is an embedded PNG.
+                                "href" => {
+                                    is_safe_link(value)
+                                        || value.starts_with("data:image/png;base64,")
+                                }
+                                name => !name.to_ascii_lowercase().starts_with("on"),
+                            }
+                        })
+                })
+        })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,6 +962,37 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_with_anything_a_page_could_run_is_no_picture() {
+        let svg = |body: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                 xmlns:xlink=\"http://www.w3.org/1999/xlink\">{body}</svg>"
+            )
+        };
+        for body in [
+            "<g><path d=\"M0 0\"/><text>a<tspan>b</tspan></text></g>",
+            "<a href=\"https://e.com/a\" xlink:href=\"https://e.com/a\"><rect/></a>",
+            "<image xlink:href=\"data:image/png;base64,AAAA\"/>",
+            "<text>&lt;script&gt;</text>",
+        ] {
+            assert!(is_picture(&svg(body)), "{body}");
+        }
+        for body in [
+            "<script>alert(1)</script>",
+            "<g><foreignObject/></g>",
+            "<rect onload=\"alert(1)\"/>",
+            "<rect onLoad=\"alert(1)\"/>",
+            "<a href=\"javascript:alert(1)\"/>",
+            "<a xlink:href=\"data:text/html,x\"/>",
+            "<animate attributeName=\"href\" to=\"javascript:alert(1)\"/>",
+            "<!--><script>alert(1)</script>-->",
+            "<title><![CDATA[><script>alert(1)</script>]]></title>",
+        ] {
+            assert!(!is_picture(&svg(body)), "{body}");
+        }
+    }
+
+    #[test]
     fn unsupported_kinds_are_sankey_and_block() {
         assert_eq!(unsupported_kind(DiagramKind::Sankey), Some("sankey-beta"));
         assert_eq!(unsupported_kind(DiagramKind::Block), Some("block"));
@@ -909,6 +1011,10 @@ mod tests {
         assert_eq!(
             UnsupportedReason::DiagramType("block").to_string(),
             "block diagrams are not supported"
+        );
+        assert_eq!(
+            UnsupportedReason::TooLarge.to_string(),
+            "the diagram is longer than 50000 characters"
         );
         assert!(
             UnsupportedReason::Syntax("x".into())

@@ -338,3 +338,36 @@ fn every_export_command_has_its_format() {
     }
     assert_eq!(format_of(CommandId::FileSave), None);
 }
+
+#[test]
+fn markdown_with_attachments_never_replaces_the_attachment_of_another_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, out) = (tmp.path().join("source"), tmp.path().join("out"));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(out.join("attachments")).unwrap();
+    std::fs::write(source.join("a.png"), b"MINE").unwrap();
+    std::fs::write(out.join("attachments").join("a.png"), b"THEIRS").unwrap();
+    // The second export finds its own copies and uses them again.
+    for _ in 0..2 {
+        run(&job(
+            ExportFormat::MarkdownWithAttachments,
+            "![a](a.png)\n",
+            Some(&source),
+            out.join("doc.md"),
+        ))
+        .unwrap();
+    }
+    assert_eq!(
+        std::fs::read(out.join("attachments").join("a.png")).unwrap(),
+        b"THEIRS"
+    );
+    assert_eq!(
+        std::fs::read(out.join("attachments-2").join("a.png")).unwrap(),
+        b"MINE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("doc.md")).unwrap(),
+        "![a](attachments-2/a.png)\n"
+    );
+    assert!(!out.join("attachments-3").exists());
+}

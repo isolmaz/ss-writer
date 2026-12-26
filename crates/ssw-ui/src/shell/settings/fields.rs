@@ -10,6 +10,8 @@ use ssw_core::settings::{
     NewFileLocation, PageSize, Settings, SettingsSection, SortBy, StartupBehavior, Theme,
 };
 
+use crate::editor::{MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT};
+
 /// How a field is edited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum FieldKind {
@@ -487,7 +489,7 @@ define_fields! {
     ShowFormatPill: toggle(Appearance, "settings-appearance-format-pill", None, appearance.show_format_pill);
     ZoomPercent: whole(
         Appearance, "settings-appearance-zoom", Some("settings-hint-percent"),
-        appearance.zoom_percent, 25.0, 500.0
+        appearance.zoom_percent, MIN_ZOOM_PERCENT as f64, MAX_ZOOM_PERCENT as f64
     );
 
     TextFont: font("settings-editor-text-font", text_font);

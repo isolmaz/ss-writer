@@ -180,6 +180,10 @@ pub enum PointerEventKind {
     Move,
     Enter,
     Leave,
+    /// The system took the pointer away from the window during a press (a dialog opened, another
+    /// window came up): what the press started ends without effect. The position is outside of
+    /// the window.
+    Cancel,
 }
 
 /// A pointer button. A pen's barrel button reports as [`PointerButton::Right`].
@@ -228,6 +232,14 @@ impl PointerEvent {
             click_count: 0,
             mods: Modifiers::NONE,
         }
+    }
+
+    /// Whether a press of the left button ends with this event: its release, or the pointer was
+    /// taken away.
+    #[must_use]
+    pub fn ends_press(&self) -> bool {
+        self.kind == PointerEventKind::Cancel
+            || (self.kind == PointerEventKind::Up && self.button == Some(PointerButton::Left))
     }
 }
 

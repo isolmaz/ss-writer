@@ -14,10 +14,12 @@ use common::{
 };
 use ssw_preview::handler::{render_preview, scroll_offset};
 use ssw_preview::notice::{for_error, localizer};
+use ssw_preview::server::stays_loaded;
 use ssw_preview::source::{MAX_PREVIEW_BYTES, SourceError};
 use ssw_win::locale::ui_language;
 use windows::Win32::Foundation::{
-    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, WPARAM,
+    E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_FALSE,
+    S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, LOGFONTW};
 use windows::Win32::System::Ole::IObjectWithSite;
@@ -720,6 +722,53 @@ fn every_platform_failure_while_previewing_or_rendering_is_a_clean_error() {
             "check {n}: the window is untouched"
         );
     }
+}
+
+/// A host frame that has no use for any key.
+#[implement(IPreviewHandlerFrame)]
+struct IdleFrame;
+
+#[allow(non_snake_case)]
+impl IPreviewHandlerFrame_Impl for IdleFrame_Impl {
+    fn GetWindowContext(&self) -> windows::core::Result<PREVIEWHANDLERFRAMEINFO> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn TranslateAccelerator(&self, _pmsg: *const MSG) -> windows::core::Result<()> {
+        Err(S_FALSE.into())
+    }
+}
+
+#[test]
+fn the_host_learns_whether_its_frame_used_the_key() {
+    let session = Session::new();
+    let with_site: IObjectWithSite = session.handler.cast().unwrap();
+    let message = MSG {
+        message: WM_KEYDOWN,
+        wParam: WPARAM(0x28),
+        ..MSG::default()
+    };
+    // `Result` drops the difference between `S_OK` and `S_FALSE`: read the code itself.
+    let translate = Interface::vtable(&session.handler).TranslateAccelerator;
+    // SAFETY: the handler is alive during the call and `message` is a valid message.
+    let answer = || unsafe { translate(session.handler.as_raw(), &message) };
+    assert_eq!(answer(), S_FALSE, "without a frame nobody uses the key");
+    let using: IPreviewHandlerFrame = Frame {
+        keys: Rc::default(),
+    }
+    .into();
+    let idle: IPreviewHandlerFrame = IdleFrame.into();
+    for (frame, expected) in [(using, S_OK), (idle, S_FALSE)] {
+        // SAFETY: plain call with live interface pointers.
+        unsafe { with_site.SetSite(&frame) }.unwrap();
+        assert_eq!(answer(), expected);
+    }
+}
+
+#[test]
+fn the_dll_stays_loaded_once_a_preview_started_threads() {
+    let _session = Session::show(SAMPLE);
+    assert!(stays_loaded());
 }
 
 #[test]

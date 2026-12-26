@@ -4,6 +4,9 @@
 //! Scanning produces a flat token list; emphasis and bracket resolution only annotate it, and
 //! the final nesting is built in one pass, so no token is ever moved.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::markdown::ast::{
     HighlightColor, Image, ImageKind, Inline, InlineKind, Link, LinkKind, Markers, ReferenceForm,
     WikiLink, marks,
@@ -13,6 +16,11 @@ use crate::text::TextRange;
 
 use super::scan;
 use super::source::Source;
+
+/// Deepest nesting of links, images and the emphasis family; the markers of deeper ones are text.
+/// Every pass over the tree is recursive, so unlimited nesting lets a run of `*` overflow the
+/// stack.
+const MAX_INLINE_DEPTH: usize = 100;
 
 struct Delim {
     ch: u8,
@@ -28,10 +36,45 @@ struct Delim {
     closes: Vec<usize>,
 }
 
+impl Delim {
+    /// Number of characters of the run that no match has used.
+    fn left(&self) -> usize {
+        self.orig - self.used_open - self.used_close
+    }
+
+    /// Whether this run, which can open, matches the run `closer`.
+    fn matches(&self, closer: &Delim) -> bool {
+        self.ch == closer.ch
+            && match self.ch {
+                b'*' | b'_' => {
+                    !(closer.can_open || self.can_close)
+                        || closer.orig.is_multiple_of(3)
+                        || !(self.orig + closer.orig).is_multiple_of(3)
+                }
+                _ => self.orig == closer.orig,
+            }
+    }
+
+    /// Closers of the same class (below [`CLOSER_CLASSES`]) match the same openers.
+    fn closer_class(&self) -> usize {
+        let ch = match self.ch {
+            b'*' => 0,
+            b'_' => 1,
+            b'~' => 2,
+            _ => 3,
+        };
+        ch * 6 + usize::from(self.can_open) * 3 + self.orig % 3
+    }
+}
+
+const CLOSER_CLASSES: usize = 24;
+
 struct WrapInfo {
     kind: InlineKind,
-    open: TextRange,
-    close: TextRange,
+    /// Buffer positions of the opening marker.
+    open: (usize, usize),
+    /// Buffer positions of the closing marker.
+    close: (usize, usize),
 }
 
 enum Tok {
@@ -39,7 +82,7 @@ enum Tok {
     Leaf(Box<Inline>),
     Delim(usize),
     Bracket(usize),
-    Open,
+    Open(usize),
     Close(usize),
 }
 
@@ -48,13 +91,29 @@ struct Bracket {
     image: bool,
     /// Buffer position of `[`.
     pos: usize,
-    active: bool,
     delim_bottom: usize,
 }
 
+#[derive(Default)]
 struct Frame {
     children: Vec<Inline>,
     last_text_end: Option<usize>,
+}
+
+/// The open elements while the tree is assembled.
+struct Frames {
+    /// Never empty: the first frame collects the top level.
+    stack: Vec<Frame>,
+    /// Open elements that are too deep for a frame of their own.
+    flattened: usize,
+}
+
+impl Frames {
+    fn top(&mut self) -> &mut Frame {
+        self.stack
+            .last_mut()
+            .expect("the base frame of `build` is never popped")
+    }
 }
 
 struct Inl<'a> {
@@ -68,7 +127,15 @@ struct Inl<'a> {
     stack: Vec<usize>,
     brackets: Vec<Bracket>,
     bstack: Vec<usize>,
+    /// Buffer position of the `[` of the last link. Links cannot contain links, so a `[` before
+    /// it cannot start one.
+    last_link: usize,
     wraps: Vec<WrapInfo>,
+    /// Starts of the backtick runs by length, collected at the first backtick.
+    tick_runs: Option<HashMap<usize, Vec<usize>>>,
+    /// End of the last run of domain characters that was scanned.
+    domain_end: usize,
+    missing_ends: scan::MissingEnds,
     /// Buffer position up to which non-text tokens (leaves, brackets) were emitted.
     barrier: usize,
 }
@@ -91,7 +158,11 @@ pub(super) fn parse_inlines(
         stack: Vec::new(),
         brackets: Vec::new(),
         bstack: Vec::new(),
+        last_link: 0,
         wraps: Vec::new(),
+        tick_runs: None,
+        domain_end: 0,
+        missing_ends: scan::MissingEnds::default(),
         barrier: 0,
     };
     p.scan();
@@ -99,11 +170,18 @@ pub(super) fn parse_inlines(
     p.build()
 }
 
-/// The innermost open frame. `build` never pops its base frame, so the stack is never empty.
-fn base_frame_on_top(stack: &mut [Frame]) -> &mut Frame {
-    stack
-        .last_mut()
-        .expect("the base frame of `build` is never popped")
+/// Starts of the backtick runs of `b` by length, each list ascending.
+fn tick_runs(b: &[u8]) -> HashMap<usize, Vec<usize>> {
+    let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut i = 0;
+    while i < b.len() {
+        let n = b[i..].iter().take_while(|&&c| c == b'`').count();
+        if n > 0 {
+            runs.entry(n).or_default().push(i);
+        }
+        i += n.max(1);
+    }
+    runs
 }
 
 fn leaf_tok(node: Inline) -> Tok {
@@ -192,7 +270,7 @@ impl<'a> Inl<'a> {
             };
             if matches!(
                 self.toks.last(),
-                Some(Tok::Leaf(_) | Tok::Open | Tok::Close(_) | Tok::Bracket(_))
+                Some(Tok::Leaf(_) | Tok::Open(_) | Tok::Close(_) | Tok::Bracket(_))
             ) {
                 self.barrier = i;
             }
@@ -243,7 +321,27 @@ impl<'a> Inl<'a> {
         nl + 1
     }
 
+    /// `text` without the backslash before each pipe. GFM removes it from a table cell before it
+    /// reads the inline content, so it is never a part of code, an address or a title.
+    fn unescape_pipes<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.in_table && text.contains("\\|") {
+            Cow::Owned(text.replace("\\|", "|"))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
     fn backslash(&mut self, i: usize) -> usize {
+        // In a table cell the second backslash belongs to the pipe, and the first one escapes it.
+        if self.in_table && self.b[i..].starts_with(b"\\\\|") {
+            self.toks.push(leaf_tok(leaf(
+                self.s.range(i, i + 3),
+                self.s.range(i + 2, i + 3),
+                marks(&[self.s.range(i, i + 2)]),
+                InlineKind::Escape,
+            )));
+            return i + 3;
+        }
         match self.b.get(i + 1) {
             Some(b'\n') => {
                 let m = self.s.range(i, i + 1);
@@ -282,43 +380,33 @@ impl<'a> Inl<'a> {
         while b.get(i + n) == Some(&b'`') {
             n += 1;
         }
-        let mut j = i + n;
-        while j < b.len() {
-            if b[j] == b'`' {
-                let mut m = 0;
-                while b.get(j + m) == Some(&b'`') {
-                    m += 1;
-                }
-                if m == n {
-                    let raw = &self.s.buf[i + n..j];
-                    let mut text = raw.replace('\n', " ");
-                    if self.in_table {
-                        text = text.replace("\\|", "|");
-                    }
-                    if text.len() >= 2
-                        && text.starts_with(' ')
-                        && text.ends_with(' ')
-                        && text.bytes().any(|c| c != b' ')
-                    {
-                        text = text[1..text.len() - 1].to_string();
-                    }
-                    let markers: Markers = marks(&[self.s.range(i, i + n), self.s.range(j, j + n)]);
-                    let node = leaf(
-                        self.s.range(i, j + n),
-                        self.s.range(i + n, j),
-                        markers,
-                        InlineKind::Code { text },
-                    );
-                    self.toks.push(leaf_tok(node));
-                    return j + n;
-                }
-                j += m;
-            } else {
-                j += 1;
-            }
+        let runs = self.tick_runs.get_or_insert_with(|| tick_runs(b));
+        let close = runs
+            .get(&n)
+            .and_then(|starts| starts.get(starts.partition_point(|&start| start <= i)));
+        let Some(&j) = close else {
+            self.push_text(i, i + n);
+            return i + n;
+        };
+        let mut text = self
+            .unescape_pipes(&self.s.buf[i + n..j])
+            .replace('\n', " ");
+        if text.len() >= 2
+            && text.starts_with(' ')
+            && text.ends_with(' ')
+            && text.bytes().any(|c| c != b' ')
+        {
+            text = text[1..text.len() - 1].to_string();
         }
-        self.push_text(i, i + n);
-        i + n
+        let markers: Markers = marks(&[self.s.range(i, i + n), self.s.range(j, j + n)]);
+        let node = leaf(
+            self.s.range(i, j + n),
+            self.s.range(i + n, j),
+            markers,
+            InlineKind::Code { text },
+        );
+        self.toks.push(leaf_tok(node));
+        j + n
     }
 
     fn entity(&mut self, i: usize) -> usize {
@@ -414,114 +502,72 @@ impl<'a> Inl<'a> {
         i + n + extra
     }
 
+    /// Matches the delimiter runs above `bottom` on the stack and takes them off it.
     fn process_emphasis(&mut self, bottom: usize) {
-        let mut closer_pos = bottom;
-        while closer_pos < self.stack.len() {
-            let c = self.stack[closer_pos];
-            if !self.delims[c].can_close {
-                closer_pos += 1;
-                continue;
+        let runs = self.stack.split_off(bottom);
+        let mut openers: Vec<usize> = Vec::new();
+        // First run that can still be the opener for a closer of each class: the runs before it
+        // were rejected for an earlier closer of the class.
+        let mut first_opener = [0usize; CLOSER_CLASSES];
+        for c in runs {
+            let class = self.delims[c].closer_class();
+            while self.delims[c].can_close && self.delims[c].left() > 0 {
+                let found = openers
+                    .iter()
+                    .rev()
+                    .take_while(|&&o| o >= first_opener[class])
+                    .position(|&o| self.delims[o].matches(&self.delims[c]));
+                let Some(above) = found else {
+                    first_opener[class] = c;
+                    break;
+                };
+                openers.truncate(openers.len() - above);
+                let o = openers[openers.len() - 1];
+                self.match_runs(o, c);
+                if self.delims[o].left() == 0 {
+                    openers.pop();
+                }
             }
-            let mut found = None;
-            let mut k = closer_pos;
-            while k > bottom {
-                k -= 1;
-                let o = &self.delims[self.stack[k]];
-                let cl = &self.delims[c];
-                if o.ch != cl.ch || !o.can_open || o.orig - o.used_open - o.used_close == 0 {
-                    continue;
-                }
-                match cl.ch {
-                    b'*' | b'_' => {
-                        let odd = (cl.can_open || o.can_close)
-                            && !cl.orig.is_multiple_of(3)
-                            && (o.orig + cl.orig).is_multiple_of(3);
-                        if odd {
-                            continue;
-                        }
-                    }
-                    _ => {
-                        if o.orig != cl.orig || o.used_open != 0 || cl.used_close != 0 {
-                            continue;
-                        }
-                    }
-                }
-                found = Some(k);
-                break;
-            }
-            let Some(opener_pos) = found else {
-                if !self.delims[c].can_open {
-                    self.stack.remove(closer_pos);
-                } else {
-                    closer_pos += 1;
-                }
-                continue;
-            };
-            let o = self.stack[opener_pos];
-            let (kind, used) = {
-                let od = &self.delims[o];
-                let cd = &self.delims[c];
-                let o_rem = od.orig - od.used_open - od.used_close;
-                let c_rem = cd.orig - cd.used_open - cd.used_close;
-                match od.ch {
-                    b'*' | b'_' => {
-                        if o_rem >= 2 && c_rem >= 2 {
-                            (InlineKind::Strong, 2)
-                        } else {
-                            (InlineKind::Emphasis, 1)
-                        }
-                    }
-                    b'~' => (
-                        if od.orig == 1 {
-                            InlineKind::Underline
-                        } else {
-                            InlineKind::Strikethrough
-                        },
-                        od.orig,
-                    ),
-                    _ => (InlineKind::Highlight { color: od.color }, 2),
-                }
-            };
-            let (open_marker, close_marker) = {
-                let od = &self.delims[o];
-                let cd = &self.delims[c];
-                let end = od.s + od.orig - od.used_open;
-                let open_end = if od.extra > 0 { end + od.extra } else { end };
-                (
-                    self.s.range(end - used, open_end),
-                    self.s
-                        .range(cd.s + cd.used_close, cd.s + cd.used_close + used),
-                )
-            };
-            let w = self.wraps.len();
-            self.wraps.push(WrapInfo {
-                kind,
-                open: open_marker,
-                close: close_marker,
-            });
-            self.delims[o].used_open += used;
-            self.delims[o].opens.push(w);
-            self.delims[c].used_close += used;
-            self.delims[c].closes.push(w);
-            self.stack.drain(opener_pos + 1..closer_pos).for_each(drop);
-            closer_pos = opener_pos + 1;
-            let o_left = {
-                let od = &self.delims[o];
-                od.orig - od.used_open - od.used_close
-            };
-            if o_left == 0 {
-                self.stack.remove(opener_pos);
-                closer_pos -= 1;
-            }
-            let c_left = {
-                let cd = &self.delims[c];
-                cd.orig - cd.used_open - cd.used_close
-            };
-            if c_left == 0 {
-                self.stack.remove(closer_pos);
+            if self.delims[c].can_open && self.delims[c].left() > 0 {
+                openers.push(c);
             }
         }
-        self.stack.truncate(bottom);
+    }
+
+    /// Wraps the text between the runs `o` and `c`, using up as many of their characters as the
+    /// element takes.
+    fn match_runs(&mut self, o: usize, c: usize) {
+        let (od, cd) = (&self.delims[o], &self.delims[c]);
+        let (kind, used) = match od.ch {
+            b'*' | b'_' => {
+                if od.left() >= 2 && cd.left() >= 2 {
+                    (InlineKind::Strong, 2)
+                } else {
+                    (InlineKind::Emphasis, 1)
+                }
+            }
+            b'~' => (
+                if od.orig == 1 {
+                    InlineKind::Underline
+                } else {
+                    InlineKind::Strikethrough
+                },
+                od.orig,
+            ),
+            _ => (InlineKind::Highlight { color: od.color }, 2),
+        };
+        let end = od.s + od.orig - od.used_open;
+        let start = cd.s + cd.used_close;
+        let w = self.wraps.len();
+        self.wraps.push(WrapInfo {
+            kind,
+            open: (end - used, end + od.extra),
+            close: (start, start + used),
+        });
+        self.delims[o].used_open += used;
+        self.delims[o].opens.push(w);
+        self.delims[c].used_close += used;
+        self.delims[c].closes.push(w);
     }
 
     // ------------------------------------------------------------ brackets
@@ -542,7 +588,6 @@ impl<'a> Inl<'a> {
             tok,
             image,
             pos,
-            active: true,
             delim_bottom: self.stack.len(),
         });
         self.bstack.push(self.brackets.len() - 1);
@@ -568,22 +613,25 @@ impl<'a> Inl<'a> {
             Some(p) => (&inner[..p], Some(&inner[p + 1..])),
             None => (inner, None),
         };
+        let alias_start = i + 2 + left.len() + 1;
+        // Inside a table cell the separator is written `\|`.
+        let left = match left.strip_suffix('\\') {
+            Some(cut) if self.in_table && alias.is_some() => cut,
+            _ => left,
+        };
         let left_end = i + 2 + left.len();
         let (target, heading, target_end) = match left.find('#') {
             Some(p) => (&left[..p], Some(&left[p + 1..]), i + 2 + p),
             None => (left, None, left_end),
         };
         let mut markers: Markers = marks(&[self.s.range(i, i + 2)]);
-        let alias_info = alias.map(|a| (a, self.s.range(left_end + 1, j)));
+        let alias_range = alias.map(|_| self.s.range(alias_start, j));
         if alias.is_some() {
-            markers.push(self.s.range(left_end, left_end + 1));
+            markers.push(self.s.range(left_end, alias_start));
         }
         markers.push(self.s.range(j, j + 2));
         let heading_range = heading.map(|_| self.s.range(target_end + 1, left_end));
-        let content = match alias_info {
-            Some((_, r)) => r,
-            None => self.s.range(i + 2, left_end),
-        };
+        let content = alias_range.unwrap_or_else(|| self.s.range(i + 2, left_end));
         let node = leaf(
             self.s.range(i, j + 2),
             content,
@@ -591,10 +639,10 @@ impl<'a> Inl<'a> {
             InlineKind::WikiLink(WikiLink {
                 target: target.to_string(),
                 heading: heading.map(str::to_string),
-                alias: alias.map(str::to_string),
+                alias: alias.map(|alias| self.unescape_pipes(alias).into_owned()),
                 target_range: self.s.range(i + 2, target_end),
                 heading_range,
-                alias_range: alias_info.map(|(_, r)| r),
+                alias_range,
             }),
         );
         self.toks.push(leaf_tok(node));
@@ -606,14 +654,14 @@ impl<'a> Inl<'a> {
             self.push_text(p, p + 1);
             return p + 1;
         };
-        if !self.brackets[top_idx].active {
+        let top = &self.brackets[top_idx];
+        let (tok_idx, image, open_pos, delim_bottom) =
+            (top.tok, top.image, top.pos, top.delim_bottom);
+        if !image && open_pos < self.last_link {
             self.bstack.pop();
             self.push_text(p, p + 1);
             return p + 1;
         }
-        let top = &self.brackets[top_idx];
-        let (tok_idx, image, open_pos, delim_bottom) =
-            (top.tok, top.image, top.pos, top.delim_bottom);
         let text_start = open_pos + 1;
 
         if !image && let Some(end) = self.try_footnote(tok_idx, open_pos, p, delim_bottom) {
@@ -628,25 +676,29 @@ impl<'a> Inl<'a> {
         self.process_emphasis(delim_bottom);
 
         let open_start = if image { open_pos - 1 } else { open_pos };
-        let open_marker = self.s.range(open_start, open_pos + 1);
         let mut close_start = p;
         let mut alt_end = p;
         let mut width = None;
         let mut height = None;
-        if image && let Some(Tok::Text(a, e)) = self.toks.last() {
-            let (a, e) = (*a, *e);
-            if a >= text_start
-                && let Some((idx, w, h)) = size_suffix(&self.s.buf[a..e])
-            {
-                close_start = a + idx;
+        if image
+            && let Some(&Tok::Text(a, e)) = self.toks.last()
+            && a >= text_start
+        {
+            // Inside a table cell the separator is written `\|`, an escape in front of the text.
+            // After an even number of backslashes the pipe is a character of the alternative text.
+            let backslashes = self.b[..a].strip_suffix(b"|").map_or(0, |before| {
+                before.iter().rev().take_while(|&&c| c == b'\\').count()
+            });
+            let escaped = usize::from(self.in_table && backslashes % 2 == 1);
+            if let Some((idx, w, h)) = size_suffix(&self.s.buf[a - escaped..e]) {
+                close_start = a + idx - 2 * escaped;
                 alt_end = close_start;
                 width = Some(w);
                 height = h;
-                let last = self.toks.len() - 1;
-                self.toks[last] = Tok::Text(a, a + idx);
+                self.toks.truncate(self.toks.len() - 1 - escaped);
+                self.push_text(a, close_start);
             }
         }
-        let close_marker = self.s.range(close_start, resolved.end_pos);
         let kind = if image {
             InlineKind::Image(Image {
                 dest: resolved.dest,
@@ -686,17 +738,13 @@ impl<'a> Inl<'a> {
         let w = self.wraps.len();
         self.wraps.push(WrapInfo {
             kind,
-            open: open_marker,
-            close: close_marker,
+            open: (open_start, open_pos + 1),
+            close: (close_start, resolved.end_pos),
         });
-        self.toks[tok_idx] = Tok::Open;
+        self.toks[tok_idx] = Tok::Open(w);
         self.toks.push(Tok::Close(w));
         if !image {
-            for &k in &self.bstack {
-                if !self.brackets[k].image {
-                    self.brackets[k].active = false;
-                }
-            }
+            self.last_link = open_pos;
         }
         resolved.end_pos
     }
@@ -811,8 +859,8 @@ impl<'a> Inl<'a> {
             return None;
         }
         Some(Resolved {
-            dest: scan::unescape(&self.s.buf[ds..de]),
-            title: title.map(|(ts, te)| scan::unescape(&self.s.buf[ts..te])),
+            dest: scan::unescape(&self.unescape_pipes(&self.s.buf[ds..de])),
+            title: title.map(|(ts, te)| scan::unescape(&self.unescape_pipes(&self.s.buf[ts..te]))),
             end_pos: i + 1,
             dest_range: self.s.range(ds, de),
             title_range: title.map(|(ts, te)| self.s.range(ts, te)),
@@ -825,12 +873,12 @@ impl<'a> Inl<'a> {
     fn angle(&mut self, i: usize) -> usize {
         let b = self.b;
         if let Some(end) = autolink_end(&self.s.buf, i) {
-            let inner = &self.s.buf[i + 1..end - 1];
-            let is_email = !is_uri(inner);
+            let inner = self.unescape_pipes(&self.s.buf[i + 1..end - 1]);
+            let is_email = !is_uri(&inner);
             let dest = if is_email {
                 format!("mailto:{inner}")
             } else {
-                inner.to_string()
+                inner.into_owned()
             };
             let content = self.s.range(i + 1, end - 1);
             let text = leaf(content, content, marks(&[]), InlineKind::Text);
@@ -848,7 +896,7 @@ impl<'a> Inl<'a> {
             self.toks.push(leaf_tok(node));
             return end;
         }
-        if let Some(end) = scan::html_inline_end(b, i) {
+        if let Some(end) = scan::html_inline_end(b, i, &mut self.missing_ends) {
             let tag = &b[i..end];
             let range = self.s.range(i, end);
             if let Some(img) = self.html_image(i, tag, range) {
@@ -884,8 +932,9 @@ impl<'a> Inl<'a> {
             range,
             marks(&[]),
             InlineKind::Image(Image {
-                dest: scan::unescape(&text[sv..ev]),
-                title: attr("title").map(|(a, e)| scan::unescape(&text[a..e])),
+                dest: scan::decode_entities(&self.unescape_pipes(&text[sv..ev])),
+                title: attr("title")
+                    .map(|(a, e)| scan::decode_entities(&self.unescape_pipes(&text[a..e]))),
                 alt,
                 width: num("width"),
                 height: num("height"),
@@ -931,7 +980,9 @@ impl<'a> Inl<'a> {
                                 self.s.range(i, j + n),
                                 self.s.range(start, j),
                                 markers,
-                                InlineKind::InlineMath,
+                                InlineKind::InlineMath {
+                                    text: self.unescape_pipes(&self.s.buf[start..j]).into_owned(),
+                                },
                             );
                             self.toks.push(leaf_tok(node));
                             return j + n;
@@ -983,20 +1034,26 @@ impl<'a> Inl<'a> {
             self.push_text(i, i + 1);
             return i + 1;
         }
+        let domain_start = if www { i } else { i + prefix_len };
+        if self.domain_end <= domain_start {
+            self.domain_end = domain_start
+                + b[domain_start..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_' | b'.'))
+                    .count();
+        }
+        let run = &self.s.buf[domain_start..self.domain_end];
+        let underscore = run.split('.').rev().take(2).any(|seg| seg.contains('_'));
+        if underscore || (www && run.len() <= 4) {
+            self.push_text(i, i + 1);
+            return i + 1;
+        }
         let mut e = i + prefix_len;
         while e < b.len() && !scan::is_html_space(b[e]) && b[e] != b'<' {
             e += 1;
         }
         let text_end = i + trim_autolink(&self.s.buf[i..e]);
-        let domain_start = if www { i } else { i + prefix_len };
-        let run_len = b[domain_start..]
-            .iter()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_' | b'.'))
-            .count();
-        let run = &self.s.buf[domain_start..domain_start + run_len];
-        let underscore = run.split('.').rev().take(2).any(|seg| seg.contains('_'));
-        let valid = !underscore && (!www || run_len > 4);
-        if !valid || text_end <= i + prefix_len {
+        if text_end <= i + prefix_len {
             self.push_text(i, i + 1);
             return i + 1;
         }
@@ -1007,11 +1064,12 @@ impl<'a> Inl<'a> {
             text.to_string()
         };
         let content = self.s.range(i, text_end);
-        self.push_autolink(content, dest);
+        self.push_autolink(content, &dest);
         text_end
     }
 
-    fn push_autolink(&mut self, content: TextRange, dest: String) {
+    fn push_autolink(&mut self, content: TextRange, dest: &str) {
+        let dest = self.unescape_pipes(dest).into_owned();
         let child = leaf(content, content, marks(&[]), InlineKind::Text);
         let mut node = leaf(
             content,
@@ -1092,7 +1150,8 @@ impl<'a> Inl<'a> {
             }
             break;
         }
-        self.stack.retain(|&d| self.delims[d].s < start);
+        let kept = self.stack.partition_point(|&d| self.delims[d].s < start);
+        self.stack.truncate(kept);
         let text = &self.s.buf[start..end];
         let dest = if start == s {
             format!("mailto:{text}")
@@ -1100,17 +1159,17 @@ impl<'a> Inl<'a> {
             text.to_string()
         };
         let content = self.s.range(start, end);
-        self.push_autolink(content, dest);
+        self.push_autolink(content, &dest);
         end
     }
 
     // ------------------------------------------------------------ final assembly
 
-    fn emit_text(&self, stack: &mut [Frame], a: usize, b: usize) {
+    fn emit_text(&self, frames: &mut Frames, a: usize, b: usize) {
         if a >= b {
             return;
         }
-        let frame = base_frame_on_top(stack);
+        let frame = frames.top();
         let range = self.s.range(a, b);
         if frame.last_text_end == Some(a)
             && let Some(last) = frame.children.last_mut()
@@ -1126,74 +1185,85 @@ impl<'a> Inl<'a> {
         frame.last_text_end = Some(b);
     }
 
-    fn close_frame(&self, stack: &mut Vec<Frame>, w: usize) {
+    fn open_frame(&self, frames: &mut Frames, w: usize) {
+        if frames.stack.len() > MAX_INLINE_DEPTH {
+            frames.flattened += 1;
+            let (a, b) = self.wraps[w].open;
+            self.emit_text(frames, a, b);
+        } else {
+            frames.stack.push(Frame::default());
+        }
+    }
+
+    fn close_frame(&self, frames: &mut Frames, w: usize) {
+        let info = &self.wraps[w];
+        if frames.flattened > 0 {
+            frames.flattened -= 1;
+            self.emit_text(frames, info.close.0, info.close.1);
+            return;
+        }
         // Every wrap closes the frame its opener pushed, so the base frame is never popped.
-        let frame = stack
+        let frame = frames
+            .stack
             .pop()
             .expect("a closing wrap has the frame of its opener");
-        let info = &self.wraps[w];
-        let range = TextRange::new(info.open.start, info.close.end.max(info.open.start));
-        let content = TextRange::new(info.open.end, info.close.start.max(info.open.end));
+        let open = self.s.range(info.open.0, info.open.1);
+        let close = self.s.range(info.close.0, info.close.1);
+        let range = TextRange::new(open.start, close.end.max(open.start));
+        let content = TextRange::new(open.end, close.start.max(open.end));
         let node = Inline {
             range,
             content,
-            markers: marks(&[info.open, info.close]),
+            markers: marks(&[open, close]),
             kind: info.kind.clone(),
             children: frame.children,
         };
-        let parent = base_frame_on_top(stack);
+        let parent = frames.top();
         parent.children.push(node);
         parent.last_text_end = None;
     }
 
     fn build(&self) -> Vec<Inline> {
-        let mut stack = vec![Frame {
-            children: Vec::new(),
-            last_text_end: None,
-        }];
+        let mut frames = Frames {
+            stack: vec![Frame::default()],
+            flattened: 0,
+        };
         for tok in &self.toks {
             match tok {
-                Tok::Text(a, b) => self.emit_text(&mut stack, *a, *b),
+                Tok::Text(a, b) => self.emit_text(&mut frames, *a, *b),
                 Tok::Leaf(node) => {
-                    let f = base_frame_on_top(&mut stack);
+                    let f = frames.top();
                     f.children.push((**node).clone());
                     f.last_text_end = None;
                 }
                 Tok::Delim(d) => {
                     let d = &self.delims[*d];
                     for &w in &d.closes {
-                        self.close_frame(&mut stack, w);
+                        self.close_frame(&mut frames, w);
                     }
                     let start = d.s + d.used_close;
                     let mut end = d.s + d.orig - d.used_open;
                     if d.used_open == 0 {
                         end += d.extra;
                     }
-                    if end > start {
-                        self.emit_text(&mut stack, start, end);
-                    }
-                    for _ in &d.opens {
-                        stack.push(Frame {
-                            children: Vec::new(),
-                            last_text_end: None,
-                        });
+                    self.emit_text(&mut frames, start, end);
+                    // The innermost element was matched first.
+                    for &w in d.opens.iter().rev() {
+                        self.open_frame(&mut frames, w);
                     }
                 }
                 Tok::Bracket(k) => {
                     let br = &self.brackets[*k];
                     let start = if br.image { br.pos - 1 } else { br.pos };
-                    self.emit_text(&mut stack, start, br.pos + 1);
+                    self.emit_text(&mut frames, start, br.pos + 1);
                 }
-                Tok::Open => stack.push(Frame {
-                    children: Vec::new(),
-                    last_text_end: None,
-                }),
-                Tok::Close(w) => self.close_frame(&mut stack, *w),
+                Tok::Open(w) => self.open_frame(&mut frames, *w),
+                Tok::Close(w) => self.close_frame(&mut frames, *w),
             }
         }
         // Wraps open and close in pairs, so only the base frame is left; frames that were left
         // open would fold into their parents in stack order.
-        stack.into_iter().flat_map(|f| f.children).collect()
+        frames.stack.into_iter().flat_map(|f| f.children).collect()
     }
 }
 
@@ -1225,12 +1295,14 @@ fn is_uri(s: &str) -> bool {
 
 /// End of the `<…>` autolink (URI or e-mail) at `i`.
 fn autolink_end(buf: &str, i: usize) -> Option<usize> {
-    let close = buf.as_bytes()[i + 1..].iter().position(|&c| c == b'>')? + i + 1;
-    // `<` and `>` are ASCII, so both ends of the slice are character boundaries.
-    let text = &buf[i + 1..close];
-    if text.bytes().any(|c| c <= 0x20 || c == b'<') {
+    let bytes = buf.as_bytes();
+    let stop = |c: &u8| matches!(c, b'<' | b'>') || *c <= 0x20;
+    let close = bytes[i + 1..].iter().position(stop)? + i + 1;
+    if bytes[close] != b'>' {
         return None;
     }
+    // `<` and `>` are ASCII, so both ends of the slice are character boundaries.
+    let text = &buf[i + 1..close];
     if is_uri(text) {
         return Some(close + 1);
     }
@@ -1255,30 +1327,27 @@ fn autolink_end(buf: &str, i: usize) -> Option<usize> {
 
 /// Length of `s` after dropping the trailing punctuation GFM excludes from autolinks.
 fn trim_autolink(s: &str) -> usize {
+    let b = s.as_bytes();
+    let count = |paren: u8| b.iter().filter(|&&c| c == paren).count();
+    // Only `)` and characters that are not parentheses are dropped.
+    let mut surplus = count(b')').saturating_sub(count(b'('));
     let mut end = s.len();
-    while let Some(last) = s[..end].chars().next_back() {
-        let t = &s[..end];
-        match last {
-            '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~' | '\'' | '"' => end -= 1,
-            ')' => {
-                let open = t.matches('(').count();
-                let close = t.matches(')').count();
-                if close > open {
-                    end -= 1;
-                } else {
-                    break;
-                }
+    while end > 0 {
+        match b[end - 1] {
+            b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' | b'\'' | b'"' => end -= 1,
+            b')' if surplus > 0 => {
+                surplus -= 1;
+                end -= 1;
             }
-            ';' => {
-                let body = &t[..t.len() - 1];
-                match body.rfind('&') {
-                    Some(amp)
-                        if body[amp + 1..].bytes().all(|c| c.is_ascii_alphanumeric())
-                            && amp + 1 < body.len() =>
-                    {
-                        end = amp;
-                    }
-                    _ => end -= 1,
+            b';' => {
+                end -= 1;
+                let name = b[..end]
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .count();
+                if name > 0 && b[..end - name].ends_with(b"&") {
+                    end -= name + 1;
                 }
             }
             _ => break,

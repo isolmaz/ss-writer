@@ -224,7 +224,8 @@ pub struct ShellLayout {
     status_bar_visible: bool,
     sidebar_width: f32,
     inspector_width: f32,
-    drag: Option<Splitter>,
+    /// The splitter being dragged and the width its pane had before.
+    drag: Option<(Splitter, f32)>,
 }
 
 impl ShellLayout {
@@ -564,18 +565,22 @@ impl ShellLayout {
 
     /// Starts dragging `splitter`.
     pub fn begin_drag(&mut self, splitter: Splitter) {
-        self.drag = Some(splitter);
+        let width = match splitter {
+            Splitter::Sidebar => self.sidebar_width,
+            Splitter::Inspector => self.inspector_width,
+        };
+        self.drag = Some((splitter, width));
     }
 
     /// The splitter being dragged.
     #[must_use]
     pub fn dragging(&self) -> Option<Splitter> {
-        self.drag
+        self.drag.map(|(splitter, _)| splitter)
     }
 
     /// Moves the dragged splitter to window x `x`. Returns whether a pane width changed.
     pub fn drag_to(&mut self, x: f32) -> bool {
-        match self.drag {
+        match self.dragging() {
             Some(Splitter::Sidebar) => self.set_sidebar_width(x),
             Some(Splitter::Inspector) => self.set_inspector_width(self.size.width - x),
             None => false,
@@ -585,6 +590,17 @@ impl ShellLayout {
     /// Ends the drag.
     pub fn end_drag(&mut self) {
         self.drag = None;
+    }
+
+    /// Ends the drag without effect: the pane gets back the width it had before. Returns whether
+    /// a drag was in progress.
+    pub fn cancel_drag(&mut self) -> bool {
+        match self.drag.take() {
+            Some((Splitter::Sidebar, width)) => self.sidebar_width = width,
+            Some((Splitter::Inspector, width)) => self.inspector_width = width,
+            None => return false,
+        }
+        true
     }
 
     /// Moves `splitter` by `delta` DIPs to the right (keyboard resize). Returns whether the
@@ -610,7 +626,8 @@ impl ShellLayout {
         let near_bottom = point.y >= height - corner;
         let left = on_left || (near_left && (on_top || on_bottom));
         let right = on_right || (near_right && (on_top || on_bottom));
-        let top = on_top || (near_top && (on_left || on_right));
+        // Down the right edge there are the caption buttons instead of the corner.
+        let top = on_top || (near_top && on_left);
         let bottom = on_bottom || (near_bottom && (on_left || on_right));
         match (left, right, top, bottom) {
             (true, _, true, _) => Some(ResizeEdge::TopLeft),
@@ -625,9 +642,11 @@ impl ShellLayout {
         }
     }
 
-    /// The `WM_NCHITTEST` answer for `point`: resize borders first (unless maximized or without a
-    /// frame), then the caption buttons, then the title row as a draggable caption. The title bar
-    /// refines `Caption` to `Client` where tabs and buttons sit
+    /// The `WM_NCHITTEST` answer for `point`: resize borders first (unless maximized; beside the
+    /// caption buttons there is none), then the caption buttons, then the title row as a
+    /// draggable caption. Without a frame everything is client area: a full-screen window cannot
+    /// be dragged off its monitor. The title bar refines `Caption` to `Client` where tabs and
+    /// buttons sit
     /// ([`TitleBar::chrome_hit`](super::titlebar::TitleBar::chrome_hit)).
     #[must_use]
     pub fn chrome_hit(&self, point: Point) -> ChromeHit {
@@ -635,19 +654,24 @@ impl ShellLayout {
         if !window.contains(point) {
             return ChromeHit::Client;
         }
+        let rects = self.rects();
+        let buttons = rects.caption_buttons.filter(|area| area.contains(point));
+        // The system's own border lies outside of the right edge, so Close reaches up to it as in
+        // every window; above the buttons there is only the border in here.
         if self.mode.has_window_frame()
             && !self.maximized
+            && (buttons.is_none() || point.y < RESIZE_BORDER)
             && let Some(edge) = self.resize_edge(point)
         {
             return ChromeHit::Resize(edge);
         }
-        let rects = self.rects();
-        if let Some(buttons) = rects.caption_buttons.filter(|area| area.contains(point)) {
+        if let Some(buttons) = buttons {
             let each = buttons.width / 3.0;
             let index = (((point.x - buttons.x) / each) as usize).min(2);
             return ChromeHit::CaptionButton(CaptionButton::ALL[index]);
         }
-        if rects.title_row.is_some_and(|row| row.contains(point)) {
+        let in_title_row = rects.title_row.is_some_and(|row| row.contains(point));
+        if in_title_row && self.mode.has_window_frame() {
             ChromeHit::Caption
         } else {
             ChromeHit::Client
@@ -967,6 +991,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_drag_gives_the_pane_its_width_back() {
+        let mut layout = layout(1280.0, 800.0, 1.0);
+        assert!(!layout.cancel_drag(), "no drag in progress");
+        let (sidebar, inspector) = (layout.sidebar_width(), layout.inspector_width());
+        layout.begin_drag(Splitter::Sidebar);
+        assert!(layout.drag_to(sidebar + 60.0));
+        assert!(layout.cancel_drag());
+        assert_eq!(layout.sidebar_width(), sidebar);
+        assert_eq!(layout.dragging(), None);
+        layout.begin_drag(Splitter::Inspector);
+        assert!(layout.drag_to(1280.0 - inspector - 40.0));
+        assert!(layout.cancel_drag());
+        assert_eq!(layout.inspector_width(), inspector);
+        assert!(!layout.drag_to(900.0));
+    }
+
+    #[test]
     fn changing_the_mode_cancels_a_drag() {
         let mut layout = layout(1280.0, 800.0, 1.0);
         layout.begin_drag(Splitter::Sidebar);
@@ -1029,16 +1070,22 @@ mod tests {
             ChromeHit::Resize(ResizeEdge::BottomRight)
         );
         assert_eq!(
-            hit(&layout, 1278.0, 10.0),
-            ChromeHit::Resize(ResizeEdge::TopRight)
-        );
-        assert_eq!(
             hit(&layout, 1278.0, 790.0),
             ChromeHit::Resize(ResizeEdge::BottomRight)
         );
         // Beyond the corner reach the edge is a plain one.
+        assert_eq!(hit(&layout, 2.0, 14.0), ChromeHit::Resize(ResizeEdge::Left));
+        // Close reaches the right edge; only the top border is over it.
+        let close = ChromeHit::CaptionButton(CaptionButton::Close);
+        for y in [6.0, 10.0, 14.0, 39.0] {
+            assert_eq!(hit(&layout, 1279.0, y), close, "{y}");
+        }
         assert_eq!(
-            hit(&layout, 1278.0, 14.0),
+            hit(&layout, 1279.0, 5.0),
+            ChromeHit::Resize(ResizeEdge::TopRight)
+        );
+        assert_eq!(
+            hit(&layout, 1279.0, 41.0),
             ChromeHit::Resize(ResizeEdge::Right)
         );
         // Caption buttons: 46 DIPs each from x = 1142.
@@ -1065,11 +1112,13 @@ mod tests {
         assert!(layout.is_maximized());
         assert_eq!(hit(&layout, 2.0, 300.0), ChromeHit::Client);
         assert_eq!(hit(&layout, 640.0, 2.0), ChromeHit::Caption);
+        assert_eq!(hit(&layout, 1279.0, 0.0), close, "the corner pixel closes");
 
         layout.set_maximized(false);
         layout.set_mode(ShellMode::FullScreen);
         assert_eq!(hit(&layout, 2.0, 300.0), ChromeHit::Client);
-        assert_eq!(hit(&layout, 1260.0, 20.0), ChromeHit::Caption);
+        assert_eq!(hit(&layout, 1260.0, 20.0), ChromeHit::Client);
+        assert_eq!(hit(&layout, 640.0, 20.0), ChromeHit::Client);
         assert_eq!(layout.caption_button_rect(CaptionButton::Close), None);
         layout.set_mode(ShellMode::Zen);
         assert_eq!(hit(&layout, 640.0, 20.0), ChromeHit::Client);

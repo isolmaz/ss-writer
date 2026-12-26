@@ -3,7 +3,7 @@ use super::source::Source;
 use crate::markdown::ast::{
     Alignment, Block, BlockKind, CalloutKind, CodeBlock, FrontMatterFormat, HighlightColor,
     HtmlBlock, Image, ImageKind, Inline, InlineKind, Link, LinkKind, LinkReferenceDefinition,
-    ListDelimiter, MathBlock, NodeRef, ReferenceForm, Table, Task, WikiLink,
+    ListDelimiter, MathBlock, NodeRef, ReferenceForm, Table, Task, WikiLink, iter_inlines,
 };
 use crate::markdown::definitions::{Definitions, LabelKind, LinkDefinition};
 use crate::markdown::parse_document;
@@ -511,7 +511,8 @@ fn table_structure_and_ranges() {
 fn math_inline_and_display() {
     let src = "a $x^2$ b";
     let i = &parse_document(src).blocks[0].inlines[1];
-    assert_eq!(i.kind, InlineKind::InlineMath);
+    let text = "x^2".to_string();
+    assert_eq!(i.kind, InlineKind::InlineMath { text });
     assert_eq!(texts(src, &i.markers), ["$", "$"]);
     assert_eq!(at(src, i.content), "x^2");
     let plain = parse_document("costs $5 and $6\n");
@@ -805,6 +806,7 @@ fn definitions_keep_the_first_definition_and_record_each_lookup_once_per_block()
     defs.record_use(b1, LabelKind::Footnote, "a".into());
     defs.record_use(b2, LabelKind::Link, "a".into());
     defs.record_use(b2, LabelKind::Link, "c".into());
+    defs.dedup_uses();
     assert_eq!(
         defs.uses().len(),
         4,
@@ -1029,7 +1031,7 @@ fn math_content(src: &str) -> Option<&str> {
     doc.blocks[0]
         .inlines
         .iter()
-        .find(|i| matches!(i.kind, InlineKind::InlineMath))
+        .find(|i| matches!(i.kind, InlineKind::InlineMath { .. }))
         .map(|i| at(src, i.content))
 }
 
@@ -1049,6 +1051,31 @@ fn inline_math_delimiter_rules() {
     // A `$$` at the line start would be a display math block, not inline math.
     for src in ["a $$$x$$$", "a $ b $ c", "$x$5", "$x $", "a $$b"] {
         assert_eq!(math_content(src), None, "{src:?}");
+    }
+}
+
+#[test]
+fn the_text_of_an_equation_has_no_syntax_of_the_blocks_around_it() {
+    for (src, expected) in [
+        // GitHub gives the equation of the first cell to its renderer as `|x|`.
+        ("| $\\|x\\|$ |\n| - |\n", "|x|"),
+        ("| a $$\\|x\\|$$ |\n| - |\n", "|x|"),
+        ("| $\\\\|x\\\\|$ |\n| - |\n", "\\|x\\|"),
+        ("a $\\|x\\|$\n", "\\|x\\|"),
+        ("> a $x =\n> y$\n", "x =\ny"),
+        ("- a $x =\n  y$\n", "x =\ny"),
+    ] {
+        let doc = parse_document(src);
+        let equations: Vec<&str> = doc
+            .iter_blocks()
+            .flat_map(|block| block.inline_groups())
+            .flat_map(iter_inlines)
+            .filter_map(|node| match &node.kind {
+                InlineKind::InlineMath { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(equations, [expected], "{src}");
     }
 }
 
@@ -1275,8 +1302,8 @@ fn link_titles_and_whitespace_skipping() {
 
 #[test]
 fn inline_html_forms_end_at_their_closing_delimiter() {
-    let end = |s: &str| scan::html_inline_end(s.as_bytes(), 0);
-    assert_eq!(scan::html_inline_end(b"a<b>", 0), None, "must start at <");
+    let end = |s: &str| scan::html_inline_end(s.as_bytes(), 0, &mut scan::MissingEnds::default());
+    assert_eq!(end("a<b>"), None, "must start at <");
     assert_eq!(end("<!-- a -->x"), Some(10));
     assert_eq!(end("<!-->x"), Some(5));
     assert_eq!(end("<!--->x"), Some(6));
@@ -1634,4 +1661,292 @@ fn link_destinations_and_titles_keep_multi_byte_characters() {
     let link = link_of(&inline.kind).expect("a link");
     assert_eq!(link.dest, "/日本/😀");
     assert_eq!(link.title.as_deref(), Some("ü日😀"));
+}
+
+#[test]
+fn reference_labels_match_under_unicode_case_folding() {
+    let dest = |label: &str, definition: &str| {
+        let src = format!("[{label}]\n\n[{definition}]: /u\n");
+        link_of(&first_inline(&src).kind).map(|l| l.dest.clone())
+    };
+    for (label, definition) in [
+        ("ΑΓΩΣ", "αγως"),
+        ("STRASSE", "straße"),
+        ("ẞ", "ss"),
+        ("ſ", "S"),
+    ] {
+        assert_eq!(dest(label, definition).as_deref(), Some("/u"), "{label}");
+    }
+    assert_eq!(dest("ısı", "isi"), None, "ı and i are different letters");
+}
+
+#[test]
+fn a_delimiter_cell_holds_at_most_one_colon_on_each_side() {
+    for row in ["|::--|", "|--::|", "|::-:|", "|:|"] {
+        let block = only_block(&format!("| a |\n{row}\n"));
+        assert_eq!(block.kind, BlockKind::Paragraph, "{row}");
+    }
+    let table = only_block("| a |\n|:-:|\n");
+    let alignments = table_of(&table.kind).map(|t| t.alignments.clone());
+    assert_eq!(alignments, Some(vec![Alignment::Center]));
+}
+
+#[test]
+fn a_cdata_block_starts_with_the_exact_upper_case_marker() {
+    let cdata = only_block("<![CDATA[x]]>\n");
+    assert_eq!(html_of(&cdata.kind).map(|h| h.kind), Some(5));
+    assert!(is_plain_paragraph("<![cdata[x]]>"));
+}
+
+#[test]
+fn escaped_pipes_in_table_cells_separate_wikilink_aliases_and_image_sizes() {
+    let src = "| [[a#h\\|b]] | [[c\\]] | ![d\\|30x20](p) | ![\\|7](p) |\n|-|-|-|-|\n";
+    let block = only_block(src);
+    let table = table_of(&block.kind).expect("a table");
+    let node = |cell: usize| &table.header.cells[cell].inlines[0];
+
+    let wiki = wikilink_of(&node(0).kind).expect("a wikilink");
+    assert_eq!(
+        (
+            wiki.target.as_str(),
+            wiki.heading.as_deref(),
+            wiki.alias.as_deref()
+        ),
+        ("a", Some("h"), Some("b"))
+    );
+    assert_eq!(texts(src, &node(0).markers), ["[[", "\\|", "]]"]);
+    assert_eq!(at(src, node(0).content), "b");
+    let plain = wikilink_of(&node(1).kind).expect("a wikilink");
+    assert_eq!((plain.target.as_str(), &plain.alias), ("c\\", &None));
+
+    let sized = image_of(&node(2).kind).expect("an image");
+    assert_eq!((sized.width, sized.height), (Some(30), Some(20)));
+    assert_eq!(at(src, sized.alt), "d");
+    assert_eq!(texts(src, &node(2).markers), ["![", "\\|30x20](p)"]);
+    let bare = image_of(&node(3).kind).expect("an image");
+    assert_eq!((bare.width, at(src, bare.alt)), (Some(7), ""));
+
+    // The first pipe separates the alias, a later one is a character of it.
+    let block = only_block("| [[a\\|b\\|c]] |\n|-|\n");
+    let table = table_of(&block.kind).expect("a table");
+    let wiki = wikilink_of(&table.header.cells[0].inlines[0].kind).expect("a wikilink");
+    assert_eq!(
+        (wiki.target.as_str(), wiki.alias.as_deref()),
+        ("a", Some("b|c"))
+    );
+
+    // The cell holds `d\\|30`: an escaped pipe, which outside a table is no separator either.
+    let block = only_block("| ![d\\\\|30](p) | ![d\\\\\\|30](p) |\n|-|-|\n");
+    let table = table_of(&block.kind).expect("a table");
+    let widths = [0, 1].map(|cell: usize| {
+        image_of(&table.header.cells[cell].inlines[0].kind).and_then(|image| image.width)
+    });
+    assert_eq!(widths, [None, Some(30)]);
+
+    // A bare `|` ends the cell, inside of a link too.
+    let block = only_block("| [[a|b]] |\n|-|-|\n");
+    let table = table_of(&block.kind).expect("a table");
+    assert_eq!(table.header.cells.len(), 2);
+    for cell in &table.header.cells {
+        assert!(wikilink_of(&cell.inlines[0].kind).is_none());
+    }
+
+    // Outside a table `\|` is an escaped character, not a separator.
+    let outside = first_inline("![d\\|30](p)");
+    assert_eq!(image_of(&outside.kind).and_then(|i| i.width), None);
+}
+
+#[test]
+fn a_backslash_directly_before_a_pipe_keeps_it_in_the_table_cell() {
+    // What the reader sees; every expected value is the output of GitHub's renderer.
+    fn seen(src: &str, inlines: &[Inline], out: &mut String) {
+        for node in inlines {
+            match &node.kind {
+                InlineKind::Code { text } => out.push_str(text),
+                InlineKind::Strong => seen(src, &node.children, out),
+                _ => out.push_str(at(src, node.content)),
+            }
+        }
+    }
+    for (cell, expected) in [
+        (r"a\|b", "a|b"),
+        (r"a\\|b", "a|b"),
+        (r"a\\\|b", r"a\|b"),
+        (r"a\\\\|b", r"a\|b"),
+        (r"\\|", "|"),
+        (r"**a\\|b**", "a|b"),
+        (r"a\\", r"a\"),
+        (r"`a\|b`", "a|b"),
+        (r"`a\\|b`", r"a\|b"),
+        (r"`a\\\|b`", r"a\\|b"),
+        (r"`a\\`", r"a\\"),
+    ] {
+        let src = format!("| {cell} | z |\n| - | - |\n");
+        let block = only_block(&src);
+        let table = table_of(&block.kind).expect(cell);
+        let cells: Vec<String> = table
+            .header
+            .cells
+            .iter()
+            .map(|cell| {
+                let mut out = String::new();
+                seen(&src, &cell.inlines, &mut out);
+                out
+            })
+            .collect();
+        assert_eq!(cells, [expected, "z"], "{cell}");
+    }
+
+    let src = "| a\\\\|b |\n| - |\n";
+    let block = only_block(src);
+    let table = table_of(&block.kind).expect("a table");
+    let escape = &table.header.cells[0].inlines[1];
+    assert_eq!(escape.kind, InlineKind::Escape);
+    assert_eq!(at(src, escape.range), r"\\|");
+    assert_eq!(texts(src, &escape.markers), [r"\\"]);
+
+    // Outside a table the first backslash escapes the second one.
+    let outside = first_inline(r"\\|b");
+    assert_eq!(outside.content.len(), 1);
+    assert_eq!(outside.range.len(), 2);
+}
+
+#[test]
+fn addresses_and_titles_in_a_table_cell_lose_the_backslash_before_a_pipe() {
+    // GitHub links each of these cells to an address with a plain pipe.
+    for (cell, dest, title) in [
+        (r#"[t](a\|b "c\|d")"#, "a|b", Some("c|d")),
+        (r#"[t](a\\|b "c\\|d")"#, "a|b", Some("c|d")),
+        (r"<https://x.y/a\|b>", "https://x.y/a|b", None),
+        (r"https://x.y/a\|b", "https://x.y/a|b", None),
+        (r"www.x.yz/a\|b", "http://www.x.yz/a|b", None),
+        (r#"<img src="a\|b" title="c\|d">"#, "a|b", Some("c|d")),
+    ] {
+        let block = only_block(&format!("| see {cell} |\n| - |\n"));
+        let table = table_of(&block.kind).expect(cell);
+        let found: Vec<(&str, Option<&str>)> = table.header.cells[0]
+            .inlines
+            .iter()
+            .filter_map(|node| match &node.kind {
+                InlineKind::Link(link) => Some((link.dest.as_str(), link.title.as_deref())),
+                InlineKind::Image(image) => Some((image.dest.as_str(), image.title.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, [(dest, title)], "{cell}");
+    }
+    // Outside of a table the backslash is a part of the address.
+    let url = r"https://x.y/a\|b";
+    assert_eq!(links_of(url), [(url, url.to_string())]);
+}
+
+fn wikilink_of(kind: &InlineKind) -> Option<&WikiLink> {
+    match kind {
+        InlineKind::WikiLink(wiki) => Some(wiki),
+        _ => None,
+    }
+}
+
+#[test]
+fn backslashes_in_html_attributes_are_ordinary_characters() {
+    let inline = first_inline(r#"<img src="..\_img\#1&amp;2.png" title="a\*b">"#);
+    let image = image_of(&inline.kind).expect("an image");
+    assert_eq!(image.dest, r"..\_img\#1&2.png");
+    assert_eq!(image.title.as_deref(), Some(r"a\*b"));
+}
+
+#[test]
+fn parentheses_in_a_destination_nest_up_to_a_limit() {
+    let nested = |depth: usize| format!("{}{}", "(".repeat(depth), ")".repeat(depth));
+    let end = |s: &str| scan::link_destination(s.as_bytes(), 0).map(|(_, end)| end);
+    assert_eq!(end(&nested(32)), Some(64));
+    assert_eq!(end(&nested(33)), None);
+}
+
+/// Length of the longest chain of nested blocks.
+fn block_depth(blocks: &[Block]) -> usize {
+    let deepest = blocks.iter().map(|b| 1 + block_depth(&b.children)).max();
+    deepest.unwrap_or(0)
+}
+
+/// The innermost first child of `inline` and the number of nodes on the way to it.
+fn innermost(inline: &Inline) -> (usize, &Inline) {
+    let mut found = (1, inline);
+    while let Some(child) = found.1.children.first() {
+        found = (found.0 + 1, child);
+    }
+    found
+}
+
+#[test]
+fn containers_nest_up_to_a_limit_and_deeper_markers_are_text() {
+    let src = format!("{} a", ">".repeat(50_000));
+    let quote = only_block(&src);
+    assert_eq!(block_depth(&quote.children), 100, "99 quotes, 1 paragraph");
+    let text = quote.descendants().last().expect("the paragraph");
+    assert_eq!(at(&src, text.range), &src[100..]);
+
+    let footnotes = only_block(&"[^a]: ".repeat(200));
+    assert_eq!(block_depth(&[footnotes]), 101);
+
+    // The innermost list sits exactly at the limit and still takes further items.
+    let src = format!("> {}a\n> {}- b\n", "- ".repeat(50), "  ".repeat(49));
+    let quote = only_block(&src);
+    let paragraphs: Vec<&str> = quote
+        .descendants()
+        .filter(|b| b.kind == BlockKind::Paragraph)
+        .map(|b| at(&src, b.range))
+        .collect();
+    assert_eq!(paragraphs, ["a", "b"]);
+}
+
+#[test]
+fn inline_elements_nest_up_to_a_limit_and_deeper_markers_are_text() {
+    let stars = "*".repeat(40_000);
+    let src = format!("{stars}a{stars}");
+    let strong = first_inline(&src);
+    assert_eq!(strong.range, TextRange::new(0, src.len()));
+    let (depth, text) = innermost(&strong);
+    assert_eq!((depth, &text.kind), (101, &InlineKind::Text));
+    assert_eq!(at(&src, text.range), &src[200..src.len() - 200]);
+
+    let src = format!("{}a{}", "![".repeat(20_000), "](b)".repeat(20_000));
+    let image = first_inline(&src);
+    let (depth, text) = innermost(&image);
+    assert_eq!((depth, &text.kind), (101, &InlineKind::Text));
+    assert_eq!(at(&src, text.range), &src[200..src.len() - 400]);
+}
+
+/// Every input makes a parser that searches or shifts once per marker take minutes.
+#[test]
+fn hostile_input_is_parsed_in_linear_time() {
+    const N: usize = 50_000;
+    for unit in ["*a_ ", "<!--a", "<", "[a](", "[a](b \"", "&a", "$a ", "[[a"] {
+        let src = format!("x {}", unit.repeat(N));
+        assert!(is_plain_paragraph(&src), "{unit:?}");
+    }
+    assert!(is_plain_paragraph(&format!("{}x", "www._".repeat(N))));
+    let ticks: String = (1..2_000).map(|n| "`".repeat(n) + "a").collect();
+    assert!(is_plain_paragraph(&ticks));
+
+    let links = |src: &str| {
+        let kinds = top_kinds(src);
+        let links = kinds.iter().filter(|k| matches!(k, InlineKind::Link(_)));
+        links.count()
+    };
+    let src = format!("{}{}", "[".repeat(N), "[a](b) ".repeat(N));
+    assert_eq!(links(&src), N, "links behind unclosed brackets");
+    assert_eq!(links(&"*a b@c.de ".repeat(N)), N, "addresses behind stars");
+    for tail in [")", ";"] {
+        let src = format!("http://a.b/{}", tail.repeat(N));
+        let link = first_inline(&src);
+        assert_eq!(at(&src, link.range), "http://a.b/", "{tail:?}");
+    }
+
+    let labels: String = (0..N).map(|n| format!("[{n}] ")).collect();
+    let doc = parse_document(&labels.repeat(2));
+    assert_eq!(doc.definitions.uses().len(), N, "one lookup per label");
+    let definitions: String = (0..N).map(|n| format!("[{n}]: /u\n\n")).collect();
+    let doc = parse_document(&definitions);
+    assert_eq!((doc.blocks.len(), doc.definitions.links().count()), (N, N));
 }

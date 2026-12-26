@@ -15,7 +15,7 @@ use crate::input::Cursor;
 use crate::text::{FontWeight, StyledRange, TextLayout, TextStyle};
 
 use super::verbatim::{Row, SourceText, display_of};
-use super::{AttachmentProvider, MediaStrings};
+use super::{ATTACHMENT_ICON, AttachmentProvider, MediaStrings};
 
 /// Height of the chip.
 const CHIP_HEIGHT: f32 = 52.0;
@@ -23,9 +23,6 @@ const CHIP_HEIGHT: f32 = 52.0;
 const CHIP_WIDTH: f32 = 380.0;
 /// Space above and below the chip.
 const MARGIN: f32 = 4.0;
-/// Side of the icon.
-const ICON: f32 = 32.0;
-
 /// Renders paragraphs that hold one link to a local file.
 pub(super) struct AttachmentRenderer {
     strings: Rc<MediaStrings>,
@@ -150,23 +147,27 @@ impl BlockLayout for AttachmentLayout {
                 icon,
                 Rect::new(
                     self.chip.x + 12.0,
-                    self.chip.y + (self.chip.height - ICON) / 2.0,
-                    ICON,
-                    ICON,
+                    self.chip.y + (self.chip.height - ATTACHMENT_ICON) / 2.0,
+                    ATTACHMENT_ICON,
+                    ATTACHMENT_ICON,
                 ),
                 1.0,
             );
         }
-        let text_x = self.chip.x + 12.0 + ICON + 12.0;
+        let text_x = self.chip.x + 12.0 + ATTACHMENT_ICON + 12.0;
         let name_height = self.name.size().height;
         let block_height = name_height + self.detail.size().height;
         let top = self.chip.y + (self.chip.height - block_height) / 2.0;
+        // A long file name ends before the pill.
+        let room = (self.pill_rect.x - 8.0 - text_x).max(0.0);
+        canvas.push_clip_rect(Rect::new(text_x, self.chip.y, room, self.chip.height));
         canvas.draw_text_layout(self.name.as_ref(), Point::new(text_x, top), tokens.text);
         canvas.draw_text_layout(
             self.detail.as_ref(),
             Point::new(text_x, top + name_height),
             tokens.text_muted,
         );
+        canvas.pop_clip();
         canvas.fill_rounded_rect(
             self.pill_rect,
             CornerRadii::uniform(self.pill_rect.height / 2.0),
@@ -179,7 +180,7 @@ impl BlockLayout for AttachmentLayout {
                 self.pill_rect.x + (self.pill_rect.width - size.width) / 2.0,
                 self.pill_rect.y + (self.pill_rect.height - size.height) / 2.0,
             ),
-            tokens.text_muted,
+            cx.on_hover_fill(tokens.text_muted),
         );
         if let Some(source) = &self.source {
             source.paint(canvas, Point::new(0.0, self.source_top), tokens.text);

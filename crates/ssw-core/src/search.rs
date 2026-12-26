@@ -300,7 +300,9 @@ fn build_regex(pattern: &str, match_case: bool, whole_word: bool) -> Result<Rege
     };
     let plain = compile(pattern)?;
     if whole_word {
+        // A comment at the end of a verbose pattern (`(?x)a # b`) runs to the end of its line.
         compile(&format!(r"\b(?:{pattern})\b"))
+            .or_else(|_| compile(&format!("\\b(?:{pattern}\n)\\b")))
     } else {
         Ok(plain)
     }
@@ -653,6 +655,10 @@ mod tests {
         assert_eq!(
             found("foo foobar bar", &with("foo|bar", false, true, true)),
             ["foo", "bar"]
+        );
+        assert_eq!(
+            found("foo foobar", &with("(?x) foo # name", false, true, true)),
+            ["foo"]
         );
     }
 

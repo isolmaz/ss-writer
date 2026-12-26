@@ -181,7 +181,14 @@ impl Host {
         let Some(focused) = self.focus.focused() else {
             return false;
         };
-        self.send_to(form, focused, &Event::Key(KeyEvent::press(key, mods)))
+        let press = KeyEvent::press(key, mods);
+        let handled = self.send_to(form, focused, &Event::Key(press));
+        let release = KeyEvent {
+            is_down: false,
+            ..press
+        };
+        self.send_to(form, focused, &Event::Key(release));
+        handled
     }
 
     fn type_text(&mut self, form: &mut Form, text: &str) -> bool {

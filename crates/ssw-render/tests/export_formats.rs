@@ -7,7 +7,7 @@ use image::{ExtendedColorType, GenericImageView, ImageEncoder};
 use ssw_core::settings::PageSize;
 use ssw_render::export::{ExportError, ExportOptions, Exporter, PageSelection};
 use ssw_render::fonts::BUNDLED_FILES;
-use ssw_render::scene::{Paint, Scene, SceneItem};
+use ssw_render::scene::{Color, Paint, Scene, SceneItem};
 use ssw_render::typst_markup::NoDiagrams;
 
 /// Three pages: two explicit page breaks.
@@ -234,6 +234,66 @@ fn png_pixels_are_white_paper_with_dark_text() {
     assert!(page.pixels().all(|p| p.0[3] == 255), "the page is opaque");
     let ink = page.pixels().filter(|p| p.0[0] < 128).count();
     assert!(ink > 200, "{ink} dark pixels");
+}
+
+#[test]
+fn a_layout_failure_is_reported_by_every_output() {
+    let exporter = Exporter::new(None);
+    let options = ExportOptions::default();
+    let markdown = "```mermaid\ngraph TD\n```";
+    // An SVG that needs a file from elsewhere is a picture for `svg_to_scene`, not for Typst.
+    let linked = |_: &str| {
+        Some(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+             width=\"9\" height=\"9\"><image width=\"9\" height=\"9\" xlink:href=\"nowhere.png\"/></svg>"
+                .to_owned(),
+        )
+    };
+    let err = exporter
+        .layout_pages(markdown, &options, &linked)
+        .expect_err("scenes");
+    assert!(matches!(err, ExportError::Layout(_)), "{err:?}");
+    assert!(err.to_string().starts_with("layout failed:"), "{err}");
+    let pdf = exporter
+        .export_pdf(markdown, &options, &linked)
+        .expect_err("pdf");
+    let png = exporter
+        .export_png(markdown, &options, &linked, &PageSelection::All, 72.0)
+        .expect_err("png");
+    let jpg = exporter
+        .export_jpg(markdown, &options, &linked, &PageSelection::All, 72.0, 80)
+        .expect_err("jpeg");
+    for failure in [&pdf, &png, &jpg] {
+        assert_eq!(failure, &err);
+    }
+    // The exporter keeps working.
+    assert!(exporter.layout_pages("fine", &options, &NoDiagrams).is_ok());
+}
+
+#[test]
+fn code_has_the_text_color_where_the_highlighting_colors_do_not_fit() {
+    let markdown = "```rust\nlet x = \"text\"; // 12\n```";
+    let black = ExportOptions {
+        black_text: true,
+        ..ExportOptions::default()
+    };
+    let exporter = Exporter::new(None);
+    for (options, color) in [
+        (black, Color::BLACK),
+        (dark_options(), Color::rgb(0xe4, 0xe4, 0xe4)),
+    ] {
+        let pages = exporter
+            .layout_pages(markdown, &options, &NoDiagrams)
+            .expect("layout");
+        let mut runs = 0;
+        for item in flatten(&pages[0].items) {
+            if let SceneItem::Glyphs(run) = item {
+                assert_eq!(run.paint, Paint::Solid(color));
+                runs += 1;
+            }
+        }
+        assert!(runs > 0);
+    }
 }
 
 fn dark_options() -> ExportOptions {
@@ -587,28 +647,12 @@ fn images_are_read_from_the_document_directory_only() {
         .expect("layout");
     assert_eq!(count(&missing[0], is_image), 0);
 
-    // A file that exists but is not an image makes Typst fail: reported, not swallowed.
-    let err = exporter
+    // A file that exists but is not an image is shown as its alt text, like a missing one.
+    let broken = exporter
         .layout_pages("![broken](broken.png)", &options, &NoDiagrams)
-        .expect_err("undecodable image");
-    assert!(matches!(err, ExportError::Layout(_)), "{err:?}");
-    assert!(err.to_string().starts_with("layout failed:"), "{err}");
-    // Every output reports the same layout failure instead of producing a partial file.
-    let broken = "![broken](broken.png)";
-    let pdf = exporter
-        .export_pdf(broken, &options, &NoDiagrams)
-        .expect_err("pdf of an undecodable image");
-    let png = exporter
-        .export_png(broken, &options, &NoDiagrams, &PageSelection::All, 72.0)
-        .expect_err("png of an undecodable image");
-    let jpg = exporter
-        .export_jpg(broken, &options, &NoDiagrams, &PageSelection::All, 72.0, 80)
-        .expect_err("jpeg of an undecodable image");
-    for failure in [&pdf, &png, &jpg] {
-        assert_eq!(failure, &err);
-    }
-    // The exporter keeps working.
-    assert!(exporter.layout_pages("fine", &options, &NoDiagrams).is_ok());
+        .expect("layout");
+    assert_eq!(count(&broken[0], is_image), 0);
+    assert!(count(&broken[0], is_glyphs) > 0, "the alt text");
 
     // Without a directory nothing is read at all.
     let sealed = Exporter::new(None);

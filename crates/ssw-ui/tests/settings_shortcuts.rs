@@ -415,11 +415,134 @@ fn the_status_line_is_drawn_in_the_color_of_its_tone() {
     assert_eq!(status_color(&host, &window), None);
     // The prompt, then the refusal, then the confirmation.
     press_button(&mut window, &mut host, "Change");
-    assert_eq!(status_color(&host, &window), Some(tokens.accent));
+    assert_eq!(status_color(&host, &window), Some(tokens.link));
     host.key(&mut window, key::Q, Modifiers::CTRL | Modifiers::ALT);
     assert_eq!(status_color(&host, &window), Some(tokens.error));
     host.key(&mut window, key::W, Modifiers::CTRL | Modifiers::ALT);
     assert_eq!(status_color(&host, &window), Some(tokens.text_muted));
+}
+
+#[test]
+fn a_narrow_window_wraps_the_buttons_and_the_parts_of_the_page_stay_apart() {
+    const NARROW: Rect = Rect::new(0.0, 0.0, 480.0, 480.0);
+    const BUTTONS: [&str; 5] = ["Change", "Add another", "Remove", "Reset", "Reset all"];
+    let mut window = settings_window(Settings::default());
+    let mut host = Host::new(NARROW);
+    window.select_section(SettingsSection::Shortcuts);
+    host.layout(&mut window);
+    select(&mut window, &mut host, "italic", "Italic — Ctrl+I");
+    press_button(&mut window, &mut host, "Change");
+    // The longest status the page shows.
+    host.key(&mut window, key::Q, Modifiers::CTRL | Modifiers::ALT);
+    let status = window.shortcut_status().expect("a refusal").to_owned();
+    let mut parts = vec![
+        host.node(&window, Role::Edit, "Filter commands"),
+        host.node(&window, Role::List, "Commands and their shortcuts"),
+        host.node(&window, Role::Text, &status),
+    ];
+    parts.extend(BUTTONS.map(|name| host.node(&window, Role::Button, name)));
+    let navigation = host.node(&window, Role::List, "Settings pages");
+    parts.push(navigation);
+    for (index, part) in parts.iter().enumerate() {
+        assert!(NARROW.contains_rect(part.bounds), "{}", part.name);
+        for other in &parts[..index] {
+            let apart = !part.bounds.intersects(other.bounds);
+            assert!(apart, "{} is over {}", part.name, other.name);
+        }
+    }
+    // A window wide enough keeps them in one row.
+    let (window, host) = open(Settings::default());
+    let tops = BUTTONS.map(|name| host.node(&window, Role::Button, name).bounds.y);
+    assert_eq!(tops, [tops[0]; 5]);
+}
+
+#[test]
+fn holding_enter_does_not_bind_the_enter_that_started_the_capture() {
+    let (mut window, mut host) = open(Settings::default());
+    select(&mut window, &mut host, "bold", "Bold — Ctrl+B");
+    let list = host.node(&window, Role::List, "Commands and their shortcuts");
+    assert!(host.perform(&mut window, list.id, AccessAction::Focus));
+    let enter = ssw_ui::input::KeyEvent::press(vk::RETURN, Modifiers::NONE);
+    host.event(&mut window, Event::Key(enter));
+    let held = ssw_ui::input::KeyEvent {
+        repeat: true,
+        ..enter
+    };
+    assert!(host.event(&mut window, Event::Key(held)).handled);
+    assert!(window.is_capturing_shortcut());
+    assert_eq!(
+        window.shortcut_status(),
+        Some("Press the new shortcut for Bold. Esc cancels.")
+    );
+}
+
+#[test]
+fn keys_that_type_or_edit_text_need_a_modifier_and_function_keys_do_not() {
+    let (mut window, mut host) = open(Settings::default());
+    select(&mut window, &mut host, "bold", "Bold — Ctrl+B");
+    press_button(&mut window, &mut host, "Change");
+    for (vk, mods) in [
+        (key::B, Modifiers::NONE),
+        (key::B, Modifiers::SHIFT),
+        (vk::SPACE, Modifiers::NONE),
+        (vk::RETURN, Modifiers::NONE),
+        (vk::TAB, Modifiers::SHIFT),
+    ] {
+        host.key(&mut window, vk, mods);
+        let status = window.shortcut_status().unwrap_or_default();
+        assert!(status.contains("is needed for typing"), "{status}");
+        assert!(window.is_capturing_shortcut());
+        assert!(window.take_events().is_empty());
+    }
+    host.key(&mut window, vk::F8, Modifiers::NONE);
+    assert!(!window.is_capturing_shortcut());
+    assert_eq!(window.shortcut_label(CommandId::FormatBold), "Bold — F8");
+}
+
+#[test]
+fn f10_stays_the_menu_key_unless_it_is_pressed_with_a_modifier() {
+    for (mods, label) in [
+        (Modifiers::CTRL, "Bold — Ctrl+F10"),
+        (Modifiers::SHIFT, "Bold — Shift+F10"),
+    ] {
+        let (mut window, mut host) = open(Settings::default());
+        select(&mut window, &mut host, "bold", "Bold — Ctrl+B");
+        press_button(&mut window, &mut host, "Change");
+        host.key(&mut window, vk::F10, Modifiers::NONE);
+        assert!(window.is_capturing_shortcut());
+        assert!(window.take_events().is_empty());
+        assert_eq!(
+            window.shortcut_status(),
+            Some(
+                "F10 is needed for typing or for the menu, so it cannot be a shortcut. \
+                 Press it with Ctrl or Alt, or press a function key such as F8."
+            )
+        );
+        host.key(&mut window, vk::F10, mods);
+        assert!(!window.is_capturing_shortcut());
+        assert_eq!(window.shortcut_label(CommandId::FormatBold), label);
+    }
+}
+
+#[test]
+fn leaving_the_page_removing_and_resetting_end_a_capture() {
+    let (mut window, mut host) = open(Settings::default());
+    select(&mut window, &mut host, "bold", "Bold — Ctrl+B");
+    press_button(&mut window, &mut host, "Change");
+    let general = host.node(&window, Role::ListItem, "General");
+    assert!(host.perform(&mut window, general.id, AccessAction::Select));
+    assert_eq!(window.section(), SettingsSection::General);
+    assert!(!window.is_capturing_shortcut());
+
+    window.select_section(SettingsSection::Shortcuts);
+    host.layout(&mut window);
+    for name in ["Remove", "Reset"] {
+        press_button(&mut window, &mut host, "Change");
+        assert!(window.is_capturing_shortcut());
+        press_button(&mut window, &mut host, name);
+        assert!(!window.is_capturing_shortcut(), "{name}");
+        assert_eq!(window.shortcut_status(), None, "{name}");
+    }
 }
 
 #[test]

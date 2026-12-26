@@ -422,6 +422,13 @@ impl SecondaryInstance {
                 Err(_) => std::thread::sleep(POLL_INTERVAL),
             }
         };
+        let mut process = 0_u32;
+        // SAFETY: `process` is a valid out value.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process)) };
+        // Best effort: lets the running instance bring itself to the front, which it can do as
+        // soon as it has the launch, so the right is given first.
+        // SAFETY: plain call with a process id.
+        let _ = unsafe { AllowSetForegroundWindow(process) };
         let payload = launch.encode();
         let data = COPYDATASTRUCT {
             dwData: COPYDATA_TAG,
@@ -458,13 +465,6 @@ impl SecondaryInstance {
                 "the running instance rejected the launch",
             ));
         }
-        let mut process = 0_u32;
-        // SAFETY: `process` is a valid out value.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process)) };
-        // Best effort: only lets the running instance bring itself to the front. A refusal
-        // changes nothing about the launch, which was delivered.
-        // SAFETY: plain call with a process id.
-        let _ = unsafe { AllowSetForegroundWindow(process) };
         Ok(())
     }
 }

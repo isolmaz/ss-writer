@@ -661,8 +661,8 @@ fn syntax_colors_come_from_the_theme() {
     let tokens = &theme.tokens;
     assert_eq!(colors.color(TokenKind::Plain), tokens.text);
     assert_eq!(colors.color(Comment), tokens.text_muted);
-    assert_eq!(colors.color(Keyword), tokens.callout.important.bar);
-    assert_eq!(colors.color(Str), tokens.callout.tip.bar);
+    assert_eq!(colors.color(Keyword), tokens.callout.important.icon);
+    assert_eq!(colors.color(Str), tokens.callout.tip.icon);
     assert_eq!(colors.color(Removed), tokens.error);
     let dark = Theme::dark(DEFAULT_ACCENT);
     assert_ne!(
@@ -701,21 +701,21 @@ fn every_token_kind_has_its_theme_color() {
     let callout = &tokens.callout;
     let expected = [
         tokens.text,
-        callout.important.bar,
-        callout.note.bar,
-        callout.warning.bar,
-        tokens.accent,
-        callout.warning.bar,
-        callout.tip.bar,
-        callout.caution.bar,
+        callout.important.icon,
+        callout.note.icon,
+        callout.warning.icon,
+        tokens.link,
+        callout.warning.icon,
+        callout.tip.icon,
+        callout.caution.icon,
         tokens.text_muted,
-        callout.note.bar,
-        callout.important.bar,
-        callout.warning.bar,
-        tokens.accent,
+        callout.note.icon,
+        callout.important.icon,
+        callout.warning.icon,
+        tokens.link,
         tokens.success,
         tokens.error,
-        tokens.accent,
+        tokens.link,
     ];
     for (kind, color) in KINDS.into_iter().zip(expected) {
         assert_eq!(colors.color(kind), color, "{kind:?}");

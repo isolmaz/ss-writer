@@ -9,10 +9,11 @@ use ssw_convert::assets::{AssetProvider, image_mime_for_path, is_external_url};
 use ssw_convert::docx::{ExportOptions, MathImage, Resources};
 use ssw_convert::import::Asset;
 use ssw_convert::textbundle;
+use ssw_core::links::{percent_decode, readable_file};
 use ssw_io::encoding::{self, TextFormat};
-use ssw_io::fs::FileSystem;
+use ssw_io::fs::{FileSystem, FsError};
 use ssw_io::history::SnapshotReason;
-use ssw_io::save::{SaveStamp, Sleeper, WriteAccess, save_atomic};
+use ssw_io::save::{SaveError, SaveStamp, Sleeper, WriteAccess, save_atomic, with_retry};
 
 use crate::session::remember_language;
 
@@ -47,19 +48,21 @@ struct LocalAssets<'a> {
 }
 
 impl LocalAssets<'_> {
+    /// The file a Markdown picture names; its destination can be percent-encoded.
     fn read(&self, destination: &str) -> Option<Vec<u8>> {
         if is_external_url(destination) {
             return None;
         }
+        let decoded = percent_decode(destination);
         if let Some(asset) = self
             .assets
             .iter()
-            .find(|asset| asset.relative_path == destination)
+            .find(|asset| asset.relative_path == destination || asset.relative_path == decoded)
         {
             return Some(asset.bytes.clone());
         }
-        let relative: PathBuf = destination.split('/').collect();
-        self.fs.read(&self.base_dir.join(relative)).ok()
+        let file = readable_file(self.base_dir, &decoded)?;
+        self.fs.read(&file).ok()
     }
 }
 
@@ -81,6 +84,14 @@ impl AssetProvider for LocalAssets<'_> {
 /// A failed conversion step (an exporter, the TextBundle writer) by its message.
 fn conversion_failed(error: impl ToString) -> DocError {
     DocError::Convert(error.to_string())
+}
+
+/// A `.textpack` with `text` and `assets`. What other applications keep in `old`, the archive
+/// the text comes from, stays in it; without one, or when it is no pack, the pack is a new one.
+fn pack_bytes(old: Option<Vec<u8>>, text: &str, assets: &[Asset]) -> Result<Vec<u8>, DocError> {
+    old.and_then(|old| textbundle::update_pack(&old, text, assets).ok())
+        .map_or_else(|| textbundle::write_pack(text, assets), Ok)
+        .map_err(conversion_failed)
 }
 
 /// The bytes of `markdown` in the word-processor format `format`.
@@ -172,37 +183,31 @@ impl Documents {
                 text.as_bytes(),
             )?,
             Source::TextPack => {
-                let assets = entry.state.borrow().assets.clone();
-                let bytes = textbundle::write_pack(&text, &assets).map_err(conversion_failed)?;
-                save_atomic(self.env.fs.as_ref(), sleeper, &path, &bytes)?
+                let fs = self.env.fs.as_ref();
+                let old = match with_retry(sleeper, || fs.read(&path)) {
+                    Ok(old) => Some(old),
+                    Err(FsError::NotFound(_)) => None,
+                    Err(error) => return Err(SaveError::from(error).into()),
+                };
+                let bytes = pack_bytes(old, &text, &entry.state.borrow().assets)?;
+                save_atomic(fs, sleeper, &path, &bytes)?
             }
             Source::Converted(_) => return Err(DocError::NeedsSaveAs),
         };
-        let tracked = !matches!(source, Source::TextBundle { .. });
-        self.finish_save(entry, &path, version, stamp, tracked);
+        self.finish_save(entry, &path, version, stamp);
         Ok(Saved { path, stamp })
     }
 
     /// Updates the state after the content at `path` was written.
-    fn finish_save(
-        &self,
-        entry: &DocEntry,
-        path: &Path,
-        version: u64,
-        stamp: SaveStamp,
-        tracked: bool,
-    ) {
-        {
-            let mut state = entry.state.borrow_mut();
-            state.saved_version = version;
-            state.external = ExternalState::InSync;
-            state.access = WriteAccess::Writable;
-            state.format.had_mixed_endings = false;
-            state.lossy = false;
-        }
-        if tracked {
-            self.tracker.borrow_mut().track(path, stamp);
-        }
+    fn finish_save(&self, entry: &DocEntry, path: &Path, version: u64, stamp: SaveStamp) {
+        let mut state = entry.state.borrow_mut();
+        state.saved_version = version;
+        state.saves += 1;
+        state.external = ExternalState::InSync;
+        state.access = WriteAccess::Writable;
+        state.format.had_mixed_endings = false;
+        state.lossy = false;
+        self.track(&mut state, path, stamp);
     }
 
     /// "Save back to Word / ODT / RTF": converts the Markdown text, snapshots it in the version
@@ -226,8 +231,14 @@ impl Documents {
             let document = entry.document.borrow();
             (document.text(), document.version())
         };
-        let assets = entry.state.borrow().assets.clone();
-        let base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (assets, base_dir) = {
+            let state = entry.state.borrow();
+            let base_dir = state.picture_dir.as_deref().or_else(|| path.parent());
+            (
+                state.assets.clone(),
+                base_dir.map(Path::to_path_buf).unwrap_or_default(),
+            )
+        };
         let provider = LocalAssets {
             fs: self.env.fs.as_ref(),
             base_dir: &base_dir,
@@ -241,7 +252,7 @@ impl Documents {
             &path,
             &bytes,
         )?;
-        self.finish_save(entry, &path, version, stamp, true);
+        self.finish_save(entry, &path, version, stamp);
         Ok(Saved { path, stamp })
     }
 
@@ -292,45 +303,68 @@ impl Documents {
             let document = entry.document.borrow();
             (document.text(), document.version())
         };
-        let (old_source, old_format, assets) = {
+        let (old_source, old_format, old_path, old_pictures, mut assets) = {
             let state = entry.state.borrow();
-            (state.source.clone(), state.format, state.assets.clone())
+            (
+                state.source.clone(),
+                state.format,
+                state.path.clone(),
+                state.picture_dir.clone(),
+                state.assets.clone(),
+            )
         };
+        if let (Source::TextBundle { .. }, Some(bundle)) = (&old_source, &old_path) {
+            // The pictures of an open bundle stay on disk. A bundle that is gone must not keep
+            // its text from being saved.
+            assets = textbundle::read_dir(bundle)
+                .map(|read| read.assets)
+                .unwrap_or_default();
+        }
         let fs = self.env.fs.as_ref();
         let sleeper = self.env.sleeper.as_ref();
         let base_dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut new_format = TextFormat::default();
         let mut keep_assets = Vec::new();
-        let mut tracked = true;
+        let mut picture_dir = None;
         let converted = ConvertedFormat::from_extension(&extension);
         let (stamp, new_source) = match (converted, extension.as_str()) {
             // `.doc` is a converted format too: its exporter refuses it.
             (Some(format), _) => {
+                // The text names its pictures relative to the file it came from; they are needed
+                // again when it is saved back.
+                let pictures = old_pictures
+                    .or_else(|| old_path.as_deref()?.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| base_dir.clone());
                 let provider = LocalAssets {
                     fs,
-                    base_dir: &base_dir,
+                    base_dir: &pictures,
                     assets: &assets,
                 };
                 let bytes = export_bytes(format, &text, &title_of(&target), &provider)?;
+                keep_assets = assets.clone();
+                picture_dir = Some(pictures);
                 (
                     save_atomic(fs, sleeper, &target, &bytes)?,
                     Source::Converted(format),
                 )
             }
             (None, "textpack") => {
-                let bytes = textbundle::write_pack(&text, &assets).map_err(conversion_failed)?;
+                // A pack that cannot be read any more must not keep its text from being saved.
+                let old = old_path
+                    .as_deref()
+                    .filter(|_| matches!(old_source, Source::TextPack))
+                    .and_then(|old| fs.read(old).ok());
+                let bytes = pack_bytes(old, &text, &assets)?;
                 keep_assets = assets.clone();
                 (save_atomic(fs, sleeper, &target, &bytes)?, Source::TextPack)
             }
             (None, "textbundle") => {
                 textbundle::write_dir(&target, &text, &assets).map_err(conversion_failed)?;
-                tracked = false;
-                let meta = fs.metadata(&target)?;
+                let text_file = "text.markdown".to_owned();
+                let meta = fs.metadata(&target.join(&text_file))?;
                 (
                     SaveStamp::from_read(&meta, text.as_bytes()),
-                    Source::TextBundle {
-                        text_file: "text.markdown".to_owned(),
-                    },
+                    Source::TextBundle { text_file },
                 )
             }
             (None, _) => {
@@ -339,6 +373,12 @@ impl Documents {
                 }
                 let bytes = encoding::encode(&text, &new_format)?;
                 let stamp = save_atomic(fs, sleeper, &target, &bytes)?;
+                if !matches!(old_source, Source::Converted(_)) {
+                    // Every bundle calls its folder of pictures "assets": one that is there
+                    // already can belong to another document.
+                    assets
+                        .retain(|asset| fs.metadata(&base_dir.join(&asset.relative_path)).is_err());
+                }
                 self.write_assets(&base_dir, &assets)?;
                 (stamp, Source::Text)
             }
@@ -354,12 +394,13 @@ impl Documents {
             state.source = new_source;
             state.format = new_format;
             state.assets = keep_assets;
+            state.picture_dir = picture_dir;
             state.losses.clear();
         }
         if let Some(id) = untitled_id {
-            self.drop_untitled_backups(&id);
+            self.drop_untitled_backups(entry, &id);
         }
-        self.finish_save(entry, &target, version, stamp, tracked);
+        self.finish_save(entry, &target, version, stamp);
         remember_language(&self.env.store.borrow(), &target, entry.language_choice())?;
         Ok(Saved {
             path: target,
@@ -381,10 +422,16 @@ mod tests {
         std::fs::write(tmp.path().join("img").join("disk.png"), b"disk").unwrap();
         std::fs::write(tmp.path().join("plain.JPG"), b"jpeg").unwrap();
         std::fs::write(tmp.path().join("notes.txt"), b"text").unwrap();
-        let assets = [Asset {
-            relative_path: "img/disk.png".to_owned(),
-            bytes: b"imported".to_vec(),
-        }];
+        let assets = [
+            Asset {
+                relative_path: "img/disk.png".to_owned(),
+                bytes: b"imported".to_vec(),
+            },
+            Asset {
+                relative_path: "my doc/a.png".to_owned(),
+                bytes: b"imported too".to_vec(),
+            },
+        ];
         let provider = LocalAssets {
             fs: &RealFs,
             base_dir: tmp.path(),
@@ -401,11 +448,38 @@ mod tests {
             Some((b"jpeg".to_vec(), "image/jpeg"))
         );
         assert_eq!(provider.image("gone.png"), None);
+        // A space in a name is percent-encoded in Markdown.
+        std::fs::write(tmp.path().join("my pic.png"), b"spaced").unwrap();
+        assert_eq!(provider.read("my%20pic.png"), Some(b"spaced".to_vec()));
+        assert_eq!(
+            provider.read("my%20doc/a.png"),
+            Some(b"imported too".to_vec())
+        );
         // Files that are no images and addresses on the web are never read.
         assert_eq!(provider.image("notes.txt"), None);
         assert_eq!(provider.read("notes.txt"), Some(b"text".to_vec()));
         assert_eq!(provider.read("https://example.com/a.png"), None);
         assert_eq!(provider.image("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn a_picture_path_that_could_reach_another_computer_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picture = tmp.path().join("a.png");
+        std::fs::write(&picture, b"png").unwrap();
+        // Windows opens the file by its device path too, but such a path can name a share.
+        let device = format!("//./{}", picture.to_string_lossy().replace('\\', "/"));
+        assert_eq!(std::fs::read(&device).unwrap(), b"png");
+        let provider = LocalAssets {
+            fs: &RealFs,
+            base_dir: tmp.path(),
+            assets: &[],
+        };
+        assert_eq!(provider.read(&device), None);
+        assert_eq!(
+            provider.read(&picture.to_string_lossy()),
+            Some(b"png".to_vec())
+        );
     }
 
     #[test]

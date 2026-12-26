@@ -1,12 +1,21 @@
-//! Bundled fonts and lazily loaded font files for the Typst world.
+//! Bundled fonts, lazily loaded font files and installed Windows fonts for the Typst world.
+//!
+//! The bundled fonts cover Latin, Greek, Cyrillic and mathematics. A document in another script
+//! gets the installed fonts that Windows itself shows it with.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use thiserror::Error;
 use typst::foundations::Bytes;
 use typst::text::{Font, FontBook, FontInfo};
 use typst::utils::LazyHash;
+use usvg::fontdb::{Family, Query, Weight};
+
+use crate::svg_to_scene::{DEFAULT_FONT_FAMILY, SYSTEM_FONTS};
+use crate::world::lock;
 
 /// Family name of the bundled math font.
 pub const MATH_FAMILY: &str = "New Computer Modern Math";
@@ -28,6 +37,25 @@ pub const BUNDLED_FILES: [&[u8]; 5] = [
     NEWCM_ITALIC,
     NEWCM_BOLD,
     CASCADIA_MONO,
+];
+
+/// Windows fonts for characters the bundled fonts lack, in the order they are tried. A range ties
+/// a font to texts with a character of that range: Han characters do not tell their language, but
+/// next to kana they are Japanese and next to Hangul Korean.
+const INSTALLED_FAMILIES: [(&str, Option<RangeInclusive<char>>); 13] = [
+    (DEFAULT_FONT_FAMILY, None),
+    ("Segoe UI Emoji", None),
+    ("Segoe UI Symbol", None),
+    ("Yu Gothic", Some('\u{3040}'..='\u{30ff}')),
+    ("Malgun Gothic", Some('\u{ac00}'..='\u{d7a3}')),
+    ("Microsoft YaHei", None),
+    ("Microsoft JhengHei", None),
+    ("Leelawadee UI", None),
+    ("Nirmala UI", None),
+    ("Ebrima", None),
+    ("Gadugi", None),
+    ("Segoe UI Historic", None),
+    ("SimSun-ExtB", None),
 ];
 
 /// Why a font file could not be added.
@@ -54,6 +82,47 @@ fn bundled_fonts() -> &'static [Font] {
     &FONTS
 }
 
+/// The regular and the bold face of an installed font family; empty when it is not installed.
+fn installed_faces(family: &str) -> Vec<Font> {
+    let mut ids: Vec<_> = [Weight::NORMAL, Weight::BOLD]
+        .into_iter()
+        .filter_map(|weight| {
+            SYSTEM_FONTS.query(&Query {
+                families: &[Family::Name(family)],
+                weight,
+                ..Query::default()
+            })
+        })
+        .collect();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            SYSTEM_FONTS.with_face_data(id, |data, index| {
+                Font::new(Bytes::new(data.to_vec()), index)
+            })
+        })
+        .flatten()
+        .collect()
+}
+
+/// Whether `c` is drawn with a glyph of its own. Private use characters are left out: no font
+/// knows what they mean.
+fn needs_glyph(c: char) -> bool {
+    !(c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{e000}'..='\u{f8ff}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{10ffff}'
+        ))
+}
+
+#[derive(Clone)]
 enum Slot {
     Loaded(Font),
     /// A face of a font file on disk: only its metadata is known until a document uses it.
@@ -69,6 +138,8 @@ enum Slot {
 pub struct FontSet {
     slots: Vec<Slot>,
     book: LazyHash<FontBook>,
+    /// Faces of the installed families that were looked at, by family name.
+    installed: Mutex<HashMap<&'static str, Vec<Font>>>,
 }
 
 impl std::fmt::Debug for FontSet {
@@ -92,7 +163,56 @@ impl FontSet {
         Self {
             slots: fonts.iter().cloned().map(Slot::Loaded).collect(),
             book: LazyHash::new(FontBook::from_fonts(fonts.iter())),
+            installed: Mutex::default(),
         }
+    }
+
+    /// This set together with installed Windows fonts for the characters of `text` it has no
+    /// glyphs for, and with the font SVG text is set in when there are `svgs`. `None` when the
+    /// set is complete already.
+    pub(crate) fn completed_for(&self, text: &str, svgs: bool) -> Option<Self> {
+        let mut missing: BTreeSet<char> = text.chars().collect();
+        missing.retain(|&c| {
+            let covered = |slot| {
+                self.book
+                    .info(slot)
+                    .is_some_and(|info| info.coverage.contains(u32::from(c)))
+            };
+            needs_glyph(c) && !(0..self.len()).any(covered)
+        });
+        if missing.is_empty() && !svgs {
+            return None;
+        }
+        let mut slots = self.slots.clone();
+        let mut book = FontBook::from_infos(self.book_infos());
+        let mut installed = lock(&self.installed);
+        for (family, script) in &INSTALLED_FAMILIES {
+            let required = svgs && *family == DEFAULT_FONT_FAMILY;
+            let in_script = |c: &char| script.as_ref().is_none_or(|script| script.contains(c));
+            if !required && !missing.iter().any(in_script) {
+                continue;
+            }
+            let faces = &*installed
+                .entry(*family)
+                .or_insert_with(|| installed_faces(family));
+            let before = missing.len();
+            missing.retain(|&c| {
+                !faces
+                    .iter()
+                    .any(|face| face.info().coverage.contains(u32::from(c)))
+            });
+            if required || missing.len() < before {
+                for face in faces {
+                    book.push(face.info().clone());
+                    slots.push(Slot::Loaded(face.clone()));
+                }
+            }
+        }
+        Some(Self {
+            slots,
+            book: LazyHash::new(book),
+            installed: Mutex::default(),
+        })
     }
 
     /// Number of faces (bundled and added).
@@ -184,6 +304,56 @@ mod tests {
         assert!(set.font(99).is_none());
         assert!(format!("{set:?}").contains("5"));
         assert_eq!(FontSet::default().len(), 5);
+    }
+
+    fn families(set: &FontSet) -> Vec<&str> {
+        set.book().families().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn texts_the_bundled_fonts_cover_need_no_installed_font() {
+        let set = FontSet::bundled();
+        for text in [
+            "",
+            "Grüße, Ελλάδα, Москва ∑ →\n\t",
+            "שלום",
+            "مرحبا",
+            "\u{200d}\u{fe0f}\u{f8ff}\u{202e}\u{e0067}\u{e007f}",
+        ] {
+            assert!(set.completed_for(text, false).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_script_of_a_text_decides_which_installed_fonts_join() {
+        let set = FontSet::bundled();
+        let table = [
+            ("สวัสดี", "Leelawadee UI", "Microsoft YaHei"),
+            ("漢字とかな", "Yu Gothic", "Microsoft YaHei"),
+            ("한국어", "Malgun Gothic", "Yu Gothic"),
+            ("简体中文", "Microsoft YaHei", "Yu Gothic"),
+        ];
+        for (text, joins, stays_out) in table {
+            let complete = set.completed_for(text, false).expect(text);
+            let families = families(&complete);
+            assert!(families.contains(&joins), "{text}: {families:?}");
+            assert!(!families.contains(&stays_out), "{text}: {families:?}");
+            for c in text.chars() {
+                let covered = (0..complete.len())
+                    .filter_map(|index| complete.font(index))
+                    .any(|font| font.info().coverage.contains(u32::from(c)));
+                assert!(covered, "{c}");
+            }
+        }
+    }
+
+    #[test]
+    fn svg_text_gets_its_font_even_when_every_character_is_covered() {
+        let complete = FontSet::bundled()
+            .completed_for("plain", true)
+            .expect("the SVG font");
+        assert!(families(&complete).contains(&DEFAULT_FONT_FAMILY));
+        assert!(installed_faces("No Such Font Family").is_empty());
     }
 
     #[test]

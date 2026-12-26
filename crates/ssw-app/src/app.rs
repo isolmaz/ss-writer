@@ -1,5 +1,7 @@
 //! The composed application core and the process entry point.
 
+use std::cell::Cell;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -9,9 +11,10 @@ use ssw_core::settings::Settings;
 use ssw_io::fs::RealFs;
 use ssw_io::logging::{Level, Logger};
 use ssw_io::paths::AppPaths;
-use ssw_io::recovery::{RecoveryEntry, RecoveryStore};
+use ssw_io::recovery::{RecoveryEntry, RecoveryKind, RecoveryStore};
 use ssw_io::save::ThreadSleeper;
 use ssw_io::session::Session;
+use ssw_io::settings_file::SettingsFileError;
 use ssw_ui::services::{Dialogs, MessageBoxButtons, MessageBoxIcon, MessageBoxOptions};
 use ssw_win::com::WinError;
 use ssw_win::gfx::{DeviceStartup, GfxDevices};
@@ -21,7 +24,7 @@ use crate::autosave::{Autosave, AutosavePolicy, TickReport};
 use crate::commands::CommandDispatcher;
 use crate::documents::{DocEnv, Documents, ExternalOutcome, FolderWatches};
 use crate::i18n::localizer_for;
-use crate::session::{SessionManager, StartupPlan, plan_startup};
+use crate::session::{PlannedDocument, SessionManager, StartupPlan, first_run_plan, plan_startup};
 use crate::startup::{Boot, InstanceHook, ProcessEnv, Started, boot};
 use crate::workers::{DeferredWaker, Workers};
 
@@ -77,7 +80,34 @@ pub struct AppCore {
     /// What `recoverable` held at startup. The offer takes `recoverable` away, so this is what
     /// tells a clean exit which entries an earlier run left and the user has not answered yet.
     inherited: Vec<RecoveryEntry>,
+    /// Startup could not read `settings.json`, and the file is still in its place.
+    settings_unread: Cell<bool>,
     devices: Option<DeviceStartup>,
+}
+
+/// What a crashed run left and the user has to be asked about: `entries` without the copies of
+/// untitled buffers whose text a tab that `plan` restores has already. Those are dropped.
+fn copies_to_offer(
+    plan: &StartupPlan,
+    entries: Vec<RecoveryEntry>,
+    env: &DocEnv,
+) -> Vec<RecoveryEntry> {
+    let store = env.store.borrow();
+    let tabs = plan.windows.iter().flat_map(|window| &window.tabs);
+    let restored: Vec<String> = tabs
+        .filter_map(|tab| match &tab.document {
+            PlannedDocument::RestoredUntitled(id) => store.untitled_get(id).ok().flatten(),
+            _ => None,
+        })
+        .collect();
+    let has_tab = |entry: &RecoveryEntry| {
+        entry.kind == RecoveryKind::Untitled
+            && (env.recovery.restore(&entry.id)).is_ok_and(|copy| restored.contains(&copy.text))
+    };
+    entries
+        .into_iter()
+        .filter(|entry| !has_tab(entry) || env.recovery.discard(&entry.id).is_err())
+        .collect()
 }
 
 impl AppCore {
@@ -100,12 +130,16 @@ impl AppCore {
             .default_folder
             .as_deref()
             .map(PathBuf::from);
-        let plan = plan_startup(
-            started.settings.general.on_startup,
-            default_folder.as_deref(),
-            &started.session,
-            &started.launch,
-        );
+        let plan = match &started.first_run {
+            Some(folder) => first_run_plan(folder),
+            None => plan_startup(
+                started.settings.general.on_startup,
+                default_folder.as_deref(),
+                &started.session,
+                &started.launch,
+            ),
+        };
+        let recoverable = copies_to_offer(&plan, started.recoverable, docs.env());
         Self {
             autosave: Autosave::new(Rc::clone(&docs), Arc::clone(&started.emergency), policy),
             session: SessionManager::new(Rc::clone(&docs)),
@@ -119,10 +153,34 @@ impl AppCore {
             settings: started.settings,
             i18n: started.i18n,
             logger: started.logger,
-            inherited: started.recoverable.clone(),
-            recoverable: started.recoverable,
+            inherited: recoverable.clone(),
+            recoverable,
             recovery: started.recovery,
+            settings_unread: Cell::new(started.settings_unread),
             devices: Some(started.devices),
+        }
+    }
+
+    /// Moves a `settings.json` that startup could not read to `settings.json.bak`, where a
+    /// damaged one goes as well: this run started with the defaults, and writing them would
+    /// destroy the user's settings. Called before every write of the settings.
+    ///
+    /// # Errors
+    /// [`SettingsFileError::Io`] when the file cannot be moved. The settings must not be written
+    /// then.
+    pub fn keep_unread_settings(&self) -> Result<(), SettingsFileError> {
+        if !self.settings_unread.get() {
+            return Ok(());
+        }
+        let path = self.paths.settings_file();
+        match std::fs::rename(&path, path.with_extension("json.bak")) {
+            Err(source) if source.kind() != ErrorKind::NotFound => {
+                Err(SettingsFileError::Io { path, source })
+            }
+            _ => {
+                self.settings_unread.set(false);
+                Ok(())
+            }
         }
     }
 
@@ -166,8 +224,9 @@ impl AppCore {
                 &format!("cannot watch {}: {error}", folder.display()),
             );
         }
-        let external = self.docs.handle_fs_events(&self.watches.drain());
-        let tick = self.autosave.tick(&self.i18n);
+        let mut external = self.docs.handle_fs_events(&self.watches.drain());
+        let mut tick = self.autosave.tick(&self.i18n);
+        external.append(&mut tick.external);
         if let Some(error) = &tick.purge_failed {
             self.logger.log(
                 Level::Warn,

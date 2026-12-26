@@ -62,20 +62,30 @@ impl Default for ChromeState {
     }
 }
 
+/// The strip the three buttons fill in a window `width` DIPs wide whose caption is
+/// [`CAPTION_HEIGHT`] tall.
+#[must_use]
+pub fn button_strip(width: f32) -> Rect {
+    let strip = BUTTON_WIDTH * 3.0;
+    Rect::new(width - strip, 0.0, strip, CAPTION_HEIGHT)
+}
+
+/// The rectangle of `button` in the `strip` the three buttons share evenly.
+#[must_use]
+pub fn button_in_strip(button: CaptionButton, strip: Rect) -> Rect {
+    let each = strip.width / 3.0;
+    let slot = match button {
+        CaptionButton::Minimize => 0.0,
+        CaptionButton::Maximize => 1.0,
+        CaptionButton::Close => 2.0,
+    };
+    Rect::new(strip.x + each * slot, strip.y, each, strip.height)
+}
+
 /// The rectangle of `button` in a window that is `width` DIPs wide.
 #[must_use]
 pub fn button_rect(button: CaptionButton, width: f32) -> Rect {
-    let slot = match button {
-        CaptionButton::Close => 1.0,
-        CaptionButton::Maximize => 2.0,
-        CaptionButton::Minimize => 3.0,
-    };
-    Rect::new(
-        width - BUTTON_WIDTH * slot,
-        0.0,
-        BUTTON_WIDTH,
-        CAPTION_HEIGHT,
-    )
+    button_in_strip(button, button_strip(width))
 }
 
 /// The button under `point` (client DIPs), if any.
@@ -153,8 +163,18 @@ pub fn paint_caption_buttons(
     state: ChromeState,
     tokens: &ThemeTokens,
 ) {
+    paint_buttons_in_strip(canvas, button_strip(width), state, tokens);
+}
+
+/// Paints the three buttons into `strip`.
+pub fn paint_buttons_in_strip(
+    canvas: &mut dyn Canvas,
+    strip: Rect,
+    state: ChromeState,
+    tokens: &ThemeTokens,
+) {
     for button in CaptionButton::ALL {
-        let rect = button_rect(button, width);
+        let rect = button_in_strip(button, strip);
         let paint = button_paint(button, state, tokens);
         if let Some(background) = paint.background {
             canvas.fill_rect(rect, background);
@@ -331,5 +351,40 @@ mod tests {
             })
             .collect();
         assert_eq!(centers[2], Point::new(377.0, 16.0));
+    }
+
+    #[test]
+    fn the_buttons_fill_the_whole_strip_they_are_given() {
+        let tokens = tokens();
+        let strip = Rect::new(262.0, 0.0, 138.0, 40.0);
+        let mut canvas = RecordingCanvas::default();
+        let state = ChromeState {
+            hover: Some(CaptionButton::Minimize),
+            ..ChromeState::default()
+        };
+        paint_buttons_in_strip(&mut canvas, strip, state, &tokens);
+        let fills: Vec<Rect> = canvas
+            .ops()
+            .filter_map(|op| match op {
+                DrawOp::FillRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, vec![Rect::new(262.0, 0.0, 46.0, 40.0)]);
+        let centers: Vec<Point> = canvas
+            .ops()
+            .filter_map(|op| match op {
+                DrawOp::Icon { center, .. } => Some(*center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            centers,
+            vec![
+                Point::new(285.0, 20.0),
+                Point::new(331.0, 20.0),
+                Point::new(377.0, 20.0),
+            ]
+        );
     }
 }

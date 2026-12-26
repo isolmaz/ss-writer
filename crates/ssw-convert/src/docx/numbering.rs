@@ -1,7 +1,7 @@
 //! `word/numbering.xml` for the importer: which `numId`/`ilvl` pairs are bullet or ordered
 //! lists, their start values, and the running counters that give each item its number.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ooxml::{Element, Ns, XML_DECL};
 
@@ -146,6 +146,20 @@ impl Numbering {
         self.level_at_depth(num_id, level, 0)
     }
 
+    /// The definition (`abstractNumId`) behind list `num_id`. Lists of one definition count on from
+    /// each other unless they override the start.
+    pub fn definition(&self, num_id: &str) -> Option<&str> {
+        self.nums.get(num_id).map(|num| num.abstract_id.as_str())
+    }
+
+    /// Whether list `num_id` starts over at `level` (`w:startOverride`).
+    pub fn overrides_start(&self, num_id: &str, level: u8) -> bool {
+        self.nums
+            .get(num_id)
+            .and_then(|num| num.overrides.get(&level))
+            .is_some_and(|over| over.start.is_some())
+    }
+
     fn level_at_depth(&self, num_id: &str, level: u8, depth: u8) -> Option<Level> {
         if depth > 4 {
             return None;
@@ -170,19 +184,33 @@ impl Numbering {
     }
 }
 
-/// Running item numbers of every list in document order.
+/// Running item numbers of every list definition in document order.
 #[derive(Debug, Default)]
 pub struct Counters {
-    by_num: HashMap<String, [Option<u32>; LEVELS]>,
+    by_definition: HashMap<String, [Option<u32>; LEVELS]>,
+    /// `(numId, level)` of the lists that had an item.
+    started: HashSet<(String, u8)>,
 }
 
 impl Counters {
-    /// Advances `num_id` at `level` and returns the number the item shows: `start` for the
-    /// first item, then one more each time. Deeper levels restart.
-    pub fn next(&mut self, num_id: &str, level: u8, start: u32) -> u32 {
-        let counters = self.by_num.entry(num_id.to_string()).or_default();
+    /// Whether the item is the first one of list `num_id` at `level`.
+    pub fn is_first(&mut self, num_id: &str, level: u8) -> bool {
+        self.started.insert((num_id.to_string(), level))
+    }
+
+    /// Advances `definition` at `level` and returns the number the item shows: `start` for the
+    /// first item and for one that starts over (`restart`), else one more than the item before.
+    /// Deeper levels restart.
+    pub fn next(&mut self, definition: &str, level: u8, start: u32, restart: bool) -> u32 {
+        let counters = self
+            .by_definition
+            .entry(definition.to_string())
+            .or_default();
         let index = usize::from(level).min(LEVELS - 1);
-        let number = counters[index].map_or(start, |n| n.saturating_add(1));
+        let number = match counters[index] {
+            Some(n) if !restart => n.saturating_add(1),
+            _ => start,
+        };
         counters[index] = Some(number);
         for deeper in &mut counters[index + 1..] {
             *deeper = None;
@@ -371,19 +399,34 @@ mod tests {
     #[test]
     fn counters_count_and_restart_deeper_levels() {
         let mut c = Counters::default();
-        assert_eq!(c.next("a", 0, 1), 1);
-        assert_eq!(c.next("a", 0, 1), 2);
-        assert_eq!(c.next("a", 1, 1), 1);
-        assert_eq!(c.next("a", 1, 1), 2);
-        assert_eq!(c.next("a", 0, 1), 3);
-        assert_eq!(c.next("a", 1, 5), 5);
-        assert_eq!(c.next("b", 0, 7), 7);
-        assert_eq!(c.next("a", 0, 1), 4);
-        assert_eq!(c.next("b", 0, 7), 8);
-        assert_eq!(c.next("a", 30, 1), 1);
-        assert_eq!(c.next("z", 0, 0), 0);
-        assert_eq!(c.next("z", 0, 0), 1);
-        assert_eq!(c.next("max", 0, u32::MAX), u32::MAX);
-        assert_eq!(c.next("max", 0, u32::MAX), u32::MAX);
+        assert_eq!(c.next("a", 0, 1, false), 1);
+        assert_eq!(c.next("a", 0, 1, false), 2);
+        assert_eq!(c.next("a", 1, 1, false), 1);
+        assert_eq!(c.next("a", 1, 1, false), 2);
+        assert_eq!(c.next("a", 0, 1, false), 3);
+        assert_eq!(c.next("a", 1, 5, false), 5);
+        assert_eq!(c.next("b", 0, 7, false), 7);
+        assert_eq!(c.next("a", 0, 1, false), 4);
+        assert_eq!(c.next("b", 0, 7, false), 8);
+        assert_eq!(c.next("a", 30, 1, false), 1);
+        assert_eq!(c.next("z", 0, 0, false), 0);
+        assert_eq!(c.next("z", 0, 0, false), 1);
+        assert_eq!(c.next("max", 0, u32::MAX, false), u32::MAX);
+        assert_eq!(c.next("max", 0, u32::MAX, false), u32::MAX);
+        assert_eq!(c.next("a", 0, 9, true), 9);
+        assert_eq!(c.next("a", 0, 9, false), 10);
+        assert!(c.is_first("1", 0) && c.is_first("1", 1) && !c.is_first("1", 0));
+    }
+
+    #[test]
+    fn lists_of_one_definition_and_their_start_overrides() {
+        let n = lists(BODY, "");
+        assert_eq!(n.definition("2"), Some("1"));
+        assert_eq!(n.definition("3"), Some("1"));
+        assert_eq!(n.definition("missing"), None);
+        assert!(n.overrides_start("3", 0));
+        for (num_id, level) in [("3", 1), ("3", 2), ("2", 0), ("missing", 0)] {
+            assert!(!n.overrides_start(num_id, level), "{num_id}/{level}");
+        }
     }
 }

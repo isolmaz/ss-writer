@@ -27,15 +27,16 @@ use ssw_io::encoding::{EncodeError, TextFormat};
 use ssw_io::fs::{FileSystem, FsError};
 use ssw_io::history::{SnapshotOutcome, SnapshotReason};
 use ssw_io::recovery::{RecoveryKind, RecoveryStore, RestoredDoc};
-use ssw_io::save::{SaveError, Sleeper, WriteAccess};
+use ssw_io::save::{SaveError, SaveStamp, Sleeper, WriteAccess};
 use ssw_io::session::RecentKind;
-use ssw_io::store::{Store, StoreError};
+use ssw_io::store::{Store, StoreError, UnixSeconds};
 use ssw_io::watch::{ExternalChanges, path_key};
 use ssw_ui::editor::highlight::Language;
 
 use crate::clock::AppClock;
 use crate::session::stored_language;
 
+pub(crate) use external::is_within;
 pub use external::{ExternalAction, ExternalOutcome, FolderWatches, Resolution};
 pub use load::{
     ConvertedFormat, DocMode, LoadError, Loaded, Source, canonical_path, load_file, load_file_as,
@@ -98,10 +99,11 @@ impl DocError {
             Self::Load(LoadError::Fs(FsError::NotFound(_))) => "app-error-not-found",
             Self::Load(LoadError::Import(ImportError::Encrypted)) => "app-error-encrypted",
             Self::Load(LoadError::NotText(_)) => "app-error-not-text",
+            Self::Load(LoadError::Unreachable(_)) => "app-error-unreachable",
             Self::Load(LoadError::Import(_) | LoadError::Bundle(_)) | Self::Convert(_) => {
                 "app-error-conversion"
             }
-            Self::Load(_) | Self::Fs(_) | Self::Store(_) => "app-error-file",
+            Self::Load(LoadError::Fs(_)) | Self::Fs(_) | Self::Store(_) => "app-error-file",
             Self::Save(SaveError::ReadOnly(_)) => "app-error-read-only",
             Self::Save(SaveError::SharingViolation(_)) => "app-error-in-use",
             Self::Save(SaveError::DiskFull(_)) => "app-error-disk-full",
@@ -113,6 +115,13 @@ impl DocError {
             Self::Unsupported(_) => "app-error-unsupported",
             Self::AlreadyOpen(_) => "app-error-already-open",
         }
+    }
+
+    /// Whether opening failed because the file no longer exists. A file whose drive or share is
+    /// not there ([`LoadError::Unreachable`]) is not missing.
+    #[must_use]
+    pub fn is_missing_file(&self) -> bool {
+        matches!(self, Self::Load(LoadError::Fs(FsError::NotFound(_))))
     }
 
     /// The message describing the failure to the user. A save that lost the original file
@@ -155,12 +164,19 @@ struct DocState {
     source: Source,
     /// Document version at the last save or load; `u64::MAX` when the text was never saved.
     saved_version: u64,
+    /// How often the document was written to its file.
+    saves: u64,
     access: WriteAccess,
     external: ExternalState,
+    /// What the file held when this document was loaded or saved last: a change by another
+    /// program is told from it. `None` for an untitled buffer.
+    stamp: Option<SaveStamp>,
     losses: Vec<Loss>,
     assets: Vec<Asset>,
+    /// Where the relative pictures of a document that "Save as" converted are: the folder of the
+    /// file it came from. `None`: beside its own file.
+    picture_dir: Option<PathBuf>,
     lossy: bool,
-    mixed_endings_notice: bool,
     /// "Render as Markdown" (spec §4.1) is on: a plain-text file is shown and edited as
     /// Markdown. Only the presentation changes; the file is written as it was.
     render_markdown: bool,
@@ -199,6 +215,18 @@ impl DocEntry {
     #[must_use]
     pub fn path(&self) -> Option<PathBuf> {
         self.state.borrow().path.clone()
+    }
+
+    /// The file that holds the text, which lies inside the folder of a `.textbundle`, and what it
+    /// held at the last load or save; `None` for an untitled buffer.
+    fn on_disk(&self) -> Option<(PathBuf, SaveStamp)> {
+        let state = self.state.borrow();
+        let (path, stamp) = state.path.as_ref().zip(state.stamp)?;
+        let file = match &state.source {
+            Source::TextBundle { text_file } => path.join(text_file),
+            _ => path.clone(),
+        };
+        Some((file, stamp))
     }
 
     /// The id of an untitled buffer (stable across sessions); `None` for files.
@@ -385,10 +413,10 @@ impl DocEntry {
         self.document.borrow().version() != self.state.borrow().saved_version
     }
 
-    /// Whether the user must be told once that mixed line endings were normalized. Returns
-    /// `true` the first time only.
-    pub fn take_mixed_endings_notice(&self) -> bool {
-        std::mem::take(&mut self.state.borrow_mut().mixed_endings_notice)
+    /// How often this run wrote the document to its file: tells a save without changes apart.
+    #[must_use]
+    pub fn saves(&self) -> u64 {
+        self.state.borrow().saves
     }
 
     /// How many tabs hold this document.
@@ -446,6 +474,8 @@ impl std::fmt::Debug for DocEnv {
 #[derive(Debug)]
 pub struct Documents {
     env: DocEnv,
+    /// When this run of the application started.
+    run: UnixSeconds,
     entries: RefCell<Vec<Rc<DocEntry>>>,
     tracker: RefCell<ExternalChanges>,
     next_id: Cell<u64>,
@@ -457,6 +487,7 @@ impl Documents {
     pub fn new(env: DocEnv) -> Self {
         let tracker = ExternalChanges::new(Arc::clone(&env.fs));
         Self {
+            run: env.clock.unix_seconds(),
             env,
             entries: RefCell::new(Vec::new()),
             tracker: RefCell::new(tracker),
@@ -562,27 +593,26 @@ impl Documents {
             let caret = document.buffer().floor_char_boundary(view.caret);
             document.set_selections(Selection::caret(caret), &[]);
         }
-        let tracked = !matches!(loaded.source, Source::TextBundle { .. });
         let language = stored_language(&self.env.store.borrow(), &canonical);
-        let state = DocState {
+        let mut state = DocState {
             path: Some(canonical.clone()),
             untitled: None,
             format: loaded.format,
             saved_version: document.version(),
+            saves: 0,
             source: loaded.source,
             access: loaded.access,
             external: ExternalState::InSync,
+            stamp: None,
             losses: loaded.losses,
             assets: loaded.assets,
+            picture_dir: None,
             lossy: loaded.lossy,
-            mixed_endings_notice: loaded.format.had_mixed_endings,
             render_markdown: false,
             language,
             remembered,
         };
-        if tracked {
-            self.tracker.borrow_mut().track(&canonical, loaded.stamp);
-        }
+        self.track(&mut state, &canonical, loaded.stamp);
         let now = self.env.clock.unix_seconds();
         // A recent list that cannot be written costs the entry in it, nothing else.
         let _ = self
@@ -613,12 +643,14 @@ impl Documents {
             format: TextFormat::default(),
             source: Source::Text,
             saved_version: if text_is_unsaved { u64::MAX } else { 0 },
+            saves: 0,
             access: WriteAccess::Writable,
             external: ExternalState::InSync,
+            stamp: None,
             losses: Vec::new(),
             assets: Vec::new(),
+            picture_dir: None,
             lossy: false,
-            mixed_endings_notice: false,
             render_markdown: false,
             language: None,
             remembered: None,
@@ -628,16 +660,17 @@ impl Documents {
     /// A new empty untitled buffer (`Ctrl+T` / `Ctrl+N` without a workspace).
     #[must_use]
     pub fn new_untitled(&self) -> Rc<DocEntry> {
-        let id = format!(
-            "untitled-{}-{}",
-            self.env.clock.unix_seconds(),
-            self.next_id.get()
-        );
-        self.register(Document::new(""), self.untitled_state(id, false))
+        let state = self.untitled_state(self.next_untitled_id(), false);
+        self.register(Document::new(""), state)
     }
 
-    /// An untitled buffer restored from a session or a recovery entry; the text counts as
-    /// unsaved.
+    /// An id no other untitled buffer has, in this session or a stored one.
+    fn next_untitled_id(&self) -> String {
+        let now = self.env.clock.unix_seconds();
+        format!("untitled-{now}-{}", self.next_id.get())
+    }
+
+    /// The untitled buffer `id` of a stored session with its text, which counts as unsaved.
     #[must_use]
     pub fn restore_untitled(&self, id: &str, text: &str) -> Rc<DocEntry> {
         self.register(
@@ -656,7 +689,7 @@ impl Documents {
             (RecoveryKind::Dirty, Some(path)) => {
                 let document = self
                     .open(path)
-                    .unwrap_or_else(|_| self.restore_untitled(&entry.id, &text));
+                    .unwrap_or_else(|_| self.restore_untitled(&self.next_untitled_id(), &text));
                 if !document.is_untitled() {
                     replace_text(&mut document.document.borrow_mut(), &text);
                     document.state.borrow_mut().saved_version = u64::MAX;
@@ -665,7 +698,7 @@ impl Documents {
                 document
             }
             _ => {
-                let document = self.restore_untitled(&entry.id, &text);
+                let document = self.restore_untitled(&self.next_untitled_id(), &text);
                 document.state.borrow_mut().format = entry.format;
                 document
             }
@@ -715,7 +748,7 @@ impl Documents {
             self.tracker.borrow_mut().untrack(&path);
         }
         if let Some(id) = entry.untitled_id() {
-            self.drop_untitled_backups(&id);
+            self.drop_untitled_backups(entry, &id);
         }
         self.entries
             .borrow_mut()
@@ -723,12 +756,21 @@ impl Documents {
         true
     }
 
-    /// Removes the session and recovery backups of the untitled buffer `id` (saved or
-    /// discarded).
-    pub(crate) fn drop_untitled_backups(&self, id: &str) {
+    /// Removes the session and recovery backups of `entry`, which is or was the untitled buffer
+    /// `id` (saved or discarded).
+    pub(crate) fn drop_untitled_backups(&self, entry: &DocEntry, id: &str) {
         // Both stores may legitimately not know the buffer yet.
         let _ = self.env.store.borrow().untitled_delete(id);
-        let _ = self.env.recovery.discard(id);
+        let _ = self.env.recovery.discard(&self.recovery_id(entry));
+    }
+
+    /// The id of `entry` in the crash copy and the recovery folder. It holds the start of this
+    /// run: document numbers begin at 1 in every run and an untitled buffer comes back with the
+    /// session, while the recovery folder keeps what earlier runs left until the user has
+    /// answered the offer.
+    #[must_use]
+    pub fn recovery_id(&self, entry: &DocEntry) -> String {
+        format!("doc-{}-{}", self.run, entry.id().0)
     }
 
     /// "Allow editing": clears the read-only attribute when permitted.

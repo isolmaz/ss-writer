@@ -1,11 +1,51 @@
 //! The editable document: text, tree, selections and undo history.
 
-use crate::edit::{Edit, EditError, Selection, Transaction};
+use std::collections::VecDeque;
+
+use crate::edit::{Assoc, Edit, EditError, Selection, Transaction};
 use crate::markdown::ast;
 use crate::markdown::incremental::IncrementalParser;
 use crate::ops::Ctx;
-use crate::text::Buffer;
+use crate::text::{Buffer, TextRange};
 use crate::undo::{Timestamp, UndoStack};
+
+/// How many versions back [`Document::map_since`] can follow a position.
+const TRACKED_VERSIONS: usize = 256;
+
+/// A replaced stretch of text: its range before the change and its length after it.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    range: TextRange,
+    len: usize,
+}
+
+impl Change {
+    /// What differs when the text `removed` at `start` becomes `inserted`: an edit of whole lines
+    /// may change a single word of them.
+    fn new(start: usize, removed: &str, inserted: &str) -> Self {
+        let (old, new) = (removed.as_bytes(), inserted.as_bytes());
+        let common = |pair: &(&u8, &u8)| pair.0 == pair.1;
+        let prefix = old.iter().zip(new).take_while(common).count();
+        let (old_rest, new_rest) = (old[prefix..].iter().rev(), new[prefix..].iter().rev());
+        let suffix = old_rest.zip(new_rest).take_while(common).count();
+        Self {
+            range: TextRange::new(start + prefix, start + removed.len() - suffix),
+            len: inserted.len() - prefix - suffix,
+        }
+    }
+
+    /// How far the change moves the old position `offset`. A position inside the replaced text
+    /// keeps its distance from the start of it.
+    fn shift(&self, offset: usize, assoc: Assoc) -> isize {
+        let TextRange { start, end } = self.range;
+        if offset > end || (offset == end && (start < end || assoc == Assoc::After)) {
+            self.len as isize - self.range.len() as isize
+        } else {
+            let beyond = offset.saturating_sub(start).saturating_sub(self.len);
+            -(beyond as isize)
+        }
+    }
+}
 
 /// Text plus its parsed tree, the selections (primary first), a version counter and the undo
 /// history. Every change goes through [`Document::apply`], [`Document::apply_typing`],
@@ -17,6 +57,8 @@ pub struct Document {
     selections: Vec<Selection>,
     version: u64,
     undo: UndoStack,
+    /// What the last [`TRACKED_VERSIONS`] versions changed, the newest last.
+    changes: VecDeque<Vec<Change>>,
 }
 
 impl Document {
@@ -29,6 +71,7 @@ impl Document {
             selections: vec![Selection::caret(0)],
             version: 0,
             undo: UndoStack::new(),
+            changes: VecDeque::new(),
         }
     }
 
@@ -66,6 +109,20 @@ impl Document {
     /// Increases with every text change, including undo and redo.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Where the position `offset` of the text at `version` is in the text now; `assoc` places it
+    /// at text inserted exactly there. `None` when `version` is too long ago or not one of this
+    /// document.
+    pub fn map_since(&self, version: u64, offset: usize, assoc: Assoc) -> Option<usize> {
+        let steps = self.version.checked_sub(version)? as usize;
+        let first = self.changes.len().checked_sub(steps)?;
+        let mapped = self.changes.range(first..).fold(offset, |offset, changes| {
+            // Edits are disjoint, so each contributes an independent displacement.
+            let shifts = changes.iter().map(|change| change.shift(offset, assoc));
+            offset.saturating_add_signed(shifts.sum())
+        });
+        Some(self.buffer.floor_char_boundary(mapped))
     }
 
     /// Context for the editing operations of [`crate::ops`], over the primary selection.
@@ -139,6 +196,15 @@ impl Document {
     fn apply_transaction(&mut self, tx: &Transaction) -> Result<Transaction, EditError> {
         let inverse = tx.apply(&mut self.buffer)?;
         self.version += 1;
+        if self.changes.len() == TRACKED_VERSIONS {
+            self.changes.pop_front();
+        }
+        let edits = tx.edits.iter().zip(&inverse.edits);
+        self.changes.push_back(
+            edits
+                .map(|(edit, undone)| Change::new(edit.range.start, &undone.text, &edit.text))
+                .collect(),
+        );
         let len = self.buffer.len();
         let extra: Vec<Selection> = self
             .selections
@@ -165,7 +231,7 @@ impl Document {
 mod tests {
     use super::*;
     use crate::markdown::ast::BlockKind;
-    use crate::text::{TextError, TextRange};
+    use crate::text::TextError;
 
     fn insert(at: usize, text: &str) -> Transaction {
         Transaction::single(
@@ -284,6 +350,74 @@ mod tests {
         assert_eq!(doc.primary_selection(), Selection::caret(2));
         assert_eq!(doc.version(), 0);
         assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn a_position_is_followed_through_the_edits_of_later_versions() {
+        let at = |doc: &Document, offset| doc.map_since(0, offset, Assoc::After);
+        let mut doc = Document::new("one\ntwo\nthree\n");
+        assert_eq!(at(&doc, 8), Some(8), "nothing changed yet");
+        // One step inserts a line above "two" and removes the last line.
+        let caret = Selection::caret(0);
+        let edits = vec![
+            Edit::insert(4, "new\n"),
+            Edit::delete(TextRange::new(8, 14)),
+        ];
+        doc.apply(Transaction::new(edits, caret, caret))
+            .expect("apply");
+        assert_eq!(at(&doc, 0), Some(0), "before the edits");
+        assert_eq!(at(&doc, 4), Some(8), "behind text inserted at it");
+        assert_eq!(doc.map_since(0, 4, Assoc::Before), Some(4));
+        assert_eq!(at(&doc, 10), Some(12), "inside the removed text");
+        assert_eq!(at(&doc, 14), Some(12), "at its end");
+        // A later version adds its own displacement; undo takes both back.
+        doc.apply(insert(0, "xy")).expect("apply");
+        assert_eq!(at(&doc, 4), Some(10));
+        assert_eq!(doc.map_since(1, 8, Assoc::After), Some(10));
+        doc.undo().expect("undo");
+        doc.undo().expect("undo");
+        assert_eq!(at(&doc, 4), Some(4));
+        assert_eq!(at(&doc, 14), Some(14), "behind the line that came back");
+        assert_eq!(doc.map_since(9, 0, Assoc::After), None, "a later version");
+    }
+
+    #[test]
+    fn a_position_in_a_replaced_line_follows_the_part_that_changed() {
+        let replace = |doc: &mut Document, range: TextRange, text: &str| {
+            let caret = Selection::caret(0);
+            doc.apply(Transaction::single(
+                Edit::replace(range, text),
+                caret,
+                caret,
+            ))
+            .expect("apply");
+        };
+        // The whole line is replaced, but only one word of it is new.
+        let mut doc = Document::new("a word here\n");
+        replace(&mut doc, TextRange::new(0, 12), "a longer word here\n");
+        assert_eq!(doc.map_since(0, 7, Assoc::After), Some(14));
+        assert_eq!(doc.map_since(0, 1, Assoc::After), Some(1));
+        // Inside the changed part the distance from its start is kept, cut to the new text and
+        // to whole characters.
+        let mut doc = Document::new("abcdef");
+        replace(&mut doc, TextRange::new(0, 6), "xö");
+        assert_eq!(doc.map_since(0, 1, Assoc::After), Some(1));
+        assert_eq!(doc.map_since(0, 2, Assoc::After), Some(1));
+        assert_eq!(doc.map_since(0, 5, Assoc::After), Some(3));
+    }
+
+    #[test]
+    fn positions_of_very_old_versions_are_forgotten() {
+        let mut doc = Document::new("");
+        for _ in 0..=TRACKED_VERSIONS {
+            doc.apply(insert(0, "a")).expect("apply");
+        }
+        assert_eq!(doc.map_since(0, 0, Assoc::After), None);
+        assert_eq!(
+            doc.map_since(1, 0, Assoc::After),
+            Some(TRACKED_VERSIONS),
+            "the oldest version that is still known"
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::input::{
 };
 use crate::services::ClipboardContent;
 use crate::text::TextLayout;
+use crate::theme::ThemeMode;
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 
 use super::anim::Motion;
@@ -33,6 +34,10 @@ const KEY_A: u16 = 0x41;
 const KEY_C: u16 = 0x43;
 const KEY_V: u16 = 0x56;
 const KEY_X: u16 = 0x58;
+const KEY_Y: u16 = 0x59;
+const KEY_Z: u16 = 0x5A;
+/// Undo steps a text box keeps.
+const MAX_UNDO: usize = 100;
 
 /// An IME composition in progress, displayed at the caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,19 @@ struct Composition {
     /// Caret inside `text`.
     caret: usize,
     attrs: Vec<ImeAttr>,
+}
+
+/// A state of the text that undo or redo returns to.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    text: String,
+    anchor: usize,
+    caret: usize,
+}
+
+/// `text` without the line breaks and other control characters a single line cannot show.
+fn single_line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// The largest char boundary of `text` not above `index`.
@@ -105,6 +123,10 @@ pub struct TextBox {
     interaction: Interaction,
     clipboard: SharedClipboard,
     composition: Option<Composition>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// Where the last typed text ended, until the caret is moved: typing on joins its undo step.
+    typing: Option<usize>,
     dragging: bool,
     changed: bool,
     submitted: bool,
@@ -145,6 +167,9 @@ impl TextBox {
             interaction: Interaction::new(Motion::full()),
             clipboard,
             composition: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: None,
             dragging: false,
             changed: false,
             submitted: false,
@@ -181,12 +206,17 @@ impl TextBox {
         &self.text
     }
 
-    /// Replaces the text (without notifying the owner) and puts the caret at the end.
+    /// Replaces the text (without notifying the owner), forgets the undo steps and puts the caret
+    /// at the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.caret = self.text.len();
         self.anchor = self.caret;
         self.composition = None;
+        self.scroll = 0.0;
+        self.undo.clear();
+        self.redo.clear();
+        self.typing = None;
     }
 
     #[must_use]
@@ -209,11 +239,11 @@ impl TextBox {
     pub fn set_selection(&mut self, anchor: usize, caret: usize) {
         self.anchor = clamp_boundary(&self.text, anchor);
         self.caret = clamp_boundary(&self.text, caret);
+        self.typing = None;
     }
 
     pub fn select_all(&mut self) {
-        self.anchor = 0;
-        self.caret = self.text.len();
+        self.set_selection(0, self.text.len());
     }
 
     /// The composition string while an IME composition is in progress.
@@ -295,23 +325,58 @@ impl TextBox {
     }
 
     fn replace(&mut self, range: Range<usize>, replacement: &str) {
+        let typing_on = range.is_empty() && self.typing == Some(range.start);
+        if !typing_on {
+            if self.undo.len() == MAX_UNDO {
+                self.undo.remove(0);
+            }
+            self.undo.push(Snapshot {
+                text: self.text.clone(),
+                anchor: self.anchor,
+                caret: self.caret,
+            });
+            self.redo.clear();
+        }
+        self.typing = None;
         self.text.replace_range(range.clone(), replacement);
         self.caret = range.start + replacement.len();
         self.anchor = self.caret;
         self.changed = true;
     }
 
-    /// Replaces the selection by `typed`, minus line breaks.
-    fn insert(&mut self, typed: &str) {
+    /// Undoes the last edit, or redoes the last undone one.
+    fn step_history(&mut self, redo: bool) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let Some(state) = from.pop() else {
+            return;
+        };
+        to.push(Snapshot {
+            text: std::mem::replace(&mut self.text, state.text),
+            anchor: self.anchor,
+            caret: self.caret,
+        });
+        self.anchor = state.anchor;
+        self.caret = state.caret;
+        self.typing = None;
+        self.changed = true;
+    }
+
+    /// Replaces the selection by `typed`, minus line breaks. Returns whether the text changed.
+    fn insert(&mut self, typed: &str) -> bool {
         if self.read_only {
-            return;
+            return false;
         }
-        let cleaned: String = typed.chars().filter(|c| !c.is_control()).collect();
+        let cleaned = single_line(typed);
         if cleaned.is_empty() && self.selection().is_empty() {
-            return;
+            return false;
         }
         let range = self.selection();
         self.replace(range, &cleaned);
+        true
     }
 
     fn delete(&mut self, forward: bool, by_word: bool) {
@@ -340,6 +405,7 @@ impl TextBox {
         if !extend {
             self.anchor = to;
         }
+        self.typing = None;
     }
 
     fn copy(&mut self) -> bool {
@@ -354,6 +420,8 @@ impl TextBox {
     fn paste(&mut self) {
         let pasted = self.clipboard.borrow().text();
         if let Ok(Some(text)) = pasted {
+            // A paste is a step of its own, also right after typing.
+            self.typing = None;
             self.insert(&text);
         }
     }
@@ -405,6 +473,8 @@ impl TextBox {
                 }
             }
             KEY_V if ctrl => self.paste(),
+            KEY_Z if ctrl => self.step_history(shift),
+            KEY_Y if ctrl => self.step_history(true),
             _ => return false,
         }
         true
@@ -445,21 +515,20 @@ impl TextBox {
         }
     }
 
-    /// Scrolls so that the caret (or the composition caret) is inside the text area.
+    /// Scrolls so that the caret (or the composition caret) is inside the text area, which stays
+    /// filled as far as the text reaches.
     fn reveal_caret(&mut self, cx: &EventCx) {
         let display = self.display();
         let layout = layout_line(cx.text, cx.theme, &display, FONT_SIZE);
         let x = layout.caret_rect(self.display_caret(), false).x;
-        let width = self.inner().width;
-        if x < self.scroll {
-            self.scroll = x;
-        } else if x > self.scroll + width - 2.0 {
-            self.scroll = x - width + 2.0;
-        }
-        self.scroll = self.scroll.max(0.0);
+        // The caret is 1 DIP wide, plus one of air.
+        let width = (self.inner().width - 2.0).max(0.0);
+        let furthest = (layout.size().width.max(x) - width).max(0.0);
+        self.scroll = self.scroll.clamp(x - width, x).clamp(0.0, furthest);
     }
 
-    fn offset_at(&self, cx: &EventCx, position: Point) -> usize {
+    /// The caret offset at `position`, or with `cluster` the start of the character there.
+    fn offset_at(&self, cx: &EventCx, position: Point, cluster: bool) -> usize {
         let display = self.display();
         let layout = layout_line(cx.text, cx.theme, &display, FONT_SIZE);
         let inner = self.inner();
@@ -467,7 +536,13 @@ impl TextBox {
             position.x - inner.x + self.scroll,
             layout.size().height / 2.0,
         );
-        let offset = clamp_boundary(&display, layout.hit_test_point(point).insertion_offset());
+        let hit = layout.hit_test_point(point);
+        let offset = if cluster {
+            hit.offset
+        } else {
+            hit.insertion_offset()
+        };
+        let offset = clamp_boundary(&display, offset);
         self.source_offset(offset)
     }
 
@@ -481,14 +556,17 @@ impl TextBox {
         }
         match event.kind {
             PointerEventKind::Down if event.button == Some(PointerButton::Left) && inside => {
-                let offset = self.offset_at(cx, event.position);
                 match event.click_count {
                     2 => {
+                        let offset = self.offset_at(cx, event.position, true);
                         let range = word_range(&self.text, offset);
                         self.set_selection(range.start, range.end);
                     }
                     3.. => self.select_all(),
-                    _ => self.move_caret(offset, event.mods.shift()),
+                    _ => {
+                        let offset = self.offset_at(cx, event.position, false);
+                        self.move_caret(offset, event.mods.shift());
+                    }
                 }
                 self.dragging = true;
                 cx.capture_pointer();
@@ -498,13 +576,13 @@ impl TextBox {
                 EventResult::handled_with_focus()
             }
             PointerEventKind::Move if self.dragging => {
-                let offset = self.offset_at(cx, event.position);
+                let offset = self.offset_at(cx, event.position, false);
                 self.move_caret(offset, true);
                 self.reveal_caret(cx);
                 cx.invalidate(self.bounds);
                 EventResult::handled()
             }
-            PointerEventKind::Up if event.button == Some(PointerButton::Left) && self.dragging => {
+            _ if event.ends_press() && self.dragging => {
                 self.dragging = false;
                 cx.release_pointer();
                 EventResult::handled()
@@ -549,7 +627,7 @@ impl Widget for TextBox {
     fn arrange(&mut self, cx: &mut LayoutCx, bounds: Rect) {
         self.bounds = bounds;
         if self.enabled {
-            cx.add_tab_stop();
+            cx.add_text_box();
         }
     }
 
@@ -560,7 +638,9 @@ impl Widget for TextBox {
         let tokens = &cx.theme.tokens;
         let focused = cx.is_focused();
         let radii = CornerRadii::uniform(tokens.metrics.control_radius);
-        let fill = if self.enabled {
+        // The hover fill of high contrast is the selection color: a box that took it would hide
+        // its selection and its caret.
+        let fill = if self.enabled && cx.theme.mode != ThemeMode::HighContrast {
             self.interaction.blend(
                 tokens.surface,
                 tokens.hover_bg.over(tokens.surface),
@@ -611,17 +691,31 @@ impl Widget for TextBox {
                 inner.y + (inner.height - layout.size().height) / 2.0,
             );
             let selection = self.selection();
-            if !selection.is_empty() {
-                let color = if focused {
-                    tokens.selection_bg
-                } else {
-                    tokens.selection_inactive_bg
-                };
-                for rect in layout.range_rects(selection) {
-                    canvas.fill_rect(rect.translate(origin.x, origin.y), color);
-                }
+            let selected: Vec<Rect> = if selection.is_empty() {
+                Vec::new()
+            } else {
+                layout
+                    .range_rects(selection)
+                    .into_iter()
+                    .map(|rect| rect.translate(origin.x, origin.y))
+                    .collect()
+            };
+            let selection_color = if focused {
+                tokens.selection_bg
+            } else {
+                tokens.selection_inactive_bg
+            };
+            for rect in &selected {
+                canvas.fill_rect(*rect, selection_color);
             }
             canvas.draw_text_layout(layout.as_ref(), origin, color);
+            if focused && tokens.selection_text != tokens.text {
+                for rect in &selected {
+                    canvas.push_clip_rect(*rect);
+                    canvas.draw_text_layout(layout.as_ref(), origin, tokens.selection_text);
+                    canvas.pop_clip();
+                }
+            }
             self.paint_composition(canvas, layout.as_ref(), origin, color);
         }
         if focused && self.selection().is_empty() {
@@ -650,7 +744,9 @@ impl Widget for TextBox {
                 }
             }
             Event::Text(text) if self.enabled && cx.is_focused() => {
-                self.insert(&text.0);
+                if self.insert(&text.0) {
+                    self.typing = Some(self.caret);
+                }
                 self.reveal_caret(cx);
                 cx.invalidate(self.bounds);
                 EventResult::handled()
@@ -694,7 +790,7 @@ impl Widget for TextBox {
     fn perform(&mut self, cx: &mut EventCx, a: &AccessAction) -> bool {
         match a {
             AccessAction::SetValue(value) if self.enabled && !self.read_only => {
-                self.set_text(value.clone());
+                self.set_text(single_line(value));
                 self.changed = true;
                 self.reveal_caret(cx);
                 cx.invalidate(self.bounds);
@@ -750,7 +846,7 @@ mod tests {
     use crate::canvas::DrawOp;
     use crate::input::{Modifiers, PointerType};
     use crate::services::MemoryClipboard;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1250,6 +1346,176 @@ mod tests {
     }
 
     #[test]
+    fn kit_textbox_stays_filled_when_scrolled_text_gets_shorter() {
+        let (mut harness, mut textbox, _) = setup("");
+        // 180 DIPs of text area hold 22 glyphs.
+        harness.text(&mut textbox, &"x".repeat(40));
+        for _ in 0..10 {
+            harness.key(&mut textbox, vk::BACK);
+        }
+        assert_eq!(textbox.scroll, 30.0 * 8.0 - 180.0 + 2.0);
+        for _ in 0..20 {
+            harness.key(&mut textbox, vk::BACK);
+        }
+        assert_eq!(textbox.scroll, 0.0, "the rest fits");
+        // A new text starts at its beginning.
+        harness.text(&mut textbox, &"x".repeat(40));
+        textbox.set_text("short");
+        assert_eq!(textbox.scroll, 0.0);
+    }
+
+    #[test]
+    fn kit_textbox_undoes_and_redoes_its_edits() {
+        let (mut harness, mut textbox, _) = setup("ab");
+        harness.text(&mut textbox, "c");
+        harness.text(&mut textbox, "d");
+        harness.key(&mut textbox, vk::BACK);
+        assert_eq!(textbox.text(), "abc");
+        textbox.take_changed();
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        assert_eq!((textbox.text(), textbox.caret()), ("abcd", 4));
+        assert!(textbox.take_changed());
+        // What was typed in one go is one step.
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        assert_eq!((textbox.text(), textbox.caret()), ("ab", 2));
+        textbox.take_changed();
+        // Nothing left: the key is still the box's, not the document's.
+        assert!(
+            harness
+                .key_with(&mut textbox, KEY_Z, Modifiers::CTRL)
+                .handled
+        );
+        assert!(!textbox.take_changed());
+        harness.key_with(&mut textbox, KEY_Y, Modifiers::CTRL);
+        assert_eq!(textbox.text(), "abcd");
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL | Modifiers::SHIFT);
+        assert_eq!(textbox.text(), "abc");
+        // A new edit ends the redo; undoing it restores the selection it replaced.
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        textbox.set_selection(1, 3);
+        harness.text(&mut textbox, "x");
+        assert_eq!(textbox.text(), "axd");
+        harness.key_with(&mut textbox, KEY_Y, Modifiers::CTRL);
+        assert_eq!(textbox.text(), "axd");
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        assert_eq!((textbox.text(), textbox.selection()), ("abcd", 1..3));
+        // The owner's text starts afresh.
+        textbox.set_text("new");
+        harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        assert_eq!(textbox.text(), "new");
+    }
+
+    #[test]
+    fn kit_textbox_moving_the_caret_or_clicking_ends_the_typed_undo_step() {
+        let interruptions: [fn(&mut Harness, &mut TextBox); 4] = [
+            |harness, textbox| {
+                harness.key(textbox, vk::LEFT);
+                harness.key(textbox, vk::RIGHT);
+            },
+            |harness, textbox| {
+                harness.key(textbox, vk::END);
+            },
+            |harness, textbox| {
+                let bounds = textbox.bounds();
+                let behind = Point::new(bounds.right() - 1.0, bounds.center().y);
+                harness.click(textbox, behind);
+            },
+            |harness, textbox| {
+                harness.key_with(textbox, KEY_A, Modifiers::CTRL);
+                harness.key(textbox, vk::RIGHT);
+            },
+        ];
+        for interrupt in interruptions {
+            let (mut harness, mut textbox, _) = setup("ab");
+            harness.text(&mut textbox, "c");
+            interrupt(&mut harness, &mut textbox);
+            assert_eq!(textbox.selection(), 3..3, "the caret is where it was");
+            harness.text(&mut textbox, "d");
+            harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+            assert_eq!(textbox.text(), "abc");
+            harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+            assert_eq!(textbox.text(), "ab");
+        }
+    }
+
+    #[test]
+    fn kit_textbox_a_paste_after_typing_is_an_undo_step_of_its_own() {
+        let (mut harness, mut textbox, _) = setup("ab");
+        harness.key_with(&mut textbox, KEY_A, Modifiers::CTRL);
+        harness.key_with(&mut textbox, KEY_C, Modifiers::CTRL);
+        harness.key(&mut textbox, vk::END);
+        harness.text(&mut textbox, "c");
+        harness.key_with(&mut textbox, KEY_V, Modifiers::CTRL);
+        harness.text(&mut textbox, "d");
+        assert_eq!(textbox.text(), "abcabd");
+        for before in ["abcab", "abc", "ab"] {
+            harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+            assert_eq!(textbox.text(), before);
+        }
+    }
+
+    #[test]
+    fn kit_textbox_keeps_a_bounded_number_of_undo_steps() {
+        let (mut harness, mut textbox, _) = setup("");
+        textbox.set_text("x".repeat(MAX_UNDO + 5));
+        for _ in 0..MAX_UNDO + 5 {
+            harness.key(&mut textbox, vk::BACK);
+        }
+        assert_eq!(textbox.text(), "");
+        for _ in 0..MAX_UNDO + 5 {
+            harness.key_with(&mut textbox, KEY_Z, Modifiers::CTRL);
+        }
+        assert_eq!(textbox.text().len(), MAX_UNDO);
+    }
+
+    #[test]
+    fn kit_textbox_double_click_takes_the_word_of_the_character_under_the_pointer() {
+        let (mut harness, mut textbox, _) = setup("hello big");
+        // The right half of the last letter of a word: the nearest caret position is behind it.
+        for (glyph, word) in [(4.0, "hello"), (8.0, "big")] {
+            let at = Point::new(20.0 + glyph * 8.0 + 6.0, 26.0);
+            harness.send(
+                &mut textbox,
+                Event::Pointer(PointerEvent {
+                    click_count: 2,
+                    ..PointerEvent::mouse(PointerEventKind::Down, Some(PointerButton::Left), at)
+                }),
+            );
+            assert_eq!(textbox.selected_text(), word);
+        }
+    }
+
+    #[test]
+    fn kit_textbox_selection_is_readable_in_high_contrast() {
+        let (mut harness, mut textbox, _) = setup("hello");
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        textbox.set_selection(0, 2);
+        harness.hover(&mut textbox, Point::new(40.0, 26.0));
+        let canvas = harness.paint(&textbox);
+        // The text over the selection (two glyphs) is drawn again in its color, clipped to it.
+        let ops: Vec<&DrawOp> = canvas.ops().collect();
+        let again = ops
+            .iter()
+            .position(
+                |op| matches!(op, DrawOp::Text { color, .. } if *color == tokens.selection_text),
+            )
+            .expect("selected text");
+        assert!(
+            matches!(ops[again - 1], DrawOp::PushClipRect(rect) if rect.x == 20.0 && rect.width == 16.0)
+        );
+        // The hovered box does not take the color of the selection.
+        let fills: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::FillRoundedRect { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert!(!fills.is_empty() && !fills.contains(&tokens.hover_bg));
+    }
+
+    #[test]
     fn kit_textbox_paints_placeholder_selection_caret_and_focus_line() {
         let mut harness = Harness::new();
         let mut textbox = TextBox::new("Name", "", clipboard())
@@ -1337,6 +1603,9 @@ mod tests {
         assert!(harness.perform(&mut textbox, AccessAction::SetValue("xyz!".into())));
         assert_eq!((textbox.text(), textbox.caret()), ("xyz!", 4));
         assert!(textbox.take_changed());
+        // The box has one line, whatever it is given.
+        assert!(harness.perform(&mut textbox, AccessAction::SetValue("x\r\ny".into())));
+        assert_eq!(textbox.text(), "xy");
         assert!(harness.perform(&mut textbox, AccessAction::Focus));
         assert!(!harness.perform(&mut textbox, AccessAction::Invoke));
         textbox.set_enabled(false);

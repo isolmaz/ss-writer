@@ -25,8 +25,8 @@ use ssw_core::settings::ListIndent;
 use super::config::{Composition, DocumentKind, EditorEvent, LinkTarget};
 use super::modes::{autoscroll_speed, step_zoom};
 use super::view::{
-    AUTOSCROLL_INTERVAL, AUTOSCROLL_MAX_STEP, AutoScroll, BLINK, BlockDragState, Drag, DragUnit,
-    EditorView, Env, Hit, ScrollIntent, TEXT_DRAG_THRESHOLD, TOP_PAD, TextDrag,
+    AUTOSCROLL_INTERVAL, AUTOSCROLL_MAX_STEP, AutoScroll, BlockDragState, Drag, DragUnit,
+    EditorView, Env, Hit, ScrollIntent, TEXT_DRAG_THRESHOLD, TOP_PAD, TextDrag, wrapped_line_end,
 };
 
 const KEY_A: u16 = 0x41;
@@ -35,6 +35,10 @@ const KEY_V: u16 = 0x56;
 const KEY_X: u16 = 0x58;
 const KEY_Y: u16 = 0x59;
 const KEY_Z: u16 = 0x5A;
+
+/// How closely Up and Down find where the next line in a block begins, in DIPs: less than the
+/// height of any line.
+const LINE_PROBE_STEP: f32 = 4.0;
 
 /// Replaces the selection with `text` and puts the caret after it: typing without Markdown
 /// behaviors (plain-text and Mermaid documents).
@@ -124,32 +128,37 @@ impl EditorView {
         if selection != self.last_selection {
             self.last_selection = selection;
             self.events.push(EditorEvent::SelectionChanged(selection));
+            self.request_unfold();
         }
         if resets_blink && self.focused {
-            self.caret_on = true;
-            if let Some(id) = self.blink_timer {
-                cx.set_timer(id, BLINK, true);
-            }
+            self.restart_blink(cx);
         }
         cx.invalidate(self.bounds);
+    }
+
+    /// Shows the caret and lets it blink from now on, if it blinks at all.
+    fn restart_blink(&mut self, cx: &mut EventCx) {
+        self.caret_on = true;
+        match (self.blink, self.blink_timer) {
+            (Some(period), Some(id)) => cx.set_timer(id, period, true),
+            (Some(period), None) => self.blink_timer = Some(cx.start_timer(period, true)),
+            (None, Some(id)) => {
+                self.blink_timer = None;
+                cx.kill_timer(id);
+            }
+            (None, None) => {}
+        }
     }
 
     fn on_focus(&mut self, cx: &mut EventCx, focus: FocusEvent) -> EventResult {
         match focus {
             FocusEvent::Gained => {
                 self.focused = true;
-                self.caret_on = true;
-                if self.blink_enabled && self.blink_timer.is_none() {
-                    self.blink_timer = Some(cx.start_timer(BLINK, true));
-                }
+                self.restart_blink(cx);
             }
             FocusEvent::Lost => {
                 self.focused = false;
-                self.drag = None;
-                self.text_drag = None;
-                self.drop_caret = None;
-                self.stop_autoscroll(cx);
-                self.block_drag = None;
+                self.cancel_drags(cx);
                 if let Some(id) = self.blink_timer.take() {
                     cx.kill_timer(id);
                 }
@@ -165,11 +174,12 @@ impl EditorView {
         {
             return self.autoscroll_tick(env, state);
         }
-        // The blink timer runs exactly while the view is focused (`on_focus` starts and kills it).
+        // The blink timer runs only while the view is focused (`on_focus` starts and kills it).
         if self.blink_timer != Some(id) {
             return EventResult::ignored();
         }
-        self.caret_on = !self.caret_on;
+        // A caret that became steady keeps its timer until the next input.
+        self.caret_on = !self.caret_on || self.blink.is_none();
         EventResult::handled()
     }
 
@@ -207,6 +217,7 @@ impl EditorView {
 
     fn edited(&mut self) {
         self.goal_x = None;
+        self.line_end = None;
         self.events.push(EditorEvent::Edited);
         let intent = self.caret_intent();
         self.request_scroll(intent);
@@ -270,6 +281,7 @@ impl EditorView {
                     self.apply(tx, true);
                 }
                 let at = self.doc.borrow().primary_selection().head;
+                self.line_end = None;
                 self.composition = Some(Composition {
                     at,
                     text: text.clone(),
@@ -397,6 +409,7 @@ impl EditorView {
     /// re-aligns a table the caret left).
     pub(super) fn select(&mut self, selection: Selection) {
         let previous = self.doc.borrow().primary_selection();
+        self.line_end = None;
         {
             let mut doc = self.doc.borrow_mut();
             doc.set_selections(selection, &[]);
@@ -424,48 +437,101 @@ impl EditorView {
         self.request_scroll(intent);
     }
 
+    /// Content y of the bottom of the last block.
+    fn content_bottom(&self) -> f32 {
+        TOP_PAD + self.cache.borrow().heights.total() as f32
+    }
+
     /// The source offset at content x/y (the caret column `goal` and a probe line), clamped to
-    /// the document at both ends.
-    fn offset_at_content(&self, env: &Env<'_>, goal: f32, probe_y: f32) -> usize {
-        let total = TOP_PAD + self.cache.borrow().heights.total() as f32;
+    /// the shown text at both ends, and whether it is the end of the wrapped line there.
+    fn offset_at_content(&self, env: &Env<'_>, goal: f32, probe_y: f32) -> (usize, bool) {
         if probe_y < TOP_PAD {
-            return 0;
+            return (0, false);
         }
-        let end = self.doc.borrow().buffer().len();
-        if probe_y >= total {
-            return end;
+        let len = self.doc.borrow().buffer().len();
+        // A document that ends in a fold ends with the folded heading.
+        let end = self.fold_at(len).map_or(len, |fold| fold.start);
+        if probe_y >= self.content_bottom() {
+            return (end, false);
         }
         let (left, _) = self.column();
         let scroll = self.cache.borrow().scroll_y;
         let point = Point::new(left + goal, self.bounds.y + probe_y - scroll);
         // Only a point that rounds past the last block misses a layout.
-        self.hit_window(env, point).map_or(end, |hit| hit.offset)
+        self.hit_window(env, point)
+            .map_or((end, false), |hit| (hit.offset, hit.line_end))
+    }
+
+    /// Where Up and Down take the caret from `caret` (content coordinates): to the column `goal`
+    /// of the next visual line above or below, or to the end of the document there. The padding
+    /// of a block and a picture below its source answer with the nearest line, which can be the
+    /// caret's own: the probe moves on until it meets another one.
+    fn adjacent_line(&self, env: &Env<'_>, caret: Rect, goal: f32, down: bool) -> (usize, bool) {
+        // What is at `y`, and whether that is a line beyond the caret's.
+        let probe = |y: f32| {
+            let (offset, line_end) = self.offset_at_content(env, goal, y);
+            let beyond = self.content_rect(env, offset, line_end).is_none_or(|line| {
+                if down {
+                    line.y >= caret.bottom() - 1.0
+                } else {
+                    line.bottom() <= caret.y + 1.0
+                }
+            });
+            ((offset, line_end), beyond)
+        };
+        let (mut y, way) = if down {
+            (caret.bottom() + 1.0, 1.0)
+        } else {
+            (caret.y - 1.0, -1.0)
+        };
+        loop {
+            let (found, beyond) = probe(y);
+            if beyond || !(TOP_PAD..self.content_bottom()).contains(&y) {
+                return found;
+            }
+            // Further into a block the lines it answers with only get further away. So when its
+            // far edge still answers with the caret's line, all of it does.
+            let edge = self.block_edge(y, down);
+            let mut far = edge - way;
+            if probe(far).1 {
+                let mut near = y;
+                while (far - near).abs() > LINE_PROBE_STEP {
+                    let middle = f32::midpoint(near, far);
+                    if probe(middle).1 {
+                        far = middle;
+                    } else {
+                        near = middle;
+                    }
+                }
+                return probe(far).0;
+            }
+            y += way * ((edge + way - y) * way).max(LINE_PROBE_STEP);
+        }
     }
 
     /// Up/Down by one visual line, or by a page.
     fn move_vertical(&mut self, env: &Env<'_>, down: bool, page: bool, extend: bool) {
         self.settle(env);
+        if !page && self.caret_rect().is_none() {
+            // The heights around a caret that was scrolled away are estimates, and would take it
+            // to another line than the adjacent one. In view they are measured.
+            self.request_scroll(ScrollIntent::Visible);
+            self.settle(env);
+        }
         let Some(caret) = self.caret_content_rect(env) else {
             return;
         };
         let goal = *self.goal_x.get_or_insert(caret.x);
-        let line = caret.height.max(1.0);
-        let step = if page {
-            (self.bounds.height - line).max(line)
-        } else {
-            line
-        };
-        let probe_y = match (page, down) {
-            (true, true) => caret.y + step + line / 2.0,
-            (true, false) => caret.y - step + line / 2.0,
-            (false, true) => caret.bottom() + 1.0,
-            (false, false) => caret.y - 1.0,
-        };
-        if page {
+        let (target, line_end) = if page {
+            let line = caret.height.max(1.0);
+            let step = (self.bounds.height - line).max(line);
+            let travel = if down { step } else { -step };
             let cache = self.cache.get_mut();
-            cache.scroll_y = (cache.scroll_y + if down { step } else { -step }).max(0.0);
-        }
-        let target = self.offset_at_content(env, goal, probe_y);
+            cache.scroll_y = (cache.scroll_y + travel).max(0.0);
+            self.offset_at_content(env, goal, caret.y + travel + line / 2.0)
+        } else {
+            self.adjacent_line(env, caret, goal, down)
+        };
         let selection = {
             let current = self.doc.borrow().primary_selection();
             if extend {
@@ -475,10 +541,9 @@ impl EditorView {
             }
         };
         self.select(selection);
-        if !page {
-            let intent = self.caret_intent();
-            self.request_scroll(intent);
-        }
+        self.line_end = line_end.then_some(target);
+        let intent = self.caret_intent();
+        self.request_scroll(intent);
     }
 
     /// Home/End: the start/end of the visual line.
@@ -487,19 +552,32 @@ impl EditorView {
         let Some((_, layout)) = self.caret_layout(env) else {
             return;
         };
-        let (current, head) = {
+        let current = self.selection();
+        let (target, line_end) = {
             let doc = self.doc.borrow();
-            let current = doc.primary_selection();
-            (current, current.head)
+            let buffer = doc.buffer();
+            // At the end of a wrapped line the caret is on the line of the character before it.
+            let on_line = if self.line_end == Some(current.head) {
+                buffer.prev_grapheme_boundary(current.head)
+            } else {
+                current.head
+            };
+            let line = layout.line_range(on_line);
+            if end {
+                let next = layout.caret_rect(line.end);
+                let wraps = wrapped_line_end(buffer, layout.as_ref(), line.end, next).is_some();
+                (line.end, wraps)
+            } else {
+                (line.start, false)
+            }
         };
-        let line = layout.line_range(head);
-        let target = if end { line.end } else { line.start };
         let selection = if extend {
             current.with_head(target)
         } else {
             Selection::caret(target)
         };
         self.select(selection);
+        self.line_end = line_end.then_some(target);
         self.goal_x = None;
         let intent = self.caret_intent();
         self.request_scroll(intent);
@@ -528,11 +606,16 @@ impl EditorView {
                     ctx.ast,
                     Selection::new(ctx.selection.head, target),
                 );
-                if forward {
+                let tx = if forward {
                     typing::delete_forward(span)
                 } else {
                     typing::backspace(span)
-                }
+                };
+                // Undo restores the caret, not the span that stood in for a selection.
+                tx.map(|mut tx| {
+                    tx.selection_before = ctx.selection;
+                    tx
+                })
             } else if forward {
                 typing::delete_forward(ctx)
             } else {
@@ -609,8 +692,23 @@ impl EditorView {
                 }
                 EventResult::ignored()
             }
+            PointerEventKind::Cancel => {
+                self.cancel_drags(cx);
+                cx.release_pointer();
+                cx.invalidate(self.bounds);
+                EventResult::ignored()
+            }
             _ => EventResult::ignored(),
         }
+    }
+
+    /// Ends a drag of the selection, of the selected text or of a part of a block without effect.
+    fn cancel_drags(&mut self, cx: &mut EventCx) {
+        self.drag = None;
+        self.text_drag = None;
+        self.drop_caret = None;
+        self.stop_autoscroll(cx);
+        self.block_drag = None;
     }
 
     fn pointer_down(
@@ -635,7 +733,11 @@ impl EditorView {
             return EventResult::handled_with_focus();
         }
         if let Some(task) = hit.layout.task_box_at(hit.local) {
-            self.toggle_task_at(task.offset);
+            // A completed task moves to the end of its list: the second press of a double click
+            // would toggle the task that took its place.
+            if pointer.click_count <= 1 {
+                self.toggle_task_at(task.offset);
+            }
             return EventResult::handled_with_focus();
         }
         if pointer.position.x < left
@@ -687,7 +789,7 @@ impl EditorView {
                 }
             }
             2 => {
-                let word = movement::select_word(self.doc.borrow().buffer(), hit.offset);
+                let word = self.word_under(&hit);
                 (
                     Selection::from_range(word),
                     Drag {
@@ -708,10 +810,30 @@ impl EditorView {
             }
         };
         self.select(selection);
+        self.line_end = hit.line_end.then_some(hit.offset);
         self.goal_x = None;
         self.drag = Some(drag);
         cx.capture_pointer();
         EventResult::handled_with_focus()
+    }
+
+    /// The word (or run of blanks or punctuation) under `hit`. The far half of a character
+    /// answers with the offset behind it, where the next run starts.
+    fn word_under(&self, hit: &Hit) -> TextRange {
+        let doc = self.doc.borrow();
+        let buffer = doc.buffer();
+        let before = buffer.prev_grapheme_boundary(hit.offset);
+        let on_character_before = hit
+            .layout
+            .selection_rects(TextRange::new(before, hit.offset))
+            .iter()
+            .any(|rect| rect.contains(hit.local));
+        let at = if on_character_before {
+            before
+        } else {
+            hit.offset
+        };
+        movement::select_word(buffer, at)
     }
 
     /// Carries out what a block asked for in answer to a press on it.
@@ -856,20 +978,23 @@ impl EditorView {
     }
 
     /// Extends the selection drag `drag` to the pointer at `position` (window DIPs). The probe
-    /// stays inside the viewport, so a pointer beyond an edge selects line by line as the
-    /// auto-scroll moves the content under it.
+    /// stays inside the viewport, so a pointer beyond an edge selects what the auto-scroll
+    /// brings into view.
     fn extend_drag(&mut self, env: &Env<'_>, drag: Drag, position: Point) {
+        let right = (self.bounds.right() - 1.0).max(self.bounds.x);
         let bottom = (self.bounds.bottom() - 1.0).max(self.bounds.y);
-        let probe = Point::new(position.x, position.y.clamp(self.bounds.y, bottom));
+        let probe = Point::new(
+            position.x.clamp(self.bounds.x, right),
+            position.y.clamp(self.bounds.y, bottom),
+        );
         let Some(hit) = self.hit_window(env, probe) else {
             return;
         };
-        let unit = {
-            let doc = self.doc.borrow();
-            match drag.unit {
-                DragUnit::Char => TextRange::at(hit.offset),
-                DragUnit::Word => movement::select_word(doc.buffer(), hit.offset),
-                DragUnit::Paragraph => movement::select_paragraph(doc.buffer(), hit.offset),
+        let unit = match drag.unit {
+            DragUnit::Char => TextRange::at(hit.offset),
+            DragUnit::Word => self.word_under(&hit),
+            DragUnit::Paragraph => {
+                movement::select_paragraph(self.doc.borrow().buffer(), hit.offset)
             }
         };
         let selection = if unit.start < drag.anchor.start {
@@ -880,15 +1005,28 @@ impl EditorView {
         if selection != self.doc.borrow().primary_selection() {
             self.select(selection);
         }
+        self.line_end = hit.line_end.then_some(hit.offset);
     }
 
     // ----- edge auto-scroll -----------------------------------------------------------------
+
+    /// How fast a drag that holds the pointer at `position` scrolls the view sideways and down
+    /// (see [`autoscroll_speed`]). Only unwrapped text scrolls sideways.
+    fn drag_scroll_speed(&self, position: Point) -> Point {
+        let sideways = if self.is_unwrapped() {
+            autoscroll_speed(position.x, self.bounds.x, self.bounds.right())
+        } else {
+            0.0
+        };
+        let down = autoscroll_speed(position.y, self.bounds.y, self.bounds.bottom());
+        Point::new(sideways, down)
+    }
 
     /// Starts, steers or stops the auto-scroll timer of a running drag: it runs while the pointer
     /// is within [`autoscroll_speed`]'s edge zones (or beyond the edges) and records the
     /// pointer for the next tick.
     fn update_autoscroll(&mut self, cx: &mut EventCx, position: Point) {
-        if autoscroll_speed(position.y, self.bounds.y, self.bounds.bottom()) == 0.0 {
+        if self.drag_scroll_speed(position) == Point::ZERO {
             self.stop_autoscroll(cx);
             return;
         }
@@ -920,10 +1058,13 @@ impl EditorView {
             last_tick: now,
             ..state
         });
-        let speed = autoscroll_speed(state.pointer.y, self.bounds.y, self.bounds.bottom());
+        let speed = self.drag_scroll_speed(state.pointer);
+        let seconds = elapsed.as_secs_f32();
         self.settle(env);
+        let scroll_x = self.scroll_x.get() + speed.x * seconds;
+        self.scroll_x.set(scroll_x.clamp(0.0, self.max_scroll_x()));
         let cache = self.cache.get_mut();
-        cache.scroll_y = (cache.scroll_y + speed * elapsed.as_secs_f32()).max(0.0);
+        cache.scroll_y = (cache.scroll_y + speed.y * seconds).max(0.0);
         if let Some(drag) = self.drag {
             self.extend_drag(env, drag, state.pointer);
         } else {
@@ -1150,6 +1291,7 @@ impl EditorView {
             .touches(hit.offset)
         {
             self.select(Selection::caret(hit.offset));
+            self.line_end = hit.line_end.then_some(hit.offset);
             self.goal_x = None;
         }
         let (left, _) = self.column();
@@ -1196,20 +1338,13 @@ impl EditorView {
         if !self.bounds.contains(wheel.position) {
             return EventResult::ignored();
         }
+        let lines = 3.0 * self.config.line_px();
         if wheel.mods.ctrl() {
-            if wheel.delta.y != 0.0 {
-                let direction = if wheel.delta.y > 0.0 { 1 } else { -1 };
-                self.set_zoom_percent(step_zoom(self.config.zoom_percent, direction));
-                self.events
-                    .push(EditorEvent::ZoomChanged(self.config.zoom_percent));
-            }
+            let per_notch = if wheel.precise { lines } else { 1.0 };
+            self.wheel_zoom(wheel.delta.y / per_notch);
             return EventResult::handled();
         }
-        let notch = if wheel.precise {
-            1.0
-        } else {
-            3.0 * self.config.line_px()
-        };
+        let notch = if wheel.precise { 1.0 } else { lines };
         if self.is_unwrapped() && (wheel.mods.shift() || wheel.delta.x != 0.0) {
             let amount = if wheel.delta.x != 0.0 {
                 -wheel.delta.x
@@ -1224,6 +1359,26 @@ impl EditorView {
         let cache = self.cache.get_mut();
         cache.scroll_y = (cache.scroll_y - delta).max(0.0);
         EventResult::handled()
+    }
+
+    /// `Ctrl+wheel`: one zoom step per notch. High-resolution wheels and touchpad pinches send
+    /// fractions of a notch, which add up until they make a step.
+    fn wheel_zoom(&mut self, notches: f32) {
+        if notches * self.zoom_notches < 0.0 {
+            self.zoom_notches = 0.0;
+        }
+        self.zoom_notches += notches;
+        let steps = self.zoom_notches.trunc();
+        self.zoom_notches -= steps;
+        if steps == 0.0 {
+            return;
+        }
+        let mut percent = self.config.zoom_percent;
+        for _ in 0..steps.abs() as u32 {
+            percent = step_zoom(percent, steps as i32);
+        }
+        self.set_zoom_percent(percent);
+        self.events.push(EditorEvent::ZoomChanged(percent));
     }
 
     // ----- commands -------------------------------------------------------------------------

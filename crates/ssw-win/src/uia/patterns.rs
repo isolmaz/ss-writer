@@ -213,7 +213,8 @@ impl ElementProvider_Impl {
 impl IRangeValueProvider_Impl for ElementProvider_Impl {
     fn SetValue(&self, value: f64) -> windows::core::Result<()> {
         let range = self.range_value()?;
-        if value < range.min || value > range.max {
+        // Not a number is outside of every range.
+        if !(range.min..=range.max).contains(&value) {
             return Err(Error::from(E_INVALIDARG));
         }
         self.shared.act(self.id, AccessAction::SetRangeValue(value))

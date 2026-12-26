@@ -4,22 +4,25 @@
 
 mod editor_common;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use editor_common::{ADVANCE, Harness, LINE, TOP, close};
+use editor_common::{ADVANCE, Harness, LINE, TOP, VIEWPORT, close};
 use ssw_core::edit::Selection;
 use ssw_core::text::TextRange;
 use ssw_ui::access::Role;
 use ssw_ui::canvas::{DrawOp, SceneId};
 use ssw_ui::editor::block::HEADING_LINE_HEIGHT;
+use ssw_ui::editor::blocks_text;
 use ssw_ui::editor::object::{
     InlineObjectProvider, ObjectInfo, ObjectKind, ObjectRequest, ObjectState, ObjectVisual,
 };
-use ssw_ui::editor::{EditorEvent, LinkTarget};
-use ssw_ui::geometry::{Point, Size};
+use ssw_ui::editor::{EditorEvent, EditorStrings, LinkTarget};
+use ssw_ui::geometry::{Color, Point, Size};
 use ssw_ui::input::{
     Event, FocusEvent, ImeAttr, ImeAttrStyle, ImeEvent, Modifiers, PointerEventKind,
 };
+use ssw_ui::theme::{SystemColors, Theme};
 
 #[test]
 fn inline_markers_hide_until_the_caret_touches_the_element() {
@@ -165,6 +168,45 @@ fn the_caret_blinks_on_the_timer_and_stops_drawing_when_unfocused() {
 }
 
 #[test]
+fn the_caret_blinks_at_the_rate_the_system_has_or_not_at_all() {
+    use ssw_ui::widget::TimerRequest;
+
+    let mut h = Harness::new("abc\n");
+    let caret_color = h.theme.tokens.caret;
+    let shown = |h: &Harness| {
+        h.paint()
+            .ops()
+            .any(|op| matches!(op, DrawOp::FillRect { color, .. } if *color == caret_color))
+    };
+    let second = std::time::Duration::from_secs(1);
+    h.view.set_caret_blink(Some(second));
+    h.press(0x27);
+    let Some(TimerRequest::Set { id, interval, .. }) = h.requests.timers().last().copied() else {
+        panic!("no timer: {:?}", h.requests.timers());
+    };
+    assert_eq!(interval, second);
+
+    // The user turned blinking off: a last tick does not hide the caret, input stops the timer.
+    h.event(Event::Timer(id));
+    assert!(!shown(&h));
+    h.view.set_caret_blink(None);
+    h.event(Event::Timer(id));
+    assert!(shown(&h));
+    h.event(Event::Timer(id));
+    assert!(shown(&h));
+    h.press(0x27);
+    assert_eq!(h.requests.timers().last(), Some(&TimerRequest::Kill(id)));
+
+    // And on again.
+    h.view.set_caret_blink(Some(second));
+    h.press(0x27);
+    assert!(matches!(
+        h.requests.timers().last(),
+        Some(TimerRequest::Set { interval, .. }) if *interval == second
+    ));
+}
+
+#[test]
 fn selections_paint_in_the_active_and_inactive_colors() {
     let mut h = Harness::new("hello world\n");
     h.view.set_selection(Selection::new(0, 5));
@@ -207,6 +249,30 @@ fn multi_block_selections_paint_every_line() {
 }
 
 #[test]
+fn a_selection_taller_than_the_viewport_is_painted_only_where_it_shows() {
+    // One paragraph of 100 lines, all of it selected.
+    let text = "selected ".repeat(400);
+    let mut h = Harness::new(&text);
+    h.view
+        .set_selection(Selection::new(0, text.trim_end().len()));
+    let active = h.theme.tokens.selection_bg;
+    let rects: Vec<_> = h
+        .paint()
+        .recorded()
+        .iter()
+        .filter(|entry| matches!(&entry.op, DrawOp::FillRect { color, .. } if *color == active))
+        .filter_map(|entry| entry.bounds)
+        .collect();
+    assert!((5..=9).contains(&rects.len()), "{rects:?}");
+    assert!(
+        rects
+            .iter()
+            .all(|rect| rect.y < VIEWPORT.height && rect.bottom() > 0.0),
+        "{rects:?}"
+    );
+}
+
+#[test]
 fn clicks_map_through_hidden_markers_and_then_reveal_them() {
     let mut h = Harness::new("**ab**\n");
     h.set_caret(7);
@@ -229,6 +295,22 @@ fn double_and_triple_clicks_select_a_word_and_a_paragraph() {
     h.click(h.first_line_point(1), 1, Modifiers::NONE);
     h.click(h.first_line_point(6), 1, Modifiers::SHIFT);
     assert_eq!(h.selection(), Selection::new(1, 6), "shift+click extends");
+}
+
+#[test]
+fn a_double_click_on_the_far_half_of_the_last_letter_selects_the_word() {
+    let mut h = Harness::new("one two three\n");
+    // Three quarters into a letter: the caret position there is the one behind it.
+    let far_half =
+        |h: &Harness, column: f32| Point::new(h.left + (column + 0.75) * ADVANCE, TOP + LINE / 2.0);
+    let two = far_half(&h, 6.0);
+    h.pointer(PointerEventKind::Down, two, 2, Modifiers::NONE);
+    assert_eq!(h.selection(), Selection::new(4, 7), "two");
+    // Dragging on selects by words the same way.
+    let one = far_half(&h, 2.0);
+    h.pointer(PointerEventKind::Move, one, 0, Modifiers::NONE);
+    assert_eq!(h.selection(), Selection::new(7, 0), "one two");
+    h.pointer(PointerEventKind::Up, one, 0, Modifiers::NONE);
 }
 
 #[test]
@@ -468,6 +550,30 @@ fn inline_math_becomes_a_scene_at_the_placeholder() {
     assert_eq!(h.painted_texts(), ["a $x^2$ b"]);
 }
 
+/// Remembers the TeX source of every equation it is asked for.
+#[derive(Default)]
+struct RecordedMath(RefCell<Vec<String>>);
+
+impl InlineObjectProvider for RecordedMath {
+    fn object(&self, request: &ObjectRequest<'_>) -> ObjectState {
+        self.0.borrow_mut().push(request.source.to_owned());
+        ObjectState::Pending
+    }
+}
+
+#[test]
+fn an_equation_in_a_quote_is_drawn_without_the_quote_markers() {
+    let mut h = Harness::new("> a $x =\n> y$\n\nend\n");
+    blocks_text::register(h.view.registry_mut());
+    let math = Rc::new(RecordedMath::default());
+    h.view.set_object_provider(math.clone());
+    h.set_caret(h.text().len());
+    h.paint();
+    let mut sources = math.0.take();
+    sources.dedup();
+    assert_eq!(sources, ["x =\ny"]);
+}
+
 #[test]
 fn failed_and_pending_objects_show_their_source() {
     let mut h = Harness::new("$bad$ ![i](p.png)\n");
@@ -563,4 +669,98 @@ fn the_access_node_describes_a_document_with_text_pattern_data() {
             .expect("scroll pattern")
             .vertically_scrollable
     );
+}
+
+/// The Windows "Contrast Black" palette.
+fn contrast_black() -> Theme {
+    let hex = |text: &str| Color::from_hex(text).expect("a color");
+    Theme::high_contrast(SystemColors {
+        window: hex("#000000"),
+        window_text: hex("#FFFFFF"),
+        gray_text: hex("#3FF23F"),
+        highlight: hex("#1AEBFF"),
+        highlight_text: hex("#000000"),
+        button_face: hex("#202020"),
+        button_text: hex("#FFFFFF"),
+        hotlight: hex("#FFFF00"),
+    })
+}
+
+#[test]
+fn high_contrast_keeps_the_highlight_behind_an_unfocused_selection() {
+    // The selected text is drawn in the color that belongs to the system highlight, focused or
+    // not, so the fill behind it stays the highlight.
+    let mut h = Harness::new("hello world\n");
+    h.theme = contrast_black();
+    h.view.set_selection(Selection::new(0, 5));
+    h.event(Event::Focus(FocusEvent::Lost));
+    let highlight = h.theme.tokens.selection_bg;
+    assert!(
+        h.paint()
+            .ops()
+            .any(|op| matches!(op, DrawOp::FillRect { color, .. } if *color == highlight))
+    );
+}
+
+#[test]
+fn high_contrast_outlines_the_matches_that_are_not_current() {
+    let mut h = Harness::new("aa bb\n");
+    h.theme = contrast_black();
+    h.view
+        .set_search_highlights(vec![TextRange::new(0, 2), TextRange::new(3, 5)], Some(0));
+    let canvas = h.paint();
+    let current = h.theme.tokens.highlight.orange.background;
+    let fills = canvas
+        .ops()
+        .filter(|op| matches!(op, DrawOp::FillRoundedRect { color, .. } if *color == current))
+        .count();
+    assert_eq!(fills, 1, "only the current match is filled");
+    let text = h.theme.tokens.text;
+    let outlines = canvas
+        .ops()
+        .filter(|op| matches!(op, DrawOp::StrokeRoundedRect { color, .. } if *color == text))
+        .count();
+    assert_eq!(outlines, 1, "the other one is outlined");
+}
+
+#[test]
+fn high_contrast_labels_on_the_highlight_use_its_text_color() {
+    let mut h = Harness::new("# H\n\nbody\n");
+    h.theme = contrast_black();
+    h.view.set_folds(vec![TextRange::new(3, 9)], vec![0]);
+    let canvas = h.paint();
+    let tokens = h.theme.tokens;
+    let pill = EditorStrings::default().fold_pill;
+    for label in ["H1", pill.as_str()] {
+        let color = canvas.ops().find_map(|op| match op {
+            DrawOp::Text { text, color, .. } if text == label => Some(*color),
+            _ => None,
+        });
+        assert_eq!(color, Some(tokens.hover_text), "{label}");
+    }
+}
+
+#[test]
+fn hovering_a_footnote_reference_finds_the_text_of_its_note() {
+    let text = "a[^n] b[^x] c[^e]\n\n[^n]: The *note*\n    goes on.\n\n[^e]:\n";
+    let mut h = Harness::new(text);
+    h.set_caret(text.len());
+    h.arrange();
+    // A reference is displayed as its label, and one without a definition is text: `an b[^x] ce`.
+    let (rect, note) = h
+        .view
+        .footnote_at(h.first_line_point(1))
+        .expect("the reference");
+    assert_eq!(note, "The *note* goes on.");
+    assert!(close(rect.x, h.left + ADVANCE) && close(rect.width, ADVANCE));
+    for (column, what) in [
+        (2, "behind it"),
+        (3, "text"),
+        (6, "no definition"),
+        (10, "an empty definition"),
+    ] {
+        let point = h.first_line_point(column);
+        assert!(h.view.footnote_at(point).is_none(), "{what}");
+    }
+    assert!(h.view.footnote_at(Point::new(-1.0, 0.0)).is_none());
 }

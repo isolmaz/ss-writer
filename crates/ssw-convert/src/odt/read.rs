@@ -5,24 +5,26 @@
 //! highlight, monospace); the Markdown text itself is produced by the emitter shared with the
 //! `.doc` importer. Whatever Markdown cannot express is counted in the loss report.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::assets::picture_extension;
+use crate::assets::{is_unsafe_link, picture_extension};
 use crate::doc::md::{self, Align, Block, Ctx, Fmt, Inline};
 use crate::doc::sniff;
 use crate::import::{Asset, ImportError, ImportResult, LossKind, MAX_CELLS, MAX_COLUMNS};
 
 use super::package::{Package, PackageError};
-use super::slug::unique_slug;
+use super::slug::HeadingLinks;
 use super::styles::{ListKind, ParaInfo, ParaKind, Styles, TextProps};
 use super::xml::{self, Element, Node};
 
 const OLE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// Largest `table:number-*-repeated` count that is expanded.
 const MAX_REPEAT: usize = 64;
+/// Largest number of bytes of text that repeated cells and rows add to a document.
+const MAX_REPEATED_TEXT: usize = 16 << 20;
 /// Largest number of spaces a single `text:s` stands for.
 const MAX_SPACES: usize = 1000;
 const UNSUPPORTED_IMAGES: [&str; 5] = ["emf", "wmf", "svm", "pict", "eps"];
@@ -269,7 +271,33 @@ fn is_external(href: &str) -> bool {
     href.contains(':') || href.starts_with("../") || href.starts_with('/')
 }
 
-/// Text of an element the way a reader sees it: notes and comments excluded, whitespace
+/// A reference to a file outside the package as seen from the folder of the package: the content
+/// parts lie one level below it (ODF 1.2 part 3, 3.7).
+fn outside_package(href: &str) -> &str {
+    href.strip_prefix("../").unwrap_or(href)
+}
+
+/// The names a link to `heading` can have: its text and its bookmarks. A text box in it has
+/// paragraphs of its own.
+fn heading_names(heading: &Element) -> Vec<String> {
+    fn bookmarks(el: &Element, names: &mut Vec<String>) {
+        for child in el.elements() {
+            match child.name.as_str() {
+                "text:bookmark" | "text:bookmark-start" => {
+                    names.extend(child.attr("text:name").map(str::to_string));
+                }
+                "draw:text-box" => {}
+                _ => bookmarks(child, names),
+            }
+        }
+    }
+    let title = plain_text(heading);
+    let mut names: Vec<String> = Some(title).filter(|t| !t.is_empty()).into_iter().collect();
+    bookmarks(heading, &mut names);
+    names
+}
+
+/// Text of an element the way a reader sees it: notes, comments and frames excluded, whitespace
 /// normalized.
 fn plain_text(el: &Element) -> String {
     fn collect(el: &Element, out: &mut String) {
@@ -277,7 +305,7 @@ fn plain_text(el: &Element) -> String {
             match node {
                 Node::Text(t) => out.push_str(t),
                 Node::Element(e) => match e.name.as_str() {
-                    "text:note" | "office:annotation" | "text:ruby-text" => {}
+                    "text:note" | "office:annotation" | "text:ruby-text" | "draw:frame" => {}
                     "text:s" | "text:tab" | "text:line-break" => out.push(' '),
                     _ => collect(e, out),
                 },
@@ -306,14 +334,6 @@ fn code_text(inlines: &[Inline]) -> String {
         }
     }
     out.trim_end().to_string()
-}
-
-/// A trailing `#` would be read as the closing sequence of the ATX heading.
-fn escape_heading(text: String) -> String {
-    match text.strip_suffix('#') {
-        Some(rest) => format!("{rest}\\#"),
-        None => text,
-    }
 }
 
 /// The cells of a table with the alignment of each cell's text.
@@ -355,16 +375,6 @@ fn alt_text(frame: &Element) -> String {
         .map(plain_text)
         .find(|t| !t.is_empty())
         .unwrap_or_default()
-}
-
-/// Whether two lists that follow each other are meant to be separate lists in Markdown.
-/// Numbered lists always look alike; bullet and task lists only when they are the same kind,
-/// because a task list whose boxes differ is written as one list per box state.
-fn same_family(a: ListKind, b: ListKind) -> bool {
-    match (a, b) {
-        (ListKind::Number { .. }, ListKind::Number { .. }) => true,
-        _ => a == b,
-    }
 }
 
 /// What a paragraph turns into.
@@ -418,9 +428,9 @@ struct Converter<'a, 'p> {
     seen_content: bool,
     list_depth: usize,
     list_style: Option<String>,
-    /// (list style, level) → number of the last item.
+    /// (list style, level) → number of the next item.
     counters: HashMap<(String, usize), u32>,
-    /// Alternate bullet/number delimiters so that adjacent lists stay separate lists.
+    /// Alternate bullets so that adjacent lists stay separate lists.
     parity: bool,
     /// The kind of the last top-level list.
     prev_kind: Option<ListKind>,
@@ -431,9 +441,12 @@ struct Converter<'a, 'p> {
     image_count: usize,
     note_count: usize,
     notes: Vec<String>,
-    /// Bookmark names and heading texts → heading slug.
-    anchors: HashMap<String, String>,
+    /// Bookmarks and texts of all headings.
+    names: HashSet<String>,
+    links: HeadingLinks,
     cells_left: usize,
+    /// What is left of [`MAX_REPEATED_TEXT`].
+    repeats_left: usize,
     truncated: bool,
     /// Alignment of the first paragraph with text in the table cell being read.
     cell_align: Option<Align>,
@@ -461,16 +474,17 @@ impl<'a, 'p> Converter<'a, 'p> {
             image_count: 0,
             note_count: 0,
             notes: Vec::new(),
-            anchors: HashMap::new(),
+            names: HashSet::new(),
+            links: HeadingLinks::default(),
             cells_left: MAX_CELLS,
+            repeats_left: MAX_REPEATED_TEXT,
             truncated: false,
             cell_align: None,
         }
     }
 
     fn run(mut self, text: &Element) -> ImportResult {
-        let mut used = HashMap::new();
-        self.collect_anchors(text, &mut used);
+        self.collect_names(text);
         let mut blocks = Vec::new();
         self.blocks(text, &mut blocks);
         blocks.append(&mut self.pending);
@@ -495,60 +509,39 @@ impl<'a, 'p> Converter<'a, 'p> {
         }
         self.res
             .record_loss(LossKind::CorruptParts, usize::from(self.truncated), None);
-        self.res.markdown = markdown;
+        self.res.markdown = self.links.resolve(&markdown);
         self.res
     }
 
     // ---- anchors -----------------------------------------------------------------------------
 
-    /// Maps bookmark names inside headings and heading texts to the heading's anchor.
-    fn collect_anchors(&mut self, el: &Element, used: &mut HashMap<String, usize>) {
+    /// Collects the names of all headings that links can go to. Table cells hold no headings.
+    fn collect_names(&mut self, el: &Element) {
         for child in el.elements() {
             match child.name.as_str() {
-                "text:tracked-changes" | "table:table" | "draw:frame" | "draw:g" | "text:note" => {}
-                name => {
-                    let heading = name == "text:h"
-                        || (name == "text:p"
-                            && self
-                                .styles
-                                .paragraph(child.attr("text:style-name"))
-                                .heading
-                                .is_some());
-                    if heading {
-                        let title = plain_text(child);
-                        let slug = unique_slug(&title, used);
-                        if !title.is_empty() {
-                            self.anchors.entry(title).or_insert_with(|| slug.clone());
-                        }
-                        Self::bookmarks(child, &slug, &mut self.anchors);
-                    } else {
-                        self.collect_anchors(child, used);
+                "text:tracked-changes" | "table:table" | "text:note" => continue,
+                "text:h" => self.names.extend(heading_names(child)),
+                "text:p" => {
+                    let style = self.styles.paragraph(child.attr("text:style-name"));
+                    if style.heading.is_some() {
+                        self.names.extend(heading_names(child));
                     }
                 }
+                _ => {}
             }
+            self.collect_names(child);
         }
     }
 
-    fn bookmarks(el: &Element, slug: &str, anchors: &mut HashMap<String, String>) {
-        for child in el.elements() {
-            if matches!(child.name.as_str(), "text:bookmark" | "text:bookmark-start")
-                && let Some(name) = child.attr("text:name")
-            {
-                anchors
-                    .entry(name.to_string())
-                    .or_insert_with(|| slug.to_string());
-            }
-            Self::bookmarks(child, slug, anchors);
-        }
-    }
-
-    fn resolve_anchor(&self, name: &str) -> Option<String> {
+    /// The destination of a link to the heading `name`, which LibreOffice writes with the kind of
+    /// the target behind a `|`.
+    fn heading_link(&mut self, name: &str) -> Option<String> {
         let decoded = percent_decode(name);
         let key = decoded
             .rsplit_once('|')
             .map_or(decoded.as_str(), |(n, _)| n);
         let key = key.split_whitespace().collect::<Vec<_>>().join(" ");
-        self.anchors.get(&key).map(|slug| format!("#{slug}"))
+        self.names.contains(&key).then(|| self.links.link(&key))
     }
 
     // ---- nested contexts ---------------------------------------------------------------------
@@ -595,6 +588,7 @@ impl<'a, 'p> Converter<'a, 'p> {
                 "text:list" => self.list(child, out),
                 "table:table" => self.table(child, out),
                 "text:section" => self.section(child, out),
+                "text:numbered-paragraph" => self.blocks(child, out),
                 "text:tracked-changes" => {
                     let regions = child
                         .elements()
@@ -652,8 +646,8 @@ impl<'a, 'p> Converter<'a, 'p> {
             (Some(level), _) => Shape::Heading(level),
             (None, ParaKind::Code) => Shape::Code,
             (None, ParaKind::Quote) => Shape::Quote,
-            (None, ParaKind::Rule) => Shape::Rule,
-            (None, ParaKind::Normal) => Shape::Plain,
+            (None, ParaKind::Rule) if el.text().trim().is_empty() => Shape::Rule,
+            (None, ParaKind::Rule | ParaKind::Normal) => Shape::Plain,
         }
     }
 
@@ -747,11 +741,13 @@ impl<'a, 'p> Converter<'a, 'p> {
             Shape::Heading(level) => {
                 let text = md::render_inlines(&inlines, Ctx::Heading);
                 if !text.is_empty() {
-                    out.push(Block::Heading(level, escape_heading(text)));
+                    let text = md::escape_heading(&text);
+                    let text = self.links.heading(heading_names(el), &text);
+                    out.push(Block::Heading(level, text));
                 }
             }
             Shape::Quote => {
-                let text = md::render_inlines(&inlines, Ctx::Body);
+                let text = md::escape_block_starts(&md::render_inlines(&inlines, Ctx::Body));
                 if !text.is_empty() {
                     match out.last_mut() {
                         Some(Block::Quote(quote)) => {
@@ -785,9 +781,8 @@ impl<'a, 'p> Converter<'a, 'p> {
         let kind = self.styles.list_level(style.as_deref(), level + 1);
         if level == 0 {
             let adjacent = matches!(out.last(), Some(Block::Item { .. }));
-            self.parity = adjacent
-                && self.prev_kind.is_some_and(|prev| same_family(prev, kind))
-                && !self.parity;
+            // a task list whose boxes differ is written as one list per box state
+            self.parity = adjacent && self.prev_kind == Some(kind) && !self.parity;
             self.prev_kind = Some(kind);
         }
         let key = (style.clone().unwrap_or_default(), level);
@@ -797,7 +792,7 @@ impl<'a, 'p> Converter<'a, 'p> {
             let resume = list.attr("text:continue-numbering") == Some("true")
                 || list.attr("text:continue-list").is_some();
             if !(resume && self.counters.contains_key(&key)) {
-                self.counters.insert(key.clone(), start.saturating_sub(1));
+                self.counters.insert(key.clone(), start);
             }
         }
         self.list_depth = level + 1;
@@ -816,9 +811,7 @@ impl<'a, 'p> Converter<'a, 'p> {
         let alternate = level == 0 && self.parity;
         let bullet = if alternate { "*" } else { "-" };
         match (kind, number) {
-            (ListKind::Number { .. }, Some(n)) => {
-                (format!("{n}{}", if alternate { ')' } else { '.' }), "")
-            }
+            (ListKind::Number { .. }, Some(n)) => (format!("{n}."), ""),
             (ListKind::Task(checked), _) => {
                 (bullet.to_string(), if checked { "[x] " } else { "[ ] " })
             }
@@ -839,14 +832,10 @@ impl<'a, 'p> Converter<'a, 'p> {
                 let n = item
                     .attr("text:start-value")
                     .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or_else(|| {
-                        self.counters
-                            .get(key)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(1)
-                    });
-                self.counters.insert(key.clone(), n);
+                    .or_else(|| self.counters.get(key).copied())
+                    .unwrap_or(1)
+                    .min(md::MAX_NUMBER);
+                self.counters.insert(key.clone(), n + 1);
                 Some(n)
             }
             _ => None,
@@ -951,15 +940,26 @@ impl<'a, 'p> Converter<'a, 'p> {
             };
             let repeat = repeat_count(cell.attr("table:number-columns-repeated"))
                 .min(MAX_COLUMNS - cells.len());
+            let repeat = self.copies(repeat, text.len());
             cells.extend(std::iter::repeat_n(text, repeat));
             aligns.extend(std::iter::repeat_n(align, repeat));
         }
         let times = repeat_count(row.attr("table:number-rows-repeated"));
+        let times = self.copies(times, cells.iter().map(String::len).sum());
         self.cells_left = self
             .cells_left
             .saturating_sub(cells.len().saturating_mul(times).max(1));
         rows.cells.extend(std::iter::repeat_n(cells, times));
         rows.align.extend(std::iter::repeat_n(aligns, times));
+    }
+
+    /// How many of `times` copies of `bytes` bytes of text fit into [`MAX_REPEATED_TEXT`]; the
+    /// first one always does.
+    fn copies(&mut self, times: usize, bytes: usize) -> usize {
+        let copies = times.min(1 + self.repeats_left / bytes.max(1));
+        self.repeats_left -= (copies - 1) * bytes;
+        self.truncated |= copies < times;
+        copies
     }
 
     /// The text of a cell and the alignment of its first paragraph with text.
@@ -978,7 +978,18 @@ impl<'a, 'p> Converter<'a, 'p> {
 
     // ---- inline content ----------------------------------------------------------------------
 
-    fn inline_children(&mut self, el: &Element, fmt: Fmt, in_link: bool, out: &mut Vec<Inline>) {
+    fn inline_children(
+        &mut self,
+        el: &Element,
+        mut fmt: Fmt,
+        in_link: bool,
+        out: &mut Vec<Inline>,
+    ) {
+        // `~~~` is not a delimiter: text is either struck through or underlined.
+        if fmt.strike && fmt.underline {
+            fmt.underline = false;
+            self.res.record_loss(LossKind::Underline, 1, None);
+        }
         for node in &el.children {
             match node {
                 Node::Text(t) => self.text(t, fmt, out),
@@ -1046,7 +1057,11 @@ impl<'a, 'p> Converter<'a, 'p> {
                 }
             }
             name if name.starts_with("draw:") || name.starts_with("dr3d:") => self.drawing_shape(e),
-            name if name.starts_with("text:") => self.inline_children(e, fmt, in_link, out),
+            "text:script" => self.res.record_loss(LossKind::Fields, 1, None),
+            // the text of an extension element is a part of the paragraph (ODF 1.2 part 1, 22.1)
+            name if name.starts_with("text:") || name.starts_with("loext:") => {
+                self.inline_children(e, fmt, in_link, out);
+            }
             _ => {}
         }
     }
@@ -1081,12 +1096,12 @@ impl<'a, 'p> Converter<'a, 'p> {
         let target = if href.is_empty() {
             None
         } else if let Some(name) = href.strip_prefix('#') {
-            let resolved = self.resolve_anchor(name);
+            let resolved = self.heading_link(name);
             self.res
                 .record_loss(LossKind::Fields, usize::from(resolved.is_none()), None);
             resolved
         } else {
-            Some(href.to_string())
+            Some(outside_package(href).to_string()).filter(|url| !is_unsafe_link(url))
         };
         match target {
             Some(url) if !kids.is_empty() => out.push(Inline::Link { url, kids }),
@@ -1185,6 +1200,7 @@ impl<'a, 'p> Converter<'a, 'p> {
                 self.last_space = false;
             }
             None if is_external(href) => {
+                let href = outside_package(href);
                 out.push(Inline::Raw(md::image_markdown(&alt, href, width)));
                 self.last_space = false;
             }
@@ -1622,12 +1638,17 @@ mod tests {
         }
         assert!(contains_bytes(b"abcdef", b"cd"));
         assert!(!contains_bytes(b"ab", b"abc"));
-        assert_eq!(escape_heading("C#".into()), "C\\#");
-        assert_eq!(escape_heading("C".into()), "C");
         for href in ["http://x/y.png", "../x.png", "/abs.png"] {
             assert!(is_external(href), "{href}");
         }
         assert!(!is_external("Pictures/a.png"));
+        for (href, want) in [
+            ("../b.odt", "b.odt"),
+            ("../../b.odt", "../b.odt"),
+            ("b.odt", "b.odt"),
+        ] {
+            assert_eq!(outside_package(href), want);
+        }
     }
 
     #[test]
@@ -1762,19 +1783,6 @@ mod tests {
         );
         assert!(!apply(base, &props, true).underline);
         assert_eq!(apply(base, &TextProps::default(), false), base);
-        assert!(same_family(
-            ListKind::Number {
-                decimal: true,
-                start: 1
-            },
-            ListKind::Number {
-                decimal: false,
-                start: 9
-            }
-        ));
-        assert!(same_family(ListKind::Bullet, ListKind::Bullet));
-        assert!(!same_family(ListKind::Bullet, ListKind::Task(false)));
-        assert!(!same_family(ListKind::Task(false), ListKind::Task(true)));
     }
 
     #[test]
@@ -1973,7 +1981,7 @@ mod tests {
                 "rule",
                 r##"<style:style style:name="Horizontal_20_Line" style:family="paragraph"/><style:style style:name="PC" style:family="paragraph"><style:paragraph-properties fo:text-align="center"/></style:style>"##,
                 r##"<text:p></text:p><text:p text:style-name="Horizontal_20_Line"></text:p><text:p text:style-name="Horizontal_20_Line">x</text:p><text:p>y</text:p>"##,
-                "---\n\n---\n\ny\n",
+                "***\n\nx\n\ny\n",
                 &[],
             ),
             (
@@ -2176,7 +2184,7 @@ mod tests {
                 "item with only nested",
                 r##"<text:list-style style:name="LB"><text:list-level-style-bullet text:level="1" text:bullet-char="&#8226;"/><text:list-level-style-bullet text:level="2" text:bullet-char="&#9702;"/></text:list-style>"##,
                 r##"<text:list text:style-name="LB"><text:list-item><text:list text:style-name="LB"><text:list-item><text:p>deep</text:p></text:list-item></text:list></text:list-item></text:list>"##,
-                "    - deep\n",
+                "- deep\n",
                 &[],
             ),
             (
@@ -2204,7 +2212,7 @@ mod tests {
                 "nested lists without text at outer levels",
                 r##""##,
                 r##"<text:list><text:list-item><text:list><text:list-item><text:list><text:list-item><text:p>deep</text:p></text:list-item></text:list></text:list-item></text:list></text:list-item></text:list>"##,
-                "        - deep\n",
+                "- deep\n",
                 &[],
             ),
             (
@@ -2394,6 +2402,13 @@ mod tests {
                 &[(LossKind::Fields, 1)],
             ),
             (
+                "headings in text boxes",
+                r##""##,
+                r##"<text:h text:outline-level="1">T<draw:frame><draw:text-box><text:h text:outline-level="2"><text:bookmark text:name="in"/>T</text:h></draw:text-box></draw:frame></text:h><text:h text:outline-level="1"><text:bookmark text:name="last"/>T</text:h><text:p><text:a xlink:href="#T|outline">a</text:a> <text:a xlink:href="#in">b</text:a> <text:a xlink:href="#last">c</text:a></text:p>"##,
+                "# T\n\n## T\n\n# T\n\n[a](#t) [b](#t-1) [c](#t-2)\n",
+                &[(LossKind::TextBoxes, 1)],
+            ),
+            (
                 "empty heading anchors",
                 r##""##,
                 r##"<text:h text:outline-level="1"></text:h><text:p><text:a xlink:href="#x">y</text:a></text:p>"##,
@@ -2503,7 +2518,7 @@ mod tests {
             ("unnamed ext", r##"<text:p><draw:frame><draw:image xlink:href="Pictures/x.dat"/></draw:frame><draw:frame><draw:image xlink:href="Pictures/noext"/></draw:frame><draw:frame><draw:image xlink:href="Pictures/x.toolongext"/></draw:frame><draw:frame><draw:image xlink:href="Pictures/y.p-g"/></draw:frame></text:p>"##, &[("Pictures/x.dat", b"plain bytes"), ("Pictures/noext", b"plain bytes"), ("Pictures/x.toolongext", b"plain bytes"), ("Pictures/y.p-g", b"plain bytes")], "![](doc_assets/image-1.bin)![](doc_assets/image-2.bin)![](doc_assets/image-3.bin)![](doc_assets/image-4.bin)\n", &[], 4),
             ("listed and unlisted names", r##"<text:p><draw:frame><draw:image xlink:href="Pictures/x.exe"/></draw:frame><draw:frame><draw:image xlink:href="Pictures/y.PNG"/></draw:frame></text:p>"##, &[("Pictures/x.exe", b"plain bytes"), ("Pictures/y.PNG", b"plain bytes")], "![](doc_assets/image-1.bin)![](doc_assets/image-2.png)\n", &[], 2),
             ("emf", r##"<text:p><draw:frame svg:width="100pt"><draw:image xlink:href="Pictures/e.emf"/></draw:frame></text:p>"##, &[("Pictures/e.emf", b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00 EMF")], "![|133](doc_assets/image-1.emf)\n", &[(LossKind::UnsupportedImages, 1)], 1),
-            ("missing and external", r##"<text:p><draw:frame><draw:image xlink:href="Pictures/none.png"/></draw:frame> <draw:frame svg:width="50px"><draw:image xlink:href="http://e.com/x.png"/><svg:desc>ext</svg:desc></draw:frame> <draw:frame><draw:image xlink:href="../up/x.png"/></draw:frame> <draw:frame><draw:image xlink:href="/abs/x.png"/></draw:frame> <draw:frame><draw:image xlink:href=""/></draw:frame><draw:frame><draw:image xlink:href="Pictures/gone%20too.png"/></draw:frame></text:p>"##, &[], "![ext|50](http://e.com/x.png) ![](../up/x.png) ![](/abs/x.png)\n", &[(LossKind::CorruptParts, 3)], 0),
+            ("missing and external", r##"<text:p><draw:frame><draw:image xlink:href="Pictures/none.png"/></draw:frame> <draw:frame svg:width="50px"><draw:image xlink:href="http://e.com/x.png"/><svg:desc>ext</svg:desc></draw:frame> <draw:frame><draw:image xlink:href="../up/x.png"/></draw:frame> <draw:frame><draw:image xlink:href="/abs/x.png"/></draw:frame> <draw:frame><draw:image xlink:href=""/></draw:frame><draw:frame><draw:image xlink:href="Pictures/gone%20too.png"/></draw:frame></text:p>"##, &[], "![ext|50](http://e.com/x.png) ![](up/x.png) ![](/abs/x.png)\n", &[(LossKind::CorruptParts, 3)], 0),
             ("percent", r##"<text:p><draw:frame><draw:image xlink:href="Pictures/a%20b.png"/></draw:frame><draw:frame><draw:image xlink:href="Pictures/a%20b.png"/></draw:frame></text:p>"##, &[("Pictures/a b.png", b"\x89PNG\x0d\x0a\x1a\x0a1234")], "![](doc_assets/image-1.png)![](doc_assets/image-1.png)\n", &[], 1),
             ("binary", r##"<text:p><draw:frame><draw:image><office:binary-data>iVBO
  Rw0K</office:binary-data></draw:image></draw:frame><draw:frame><draw:image><office:binary-data>!!!notbase64</office:binary-data></draw:image></draw:frame><draw:frame><draw:image><office:binary-data>iVBO Rw0K</office:binary-data></draw:image></draw:frame></text:p>"##, &[], "![](doc_assets/image-1.png)![](doc_assets/image-2.png)\n", &[(LossKind::CorruptParts, 1)], 2),
@@ -2579,6 +2594,101 @@ mod tests {
         assert_eq!(
             convert("", body).markdown,
             "| a | a |\n| --- | --- |\n| r |  |\n| r |  |\n"
+        );
+    }
+
+    #[test]
+    fn repeated_text_stops_at_its_limit() {
+        // one MiB of text in 64 columns: the first copy and the 16 that fit
+        let text = "x".repeat(1 << 20);
+        let body = format!(
+            "<table:table><table:table-row><table:table-cell table:number-columns-repeated=\"64\"><text:p>{text}</text:p></table:table-cell></table:table-row></table:table>"
+        );
+        let result = convert("", &body);
+        let columns = MAX_REPEATED_TEXT / text.len() + 1;
+        assert_eq!(result.markdown.matches(&text).count(), columns);
+        assert_eq!(losses_of(&result), [(LossKind::CorruptParts, 1)]);
+    }
+
+    #[test]
+    fn text_in_wrappers_and_extension_elements_is_kept() {
+        check(&[
+            (
+                "numbered paragraph",
+                "",
+                "<text:numbered-paragraph text:level=\"1\"><text:p>x</text:p></text:numbered-paragraph>",
+                "x\n",
+                &[],
+            ),
+            (
+                "content control and script",
+                "",
+                "<text:p>a <loext:content-control loext:checkbox=\"true\"><text:span>b</text:span></loext:content-control> c<text:script script:language=\"js\">run()</text:script></text:p>",
+                "a b c\n",
+                &[(LossKind::Fields, 1)],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn struck_through_text_drops_its_underline() {
+        check(&[(
+            "both",
+            r#"<style:style style:name="B" style:family="text"><style:text-properties style:text-underline-style="solid" style:text-line-through-style="solid"/></style:style>"#,
+            r#"<text:p><text:span text:style-name="B">x</text:span></text:p>"#,
+            "~~x~~\n",
+            &[(LossKind::Underline, 1)],
+        )]);
+    }
+
+    #[test]
+    fn links_leave_the_package_and_never_run_script() {
+        check(&[(
+            "links",
+            "",
+            r#"<text:p><text:a xlink:href="../other.odt">o</text:a> <text:a xlink:href="java&#10;script:x()">s</text:a></text:p>"#,
+            "[o](other.odt) s\n",
+            &[],
+        )]);
+    }
+
+    #[test]
+    fn quoted_lines_start_no_block_of_their_own() {
+        check(&[(
+            "quote",
+            r#"<style:style style:name="Quotations" style:family="paragraph"/>"#,
+            r#"<text:p text:style-name="Quotations"># a<text:line-break/>1. b</text:p>"#,
+            "> \\# a\\\n> 1\\. b\n",
+            &[],
+        )]);
+    }
+
+    #[test]
+    fn list_numbers_are_those_of_the_document() {
+        let styles = r#"<text:list-style style:name="L0"><text:list-level-style-number text:level="1" style:num-format="1" text:start-value="0"/></text:list-style>"#;
+        let item = |attributes: &str, text: &str| {
+            format!("<text:list-item{attributes}><text:p>{text}</text:p></text:list-item>")
+        };
+        let body = format!(
+            r#"<text:list text:style-name="L0">{}{}{}{}</text:list>"#,
+            item("", "a"),
+            item("", "b"),
+            item(r#" text:start-value="7""#, "c"),
+            item(r#" text:start-value="4294967295""#, "d"),
+        );
+        // a number that does not follow the one before needs the other delimiter
+        assert_eq!(
+            convert(styles, &body).markdown,
+            "0. a\n1. b\n7) c\n999999999. d\n"
+        );
+    }
+
+    #[test]
+    fn the_width_of_an_image_does_not_end_its_cell() {
+        let body = r#"<table:table><table:table-row><table:table-cell><text:p><draw:frame svg:width="1in"><draw:image xlink:href="http://e.com/x.png"/></draw:frame></text:p></table:table-cell></table:table-row></table:table>"#;
+        assert_eq!(
+            convert("", body).markdown,
+            "| ![\\|96](http://e.com/x.png) |\n| --- |\n"
         );
     }
 

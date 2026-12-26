@@ -402,3 +402,45 @@ fn the_selection_toolbar_buttons_show_their_names() {
         }
     });
 }
+
+#[test]
+fn a_pointer_resting_on_a_footnote_reference_shows_the_note() {
+    with_rig("a.md", "one [^a] two\n\n[^a]: The *note*.\n", |rig| {
+        rig.layout();
+        let at = |offset: usize| {
+            let window = rig.window();
+            let view = window.view.borrow();
+            let editor = &view.active_tab().unwrap().editor;
+            let rect = editor.rect_at(offset).expect("a visible offset");
+            Point::new(rect.x + 2.0, rect.center().y)
+        };
+        let (word, reference) = (at(0), at(4));
+        assert_eq!(rig.hover(reference).as_deref(), Some("The *note*."));
+        assert_eq!(rig.hover(word), None);
+        // A drag that rests on the reference selects text and shows no note.
+        rig.pointer(PointerEventKind::Down, word);
+        assert_eq!(rig.hover(reference), None);
+    });
+}
+
+#[test]
+fn a_note_does_not_show_through_a_panel_over_the_editor() {
+    let text = format!("{}\n\n[^a]: Note.\n", "[^a] ".repeat(400));
+    with_rig("a.md", &text, |rig| {
+        rig.controller
+            .run_command(rig.window().id, CommandId::SearchFind);
+        rig.layout();
+        let covered = {
+            let window = rig.window();
+            let view = window.view.borrow();
+            let panel = view.overlays().find().panel();
+            let editor = &view.active_tab().unwrap().editor;
+            // The bottom edge of the bar holds none of its buttons.
+            (panel.x as usize..panel.right() as usize)
+                .map(|x| Point::new(x as f32, panel.bottom() - 1.0))
+                .find(|&at| editor.footnote_at(at).is_some())
+                .expect("a reference behind the find bar")
+        };
+        assert_eq!(rig.hover(covered), None);
+    });
+}

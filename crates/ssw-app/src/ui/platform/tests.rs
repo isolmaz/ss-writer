@@ -4,13 +4,16 @@
 //! is made by calling the pieces, never by `SendInput`.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ssw_core::edit::Selection;
+use ssw_core::settings::AttachmentLocation;
 use ssw_core::text::TextRange;
+use ssw_core::toc::Toc;
 use ssw_io::logging::{LogOptions, Logger};
 use ssw_io::net::{Http, HttpRequest, HttpResponse, NetError};
 use ssw_ui::access::{AccessAction, Role};
@@ -22,17 +25,22 @@ use ssw_ui::editor::object::{
 use ssw_ui::editor::spell::SpellProvider;
 use ssw_ui::geometry::{Color, Point, Rect, Size};
 use ssw_ui::input::{
-    Event, ImeEvent, Modifiers, PointerEvent, PointerEventKind, PointerType, TextInput, WheelEvent,
+    Event, ImeEvent, KeyEvent, Modifiers, PointerEvent, PointerEventKind, PointerType, TextInput,
+    WheelEvent, vk,
 };
 use ssw_ui::scroll_physics::Extent;
-use ssw_ui::services::MemoryClipboard;
+use ssw_ui::services::{MemoryClipboard, MessageBoxResult};
+use ssw_ui::shell::quick_open::QuickOpenMode;
+use ssw_ui::shell::sidebar::SidebarEvent;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
+use ssw_ui::widget::WidgetId;
 use ssw_ui::widgets::Control;
 use ssw_win::canvas::{CanvasAssets, ImageStore};
 use ssw_win::com::{ComGuard, WinError};
 use ssw_win::dmanip::{ScrollLayout, client_area_animation};
 use ssw_win::dragdrop::{
-    AllowedEffects, DragContent, DragEvent, DragKeys, DropHandler, DropKinds, Effect, OleGuard,
+    AllowedEffects, DragContent, DragEvent, DragKeys, DragLoop, DropHandler, DropKinds, Effect,
+    OleGuard,
 };
 use ssw_win::dwrite::DWriteEngine;
 use ssw_win::gfx::{DeviceStartup, Driver};
@@ -40,35 +48,49 @@ use ssw_win::menus::{MenuEntry, MenuItem, MenuModel, PopupHost, PopupRequest};
 use ssw_win::spell::SpellFactory;
 use ssw_win::taskbar::{Progress, TaskbarApi, TaskbarFactory};
 use ssw_win::tsf::TextStoreHost;
-use ssw_win::uia::ActionSink;
+use ssw_win::uia::{ActionSink, TextSource};
 use ssw_win::wic::{DecodedImage, Wic};
 use ssw_win::window::{
     WindowHandler, WindowHost, WindowInfo, WindowOptions, current_os_version, send_message,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject, SAFEARRAY};
+use windows::Win32::System::Ole::{
+    IDropSource, SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetUBound,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::{TBPF_NOPROGRESS, TBPF_NORMAL, TBPFLAG};
-use windows::Win32::UI::TextServices::{TF_ANCHOR_END, TF_ES_READ, TF_ES_SYNC};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DM_POINTERHITTEST, HMENU, WM_CHAR, WM_GETOBJECT, WM_PAINT, WM_POINTERDOWN, WM_SETTINGCHANGE,
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomationTextPattern, TextUnit_Word, TreeScope_Descendants,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_TextPatternId,
 };
-use windows::core::HSTRING;
+use windows::Win32::UI::Shell::{TBPF_NOPROGRESS, TBPF_NORMAL, TBPFLAG};
+use windows::Win32::UI::TextServices::{TF_ANCHOR_END, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DM_POINTERHITTEST, DispatchMessageW, HMENU, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    WM_CHAR, WM_GETOBJECT, WM_PAINT, WM_POINTERDOWN, WM_SETTINGCHANGE,
+};
+use windows::core::{BSTR, HSTRING, IUnknown};
 
 use super::{
-    Done, EditorTextHost, Entry, ObjectKey, ObjectProvider, Platform, WindowDrops, WindowsSpell,
-    diff, fit, scroll_layout,
+    Done, EditorText, EditorTextHost, Entry, ObjectKey, ObjectProvider, Platform, WindowDrops,
+    WindowsSpell, diff, fit, locked, scene_bytes, scroll_layout,
 };
 use crate::app::{AppCore, ShellHost, run};
 use crate::args::Args;
+use crate::documents::canonical_path;
 use crate::startup::ProcessEnv;
 use crate::ui::controller::Request;
 use crate::ui::host::{UiApp, UiOptions, UiServices};
-use crate::ui::scripted_services::ScriptedServices;
+use crate::ui::overlays::Overlays;
+use crate::ui::scripted_services::{Answer, DialogKind, ScriptedServices};
 use crate::ui::shell_view::ShellAction;
+use crate::workers::WindowId;
 
 // ----- the harness ----------------------------------------------------------------------------
 
@@ -220,11 +242,8 @@ fn bare(platform: &Platform) -> Rc<Platform> {
     Platform::new(Rc::clone(&platform.cell), Rc::clone(&platform.env))
 }
 
-fn text_host(platform: &Platform) -> EditorTextHost {
-    EditorTextHost {
-        cell: Rc::clone(&platform.cell),
-        env: Rc::clone(&platform.env),
-    }
+fn text_host(platform: &Platform) -> Rc<EditorTextHost> {
+    Rc::clone(&platform.text_host)
 }
 
 /// Lays the active editor out (what a paint does).
@@ -504,15 +523,15 @@ fn queued_accessibility_actions_run_on_the_next_turn_and_survive_a_busy_view() {
         assert_eq!(platform.editor_scroll(), Some(0.0));
         {
             let _busy = platform.cell.view.borrow_mut();
-            platform.apply_access_actions();
+            platform.answer_access();
         }
         assert_eq!(platform.editor_scroll(), Some(0.0), "the action is kept");
-        platform.apply_access_actions();
+        platform.answer_access();
         let end = platform.editor_scroll().unwrap();
         assert!(end > 100.0, "{end}");
         // Nothing is left to run.
         set_editor_scroll(platform, 0.0);
-        platform.apply_access_actions();
+        platform.answer_access();
         assert_eq!(platform.editor_scroll(), Some(0.0));
     });
 }
@@ -605,6 +624,277 @@ fn a_platform_that_is_not_attached_still_answers_what_needs_no_window() {
         assert!(loose.actions.perform(editor, action));
         loose.sync(&spare, true);
         assert!(platform.editor_scroll().unwrap() > 100.0);
+    });
+}
+
+// ----- the text for UI Automation -----------------------------------------------------------------------
+
+/// What the bridge was given for the editor on screen, once a client asked for the window.
+fn registered_text(app: &UiApp, platform: &Platform) -> Arc<EditorText> {
+    send_message(hwnd_of(app, platform), WM_GETOBJECT, 0, 0);
+    let text = platform.text.borrow().clone();
+    text.expect("the editor is registered")
+}
+
+/// Runs `client` on a thread of its own, like a screen reader, while this one serves the window
+/// as the loop of the application does.
+fn with_client<T: Send>(app: &UiApp, client: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let client = scope.spawn(client);
+        while !client.is_finished() {
+            let mut message = MSG::default();
+            // SAFETY: a standard message pump on the calling thread with a valid MSG buffer.
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            app.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.join().unwrap()
+    })
+}
+
+/// Asks until there is an answer: a machine under load can need longer than the time limit of
+/// one question, and what a client asks for happens in a later turn of the window.
+fn answered<T>(mut ask: impl FnMut() -> Option<T>) -> T {
+    std::iter::repeat_with(|| {
+        std::thread::sleep(Duration::from_millis(10));
+        ask()
+    })
+    .take(3000)
+    .flatten()
+    .next()
+    .expect("an answer")
+}
+
+/// The numbers of an array UI Automation returned; destroys the array.
+fn take_numbers(array: *mut SAFEARRAY) -> Vec<f64> {
+    // SAFETY: the caller owns the array, its elements are doubles and every index is inside it.
+    unsafe {
+        let numbers = (0..=SafeArrayGetUBound(array, 1).unwrap())
+            .map(|index| {
+                let mut number = 0.0_f64;
+                SafeArrayGetElement(array, &index, (&raw mut number).cast()).unwrap();
+                number
+            })
+            .collect();
+        SafeArrayDestroy(array).unwrap();
+        numbers
+    }
+}
+
+#[test]
+fn a_screen_reader_reads_selects_and_scrolls_the_document_from_its_own_thread() {
+    let text = format!(
+        "Some **bold** words.\n\n{}",
+        "One more line.\n\n".repeat(300)
+    );
+    with_app(&text, |app, platform, _| {
+        layout_now(platform);
+        let hwnd = hwnd_of(app, platform);
+        let word = text_host(platform)
+            .range_rect(7..11)
+            .expect("the word is on screen");
+        let scale = platform.cell.view.borrow().layout().scale();
+        let mut middle = POINT {
+            x: ((word.x + word.width / 2.0) * scale) as i32,
+            y: ((word.y + word.height / 2.0) * scale) as i32,
+        };
+        // SAFETY: a live window of this thread and a valid POINT.
+        unsafe { ClientToScreen(hwnd, &mut middle) }.unwrap();
+        let handle = hwnd.0 as isize;
+
+        with_client(app, || {
+            let _com = ComGuard::multi_threaded().unwrap();
+            // SAFETY: COM calls on live interfaces this thread owns; the arguments outlive them.
+            unsafe {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation8, None::<&IUnknown>, CLSCTX_INPROC_SERVER)
+                        .unwrap();
+                let is_document = automation
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_DocumentControlTypeId.0),
+                    )
+                    .unwrap();
+                let editor = answered(|| {
+                    automation
+                        .ElementFromHandle(HWND(handle as *mut c_void))
+                        .and_then(|window| window.FindFirst(TreeScope_Descendants, &is_document))
+                        .ok()
+                });
+                let pattern: IUIAutomationTextPattern =
+                    editor.GetCurrentPatternAs(UIA_TextPatternId).unwrap();
+                let selected = || {
+                    let ranges = pattern.GetSelection().unwrap();
+                    let range = ranges.GetElement(0).unwrap();
+                    range.GetText(-1).unwrap().to_string()
+                };
+                let visible = || {
+                    let ranges = pattern.GetVisibleRanges().unwrap();
+                    let range = ranges.GetElement(0).unwrap();
+                    range.GetText(-1).unwrap().to_string()
+                };
+
+                let whole = pattern.DocumentRange().unwrap();
+                assert_eq!(whole.GetText(-1).unwrap().to_string(), text);
+                assert_eq!(selected(), "", "a caret");
+                let top = visible();
+                assert!(top.starts_with("Some **bold** words.\n"), "{top:?}");
+                assert!(top.len() < text.len() / 2, "{top:?}");
+
+                // Where a word is, and which word is there.
+                let word = whole.FindText(&BSTR::from("bold"), false, false).unwrap();
+                let rect = answered(|| {
+                    let numbers = take_numbers(word.GetBoundingRectangles().unwrap());
+                    (!numbers.is_empty()).then_some(numbers)
+                });
+                assert_eq!(rect.len(), 4, "one rectangle: {rect:?}");
+                let (x, y) = (f64::from(middle.x), f64::from(middle.y));
+                assert!(rect[0] < x && x < rect[0] + rect[2], "{x} in {rect:?}");
+                assert!(rect[1] < y && y < rect[1] + rect[3], "{y} in {rect:?}");
+                let found = answered(|| pattern.RangeFromPoint(middle).ok());
+                found.ExpandToEnclosingUnit(TextUnit_Word).unwrap();
+                assert_eq!(found.GetText(-1).unwrap().to_string(), "bold");
+
+                word.Select().unwrap();
+                answered(|| (selected() == "bold").then_some(()));
+                // Reading on scrolls the text and leaves the selection alone.
+                let last = whole
+                    .FindText(&BSTR::from("One more line."), true, false)
+                    .unwrap();
+                last.ScrollIntoView(false).unwrap();
+                answered(|| (!visible().starts_with("Some")).then_some(()));
+                assert_eq!(selected(), "bold");
+            }
+        });
+        assert_eq!(text_host(platform).selection(), Selection::new(7, 11));
+        assert!(platform.editor_scroll().unwrap() > 100.0);
+    });
+}
+
+#[test]
+fn a_question_about_the_text_on_screen_is_answered_or_given_up_but_never_waits_for_ever() {
+    with_app("hello world\n", |app, platform, _| {
+        layout_now(platform);
+        let text = registered_text(app, platform);
+        let word = text_host(platform).range_rect(0..5).unwrap();
+        let middle = Point::new(word.x + word.width / 2.0, word.y + word.height / 2.0);
+
+        // The UI thread asks itself: answered at once.
+        assert_eq!(text.bounding_rects(0..5).len(), 1);
+        let offset = text.offset_from_point(middle).expect("a point on the word");
+        assert!((1..5).contains(&offset), "{offset}");
+        // In the middle of an event the view cannot be asked.
+        {
+            let _busy = platform.cell.view.borrow_mut();
+            assert!(text.bounding_rects(0..5).is_empty());
+            assert_eq!(text.offset_from_point(middle), None);
+        }
+        // The UI thread waits for the thread that asks it.
+        let rects = std::thread::scope(|scope| {
+            let client = scope.spawn(|| text.bounding_rects(0..5));
+            client.join().unwrap()
+        });
+        assert!(rects.is_empty(), "{rects:?}");
+        // What was given up is gone with the next turn.
+        app.pump();
+        assert!(locked(&platform.actions.items).is_empty());
+
+        // An editor that is not on screen (any more) has no geometry and is not changed.
+        let gone = EditorText {
+            editor: WidgetId::allocate(),
+            snapshot: Mutex::new(text.document()),
+            queue: Arc::clone(&platform.actions),
+        };
+        assert!(gone.bounding_rects(0..5).is_empty());
+        assert_eq!(gone.offset_from_point(middle), None);
+        gone.select(0..5);
+        gone.scroll_into_view(0..5, true);
+        platform.answer_access();
+        assert_eq!(text_host(platform).selection(), Selection::caret(0));
+
+        // The window goes while a client still holds the text: it can be read, nobody is asked.
+        platform.disconnect();
+        assert!(platform.text.borrow().is_none());
+        assert!(text.bounding_rects(0..5).is_empty());
+        assert_eq!(text.document().len(), 12);
+    });
+}
+
+#[test]
+fn text_that_assistive_technology_selects_or_scrolls_to_leaves_its_folded_section() {
+    let text = format!("# One\n\nhidden words\n\n# Two\n\n{}", long_document());
+    with_app(&text, |app, platform, _| {
+        layout_now(platform);
+        let text = registered_text(app, platform);
+        let fold = || {
+            let mut view = platform.cell.view.borrow_mut();
+            let tab = view.active_tab_mut().unwrap();
+            tab.folds.toggle(&mut tab.editor, 0);
+        };
+        let is_hidden = || {
+            let view = platform.cell.view.borrow();
+            view.active_tab().unwrap().editor.is_offset_hidden(10)
+        };
+        fold();
+        assert!(is_hidden());
+        text.select(7..13);
+        platform.answer_access();
+        assert!(!is_hidden());
+        assert_eq!(text_host(platform).selection(), Selection::new(7, 13));
+
+        text_host(platform).set_selection(Selection::caret(0));
+        fold();
+        assert!(is_hidden());
+        text.scroll_into_view(7..13, true);
+        platform.answer_access();
+        assert!(!is_hidden());
+        // A range of an older, longer text ends where the text ends now.
+        text.scroll_into_view(0..usize::MAX, false);
+        platform.answer_access();
+        layout_now(platform);
+        assert!(platform.editor_scroll().unwrap() > 100.0);
+        assert_eq!(text_host(platform).selection(), Selection::caret(0));
+    });
+}
+
+#[test]
+fn the_registered_text_follows_the_edits_and_the_editor_on_screen() {
+    with_app("first\n", |app, platform, _| {
+        let read = |text: &EditorText| {
+            let document = text.document();
+            document.slice(0..document.len()).into_owned()
+        };
+        let text = registered_text(app, platform);
+        assert_eq!(read(&text), "first\n");
+
+        // An edit gives the same object a new snapshot; the one a client reads stays whole.
+        let before = text.document();
+        assert!(text_host(platform).replace(0..0, "the "));
+        platform.publish_access();
+        assert_eq!(read(&text), "the first\n");
+        assert_eq!(before.len(), 6);
+        let registered = || platform.text.borrow().clone();
+        assert!(Arc::ptr_eq(&text, &registered().unwrap()));
+
+        // Another tab is another editor, and without a tab there is none.
+        platform.env.controller.new_untitled(&platform.cell);
+        platform.publish_access();
+        let other = registered().unwrap();
+        assert_ne!(other.editor, text.editor);
+        assert_eq!(read(&other), "");
+        {
+            let mut view = platform.cell.view.borrow_mut();
+            while let Some(key) = view.active_tab().map(|tab| tab.key) {
+                view.close_tab(key);
+            }
+        }
+        platform.publish_access();
+        assert!(registered().is_none());
     });
 }
 
@@ -892,12 +1182,28 @@ fn disconnecting_releases_what_is_not_in_use() {
         {
             let _scroll = platform.scroll.borrow_mut();
             let _taskbar = platform.taskbar.borrow_mut();
+            let _tsf = platform.tsf.borrow_mut();
             platform.disconnect();
         }
         assert!(platform.scroll_offset().is_some(), "the driver was in use");
+        assert!(platform.tsf.borrow().is_some(), "they were in use");
         platform.disconnect();
         assert_eq!(platform.scroll_offset(), None);
+        assert!(platform.tsf.borrow().is_none());
     });
+}
+
+#[test]
+fn nothing_holds_the_database_when_the_application_has_left() {
+    let mut store = std::rc::Weak::new();
+    with_app("hello\n", |app, platform, _| {
+        assert!(platform.drops.borrow().is_some());
+        assert!(platform.tsf.borrow().is_some());
+        store = Rc::downgrade(&app.controller().docs().env().store);
+    });
+    // SQLite writes its log back into the database and deletes it when the last connection
+    // closes, so one that stays open leaves the log on disk at every exit.
+    assert_eq!(store.strong_count(), 0);
 }
 
 // ----- the text store's view of the document ------------------------------------------------------------
@@ -994,6 +1300,25 @@ fn tsf_text(platform: &Platform) -> String {
     text.take()
 }
 
+/// Writes `text` at the start of the text through an edit session, as a text service does.
+fn tsf_write(platform: &Platform, text: &str) {
+    let slot = platform.tsf.borrow();
+    let services = slot.as_ref().expect("text services are running");
+    let context = services.context().clone();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let session = services
+        .edit_session(TF_ES_READWRITE | TF_ES_SYNC, move |ec| {
+            // SAFETY: plain calls on the live context of the window and the range it hands out;
+            // the text outlives the call.
+            unsafe {
+                let range = context.GetStart(ec).expect("the start of the text");
+                range.SetText(ec, 0, &units)
+            }
+        })
+        .expect("the edit session is requested");
+    assert!(session.is_ok(), "write session: {session:?}");
+}
+
 #[test]
 fn a_tab_switch_gives_text_services_the_text_of_the_new_document() {
     with_app("first\n", |_app, platform, _| {
@@ -1018,9 +1343,6 @@ fn a_synced_window_without_a_tab_or_with_a_busy_view_keeps_what_it_has() {
             source: "k".to_owned(),
             font_bits: 0,
             color: [0, 0, 0, 255],
-            max_width_bits: 0,
-            width: None,
-            height: None,
             base: None,
         };
         // A finished job is stored even when the view cannot be told.
@@ -1028,11 +1350,15 @@ fn a_synced_window_without_a_tab_or_with_a_busy_view_keeps_what_it_has() {
             .done
             .borrow_mut()
             .push(Done::Scene(key.clone(), None));
+        let entry_of = |key: &ObjectKey| provider.entries.borrow().get(key).map(|slot| slot.entry);
+        // Nor is anything dropped then, whatever the budget is: what is shown is not known.
+        let budget = provider.budget.replace(0);
         {
             let _busy = platform.cell.view.borrow_mut();
-            platform.apply_objects(&spare);
+            platform.sync(&spare, true);
         }
-        assert_eq!(provider.entries.borrow().get(&key), Some(&Entry::Failed));
+        provider.budget.set(budget);
+        assert_eq!(entry_of(&key), Some(Entry::Failed));
         // Pictures that cannot be decoded (here: no graphics on this window) fail.
         let picture = ObjectKey {
             source: "p".to_owned(),
@@ -1044,10 +1370,7 @@ fn a_synced_window_without_a_tab_or_with_a_busy_view_keeps_what_it_has() {
             .push(Done::Image(picture.clone(), Some(b"not an image".to_vec())));
         close_active_tab(platform);
         platform.sync(&spare, true);
-        assert_eq!(
-            provider.entries.borrow().get(&picture),
-            Some(&Entry::Failed)
-        );
+        assert_eq!(entry_of(&picture), Some(Entry::Failed));
     });
 }
 
@@ -1201,7 +1524,7 @@ fn the_spell_provider_suggests_ignores_and_adds_words_of_the_windows_checker() {
     let checker = factory.checker(&[]).unwrap();
     let direct = factory.checker(&[]).unwrap();
     let languages: Vec<String> = checker.languages().map(str::to_owned).collect();
-    let spell = WindowsSpell(checker);
+    let spell = WindowsSpell(RefCell::new(checker));
     // Declared last: the files are restored before the checkers are released.
     let _files = DictionaryFiles::protect(&languages);
 
@@ -1258,6 +1581,10 @@ fn the_dictionary_guard_puts_back_changed_and_removed_files_and_removes_new_ones
 // ----- dropping on the window --------------------------------------------------------------------------------------
 
 fn drop_carets(platform: &Platform) -> usize {
+    drop_caret_rects(platform).len()
+}
+
+fn drop_caret_rects(platform: &Platform) -> Vec<Rect> {
     let mut canvas = RecordingCanvas::new();
     platform
         .cell
@@ -1266,8 +1593,11 @@ fn drop_carets(platform: &Platform) -> usize {
         .paint(&mut canvas, &platform.env.text, false);
     canvas
         .ops()
-        .filter(|op| matches!(op, DrawOp::FillRect { rect, .. } if (rect.width - 2.0).abs() < 1e-3))
-        .count()
+        .filter_map(|op| match op {
+            DrawOp::FillRect { rect, .. } if (rect.width - 2.0).abs() < 1e-3 => Some(*rect),
+            _ => None,
+        })
+        .collect()
 }
 
 fn drops_of(platform: &Platform) -> WindowDrops {
@@ -1324,6 +1654,65 @@ fn dragged_text_shows_a_drop_caret_until_the_drag_leaves() {
         drops.drag_leave();
         let at = drops.point(&event);
         assert_eq!(at, Point::new(event.x as f32, event.y as f32));
+    });
+}
+
+#[test]
+fn the_drop_caret_is_under_the_pointer_at_any_scale() {
+    with_app("hello world\n", |_app, platform, _| {
+        for scale in [1.0, 2.0] {
+            let size = platform.cell.view.borrow().layout().size();
+            platform.cell.view.borrow_mut().resize(size, scale);
+            layout_now(platform);
+            let caret = text_host(platform).range_rect(6..6).unwrap();
+            let over = Point::new(caret.x + 1.0, caret.y + caret.height / 2.0);
+            let before = drop_caret_rects(platform);
+            let effect = drops_of(platform).drag_over(&drag_at(platform, over, true));
+            assert_eq!(effect, Effect::Copy);
+            let mut shown = drop_caret_rects(platform);
+            shown.retain(|rect| !before.contains(rect));
+            assert_eq!(shown.len(), 1, "at scale {scale}");
+            assert!((shown[0].x - caret.x).abs() < 2.0, "at scale {scale}");
+            drops_of(platform).drag_leave();
+        }
+    });
+}
+
+#[test]
+fn text_is_refused_where_the_document_is_not_in_view() {
+    with_app("hello world\n", |app, platform, _| {
+        layout_now(platform);
+        let drops = drops_of(platform);
+        let caret = text_host(platform).range_rect(6..6).unwrap();
+        let over = Point::new(caret.x + 1.0, caret.y + caret.height / 2.0);
+        let content = DragContent {
+            text: Some("lost ".to_owned()),
+            ..DragContent::default()
+        };
+        let base = drop_carets(platform);
+        let refuse = |at: Point, reason: &str| {
+            let event = drag_at(platform, at, true);
+            assert_eq!(drops.drag_over(&event), Effect::None, "{reason}");
+            assert_eq!(drops.dropped(&event, &content), Effect::None, "{reason}");
+            assert_eq!(doc_text(platform), "hello world\n", "{reason}");
+        };
+        refuse(Point::new(2.0, 2.0), "over the title bar");
+        assert_eq!(drop_carets(platform), base);
+
+        app.controller().open_history(platform.cell.id, None);
+        layout_now(platform);
+        refuse(over, "under the version history");
+        // Files are opened there as anywhere in the window.
+        let mut files = drag_at(platform, over, true);
+        files.kinds.files = true;
+        assert_eq!(drops.drag_over(&files), Effect::Copy);
+
+        app.controller().close_history(&platform.cell);
+        layout_now(platform);
+        let event = drag_at(platform, over, true);
+        assert_eq!(drops.drag_over(&event), Effect::Copy);
+        assert_eq!(drops.dropped(&event, &content), Effect::Copy);
+        assert_eq!(doc_text(platform), "hello lost world\n");
     });
 }
 
@@ -1390,6 +1779,602 @@ fn dropped_text_lands_under_the_pointer_and_dropped_files_open_in_tabs() {
         let view = platform.cell.view.borrow();
         let path = view.active_tab().unwrap().entry.path().unwrap();
         assert_eq!(path.file_name().unwrap(), "second.md");
+    });
+}
+
+/// A drag of `files` from Explorer at the DIP position `at` with `keys` held.
+fn drag_files<'a>(
+    platform: &Platform,
+    at: Point,
+    files: &'a [PathBuf],
+    keys: DragKeys,
+) -> DragEvent<'a> {
+    DragEvent {
+        keys,
+        kinds: DropKinds {
+            files: true,
+            ..DropKinds::default()
+        },
+        files,
+        ..drag_at(platform, at, false)
+    }
+}
+
+/// Shows a workspace beside the document `file`. Its rows: the folder `inbox`, then `a.md` and
+/// `p.png`.
+fn show_space(app: &UiApp, platform: &Platform, file: &Path) -> PathBuf {
+    let space = file.with_file_name("space");
+    std::fs::create_dir_all(space.join("inbox")).unwrap();
+    std::fs::write(space.join("a.md"), "# A\n").unwrap();
+    std::fs::write(space.join("p.png"), b"png").unwrap();
+    let space = canonical_path(&space);
+    app.controller().show_workspace(&platform.cell, &space);
+    layout_now(platform);
+    space
+}
+
+/// The key and the center of the sidebar row `index`.
+fn tree_row(platform: &Platform, index: usize) -> (u64, Point) {
+    let view = platform.cell.view.borrow();
+    let sidebar = view.sidebar().expect("a workspace is shown");
+    (
+        sidebar.row_key(index).expect("the row exists"),
+        sidebar.row_rect(index).center(),
+    )
+}
+
+/// A point that belongs to the text offset `offset` of the active document.
+fn text_point(platform: &Platform, offset: usize) -> Point {
+    let view = platform.cell.view.borrow();
+    let caret = view.active_tab().unwrap().editor.rect_at(offset).unwrap();
+    Point::new(caret.x + 1.0, caret.y + caret.height / 2.0)
+}
+
+fn files_content(files: &[PathBuf]) -> DragContent {
+    DragContent {
+        files: files.to_vec(),
+        ..DragContent::default()
+    }
+}
+
+#[test]
+fn files_dropped_on_the_tree_go_into_the_folder_by_the_rules_of_windows() {
+    with_app("hello\n", |app, platform, file| {
+        let space = show_space(app, platform, file);
+        let inbox = space.join("inbox");
+        let files = ["one.md", "two.md"].map(|name| file.with_file_name(name));
+        for file in &files {
+            std::fs::write(file, "x\n").unwrap();
+        }
+        let content = files_content(&files);
+        let drops = drops_of(platform);
+        let (_, folder) = tree_row(platform, 0);
+        let plain = DragKeys::default();
+        let shift = DragKeys {
+            shift: true,
+            ..plain
+        };
+        let ctrl = DragKeys {
+            ctrl: true,
+            ..plain
+        };
+        let alt = DragKeys { alt: true, ..plain };
+        // The files lie on the volume of the folder: they move unless a key asks for a copy.
+        for (keys, effect) in [
+            (plain, Effect::Move),
+            (shift, Effect::Move),
+            (ctrl, Effect::Copy),
+            (alt, Effect::None),
+        ] {
+            let event = drag_files(platform, folder, &files, keys);
+            assert_eq!(drops.drag_over(&event), effect, "{keys:?}");
+        }
+
+        // The drop queues the work. Explorer is told of a copy even for a move: it would delete
+        // the originals itself.
+        drain_requests(platform);
+        for (keys, copy) in [(shift, false), (ctrl, true)] {
+            let event = drag_files(platform, folder, &files, keys);
+            assert_eq!(drops.dropped(&event, &content), Effect::Copy);
+            assert_eq!(
+                drain_requests(platform),
+                [Request::FilesIntoFolder {
+                    window: platform.cell.id,
+                    folder: inbox.clone(),
+                    files: files.to_vec(),
+                    copy,
+                }]
+            );
+        }
+        let refused = drag_files(platform, folder, &files, alt);
+        assert_eq!(drops.dropped(&refused, &content), Effect::None);
+        assert!(drain_requests(platform).is_empty());
+
+        // The loop owner carries it out: a copy leaves the files, a move takes them away.
+        let event = drag_files(platform, folder, &files, ctrl);
+        assert_eq!(drops.dropped(&event, &content), Effect::Copy);
+        app.pump();
+        assert!(files.iter().all(|file| file.is_file()));
+        assert!(inbox.join("one.md").is_file() && inbox.join("two.md").is_file());
+        let event = drag_files(platform, folder, &files, plain);
+        assert_eq!(drops.dropped(&event, &content), Effect::Copy);
+        app.pump();
+        assert!(!files.iter().any(|file| file.exists()));
+        assert!(inbox.join("one (2).md").is_file() && inbox.join("two (2).md").is_file());
+        assert_eq!(
+            platform.cell.view.borrow().tabs().len(),
+            1,
+            "nothing opened"
+        );
+    });
+}
+
+#[test]
+fn a_tree_the_user_does_not_see_takes_no_files() {
+    with_app("hello\n", |app, platform, file| {
+        show_space(app, platform, file);
+        let files = [file.with_file_name("one.md")];
+        let content = files_content(&files);
+        let drops = drops_of(platform);
+        let (_, folder) = tree_row(platform, 0);
+        let event = drag_files(platform, folder, &files, DragKeys::default());
+        let opens = || {
+            assert_eq!(drops.drag_over(&event), Effect::Copy);
+            drain_requests(platform);
+            assert_eq!(drops.dropped(&event, &content), Effect::Copy);
+            assert_eq!(
+                drain_requests(platform),
+                [Request::OpenFiles(platform.cell.id, files.to_vec())]
+            );
+        };
+        // The folder search covers the tree.
+        platform
+            .cell
+            .view
+            .borrow_mut()
+            .overlays_mut()
+            .open_folder_search(None);
+        opens();
+        platform
+            .cell
+            .view
+            .borrow_mut()
+            .overlays_mut()
+            .close_folder_search();
+        assert_eq!(drops.drag_over(&event), Effect::Move);
+        // The sidebar is hidden.
+        platform.cell.view.borrow_mut().toggle_sidebar();
+        opens();
+        platform.cell.view.borrow_mut().toggle_sidebar();
+        // A busy view cannot tell where its tree is.
+        let _busy = platform.cell.view.borrow_mut();
+        assert_eq!(drops.drag_over(&event), Effect::Copy);
+    });
+}
+
+#[test]
+fn dropped_files_that_cannot_go_into_the_folder_are_named_in_one_box() {
+    with_app("hello\n", |app, platform, file| {
+        let space = show_space(app, platform, file);
+        let inbox = space.join("inbox");
+        let (gone, loose) = (
+            file.with_file_name("gone.md"),
+            file.with_file_name("loose.md"),
+        );
+        std::fs::write(&loose, "x\n").unwrap();
+        let services = ScriptedServices::new();
+        *app.controller().dialogs.borrow_mut() = services.dialogs();
+        services.answer(DialogKind::MessageBox, Answer::Button(MessageBoxResult::Ok));
+        let into = |window, folder: &Path, files: &[PathBuf]| {
+            app.controller().push(Request::FilesIntoFolder {
+                window,
+                folder: folder.to_path_buf(),
+                files: files.to_vec(),
+                copy: false,
+            });
+            app.pump();
+        };
+        // One of the three still arrives.
+        into(
+            platform.cell.id,
+            &inbox,
+            &[gone.clone(), inbox.clone(), loose.clone()],
+        );
+        assert!(inbox.join("loose.md").is_file());
+        // A folder and a window that are gone take nothing, and nobody is asked anything.
+        std::fs::write(&loose, "x\n").unwrap();
+        let files = [loose.clone()];
+        into(platform.cell.id, &space.join("nowhere"), &files);
+        into(WindowId(999), &inbox, &files);
+        app.controller().push(Request::LinkEntry(
+            WindowId(999),
+            loose.clone(),
+            Point::ZERO,
+        ));
+        app.pump();
+        assert!(loose.is_file());
+        let shown: Vec<String> = services
+            .dialog_log()
+            .into_iter()
+            .map(|dialog| dialog.message)
+            .collect();
+        assert_eq!(
+            shown,
+            [format!(
+                "2 items could not be copied or moved:\n\n\
+                 {}: The file could not be read or written.\n\
+                 {}: A folder cannot be moved or copied into itself.",
+                gone.display(),
+                inbox.display()
+            )]
+        );
+    });
+}
+
+#[test]
+fn an_entry_of_the_tree_dropped_in_the_text_is_linked_there_and_nowhere_else() {
+    with_app("hello world\n", |app, platform, file| {
+        show_space(app, platform, file);
+        let release = |row: usize, at: Point| {
+            let (source, _) = tree_row(platform, row);
+            app.controller().handle_action(
+                platform.cell.id,
+                ShellAction::Sidebar(SidebarEvent::DragReleased {
+                    source,
+                    at,
+                    copy: false,
+                }),
+            );
+            layout_now(platform);
+        };
+        let set_read_only = |read_only: bool| {
+            let mut view = platform.cell.view.borrow_mut();
+            view.active_editor_mut().unwrap().set_read_only(read_only);
+        };
+
+        // Not over the text, a folder, a document that cannot be changed, the version history.
+        release(1, Point::new(2.0, 2.0));
+        release(0, text_point(platform, 6));
+        set_read_only(true);
+        release(1, text_point(platform, 6));
+        set_read_only(false);
+        app.controller().open_history(platform.cell.id, None);
+        layout_now(platform);
+        release(1, text_point(platform, 6));
+        app.controller().close_history(&platform.cell);
+        layout_now(platform);
+        assert_eq!(doc_text(platform), "hello world\n");
+
+        // A file becomes a link, a picture an image.
+        release(1, text_point(platform, 6));
+        assert_eq!(doc_text(platform), "hello [a.md](space/a.md)world\n");
+        release(2, text_point(platform, 0));
+        assert_eq!(
+            doc_text(platform),
+            "![](space/p.png)hello [a.md](space/a.md)world\n"
+        );
+
+        // Plain text has no links.
+        let log = file.with_file_name("log.txt");
+        std::fs::write(&log, "plain\n").unwrap();
+        app.controller().open_file(&platform.cell, &log).unwrap();
+        layout_now(platform);
+        release(1, text_point(platform, 0));
+        assert_eq!(doc_text(platform), "plain\n");
+    });
+}
+
+#[test]
+fn a_picture_from_another_window_that_cannot_be_copied_is_told_and_not_linked() {
+    with_app("hello\n", |app, platform, file| {
+        // The picture lies outside of the document's folder, so the document gets a copy. A file
+        // is in the way of the folder for it.
+        let picture = file.with_file_name("p.png");
+        std::fs::write(&picture, red_picture()).unwrap();
+        let folder = file.with_file_name("elsewhere");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("assets"), "a file").unwrap();
+        let document = folder.join("doc.md");
+        std::fs::write(&document, "text\n").unwrap();
+        let controller = app.controller();
+        let mut settings = controller.settings().clone();
+        settings.attachments.location = AttachmentLocation::AssetsFolder;
+        controller.install_settings(settings, false);
+        controller.open_file(&platform.cell, &document).unwrap();
+        layout_now(platform);
+        let services = ScriptedServices::new();
+        *controller.dialogs.borrow_mut() = services.dialogs();
+        services.answer(DialogKind::MessageBox, Answer::Button(MessageBoxResult::Ok));
+
+        let at = text_point(platform, 0);
+        controller.push(Request::LinkEntry(platform.cell.id, picture, at));
+        app.pump();
+        assert_eq!(doc_text(platform), "text\n");
+        assert_eq!(services.dialog_log().len(), 1);
+    });
+}
+
+#[test]
+fn an_entry_dragged_out_of_the_window_is_offered_and_linked_when_it_comes_back() {
+    with_app("hello world\n", |app, platform, file| {
+        let space = show_space(app, platform, file);
+        let entry = space.join("a.md");
+        let (source, _) = tree_row(platform, 1);
+        let controller = app.controller();
+        let drops = drops_of(platform);
+        let event = drag_at(platform, text_point(platform, 6), false);
+        let offered = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&offered);
+        // The pointer comes back during the drag and the button goes up over the text.
+        controller.set_drag_out(Box::new(move |content| {
+            seen.borrow_mut().extend(content.files.clone());
+            Ok(drops.dropped(&event, content))
+        }));
+        controller.push(Request::Action(
+            platform.cell.id,
+            ShellAction::DragOut(source),
+        ));
+        app.pump();
+        assert_eq!(*offered.borrow(), std::slice::from_ref(&entry));
+        assert_eq!(doc_text(platform), "hello [a.md](space/a.md)world\n");
+        assert_eq!(platform.cell.view.borrow().tabs().len(), 1, "not opened");
+
+        // An entry nobody knows starts no drag; one that fails is logged and disturbs nobody.
+        controller.handle_action(platform.cell.id, ShellAction::DragOut(9_999));
+        assert_eq!(offered.borrow().len(), 1);
+        controller.set_drag_out(Box::new(|_| Err(WinError::Invalid("no pointer"))));
+        controller.handle_action(platform.cell.id, ShellAction::DragOut(source));
+        assert!(log_of(&controller.logger).contains("cannot drag a file: no pointer"));
+
+        // The drag is over: the same file from Explorer opens.
+        layout_now(platform);
+        drain_requests(platform);
+        let content = files_content(std::slice::from_ref(&entry));
+        assert_eq!(drops_of(platform).dropped(&event, &content), Effect::Copy);
+        assert_eq!(
+            drain_requests(platform),
+            [Request::OpenFiles(platform.cell.id, vec![entry])]
+        );
+    });
+}
+
+/// Stands in for the pointer: takes a drag that left the app over a window and drops it there.
+struct ComesBack {
+    drops: WindowDrops,
+    event: DragEvent<'static>,
+    /// What the window answered while the drag was over it, and to the drop.
+    answers: Rc<Cell<(Effect, Effect)>>,
+}
+
+impl DragLoop for ComesBack {
+    fn run(
+        &mut self,
+        data: &IDataObject,
+        _source: &IDropSource,
+        allowed: AllowedEffects,
+    ) -> Result<Effect, WinError> {
+        let only_copies = AllowedEffects {
+            copy: true,
+            ..AllowedEffects::default()
+        };
+        assert_eq!(allowed, only_copies, "no program may take the file away");
+        let content = DragContent::from_data_object(data);
+        let event = DragEvent {
+            allowed,
+            files: &content.files,
+            ..self.event
+        };
+        let over = self.drops.drag_over(&event);
+        let dropped = self.drops.dropped(&event, &content);
+        self.answers.set((over, dropped));
+        Ok(dropped)
+    }
+}
+
+/// The answers to a drop that does something and to one that does nothing (see [`ComesBack`]).
+const TAKEN: (Effect, Effect) = (Effect::Copy, Effect::Copy);
+const REFUSED: (Effect, Effect) = (Effect::None, Effect::None);
+
+/// The key and the center of the sidebar row `name` (a file without its extension).
+fn row_named(platform: &Platform, name: &str) -> (u64, Point) {
+    let rows = {
+        let view = platform.cell.view.borrow();
+        view.sidebar().expect("a workspace is shown").row_names()
+    };
+    let index = rows.iter().position(|row| row == name);
+    tree_row(platform, index.expect("the sidebar shows the entry"))
+}
+
+/// Agrees to the next question `services` is asked.
+fn say_yes(services: &ScriptedServices) {
+    let yes = Answer::Button(MessageBoxResult::Yes);
+    services.answer(DialogKind::MessageBox, yes);
+}
+
+/// Drags the sidebar entry `name` out of the window `from`, drops it at `at` in the window `to`
+/// and lets the loop owner carry it out. Returns the answers of `to` (see [`ComesBack`]).
+fn drag_around(
+    app: &UiApp,
+    from: &Platform,
+    name: &str,
+    to: &Platform,
+    at: Point,
+    keys: DragKeys,
+) -> (Effect, Effect) {
+    let (source, _) = row_named(from, name);
+    let answers = Rc::new(Cell::new(REFUSED));
+    let mut pointer = ComesBack {
+        drops: drops_of(to),
+        event: drag_files(to, at, &[], keys),
+        answers: Rc::clone(&answers),
+    };
+    let controller = app.controller();
+    controller.set_drag_out(Box::new(move |content| {
+        crate::ui::files::offer_copies(&mut pointer, content)
+    }));
+    controller.handle_action(from.cell.id, ShellAction::DragOut(source));
+    app.pump();
+    layout_now(from);
+    layout_now(to);
+    answers.get()
+}
+
+/// The names in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Opens `links.md`, which links to `a.md` beside it, in the workspace `space`.
+fn open_linking_note(app: &UiApp, platform: &Platform, space: &Path) {
+    let links = space.join("links.md");
+    std::fs::write(&links, "[a](a.md)\n").unwrap();
+    app.controller().open_file(&platform.cell, &links).unwrap();
+    layout_now(platform);
+}
+
+#[test]
+fn an_entry_that_comes_back_to_the_tree_is_dropped_as_if_it_had_stayed_inside() {
+    with_app("hello\n", |app, platform, file| {
+        let space = show_space(app, platform, file);
+        open_linking_note(app, platform, &space);
+        let services = ScriptedServices::new();
+        *app.controller().dialogs.borrow_mut() = services.dialogs();
+        let plain = DragKeys::default();
+        let ctrl = DragKeys {
+            ctrl: true,
+            ..plain
+        };
+        let drop_on = |name: &str, target: &str, keys: DragKeys| {
+            let (_, at) = row_named(platform, target);
+            drag_around(app, platform, name, platform, at, keys)
+        };
+
+        // The row of a file stands for the folder it is in, which is that of `a.md` too. A folder
+        // does not go into itself.
+        assert_eq!(drop_on("a", "p", plain), REFUSED);
+        assert_eq!(drop_on("inbox", "inbox", plain), REFUSED);
+        assert_eq!(drop_on("inbox", "inbox", ctrl), REFUSED);
+        assert_eq!(names_in(&space), ["a.md", "inbox", "links.md", "p.png"]);
+
+        // Ctrl copies, also into the folder the entry is in.
+        assert_eq!(drop_on("p", "a", ctrl), TAKEN);
+        assert_eq!(
+            names_in(&space),
+            ["a.md", "inbox", "links.md", "p (2).png", "p.png"]
+        );
+
+        // Without a key the entry moves, and the links to it follow.
+        say_yes(&services);
+        assert_eq!(drop_on("a", "inbox", plain), TAKEN);
+        assert_eq!(names_in(&space.join("inbox")), ["a.md"]);
+        assert_eq!(
+            names_in(&space),
+            ["inbox", "links.md", "p (2).png", "p.png"]
+        );
+        assert_eq!(doc_text(platform), "[a](inbox/a.md)\n");
+        assert_eq!(services.dialog_log().len(), 1);
+    });
+}
+
+#[test]
+fn an_entry_moves_between_the_trees_of_two_windows_and_its_links_follow() {
+    with_app("hello\n", |app, platform, file| {
+        let space = show_space(app, platform, file);
+        let inbox = space.join("inbox");
+        open_linking_note(app, platform, &space);
+        // The workspace of the other window is a folder of the first one's.
+        let cell = app
+            .controller()
+            .create_window(None, Size::new(900.0, 700.0), 1.0);
+        app.controller().new_untitled(&cell);
+        app.controller().show_workspace(&cell, &inbox);
+        app.pump();
+        let other = app.platform(cell.id).expect("the window has a platform");
+        layout_now(&other);
+        let services = ScriptedServices::new();
+        *app.controller().dialogs.borrow_mut() = services.dialogs();
+        let plain = DragKeys::default();
+
+        // Into the empty tree of the other window. Only the first window's workspace holds the
+        // entry and the note that links to it.
+        let sidebar = other.cell.view.borrow().layout().rects().sidebar;
+        let empty = sidebar.expect("the sidebar is shown").center();
+        say_yes(&services);
+        let answers = drag_around(app, platform, "a", &other, empty, plain);
+        assert_eq!(answers, TAKEN);
+        assert_eq!(names_in(&inbox), ["a.md"]);
+        assert_eq!(doc_text(platform), "[a](inbox/a.md)\n");
+
+        // The first window shows the folder the entry is in as well: nothing to do there.
+        let (_, folder) = row_named(platform, "inbox");
+        let answers = drag_around(app, &other, "a", platform, folder, plain);
+        assert_eq!(answers, REFUSED);
+        assert_eq!(names_in(&inbox), ["a.md"]);
+
+        // Back to the folder it came from. The first window's workspace holds both ends.
+        let (_, beside) = row_named(platform, "p");
+        say_yes(&services);
+        let answers = drag_around(app, &other, "a", platform, beside, plain);
+        assert_eq!(answers, TAKEN);
+        assert_eq!(names_in(&space), ["a.md", "inbox", "links.md", "p.png"]);
+        assert!(names_in(&inbox).is_empty());
+        assert_eq!(doc_text(platform), "[a](a.md)\n");
+        assert_eq!(services.dialog_log().len(), 2);
+    });
+}
+
+#[test]
+fn the_system_drag_needs_ole() {
+    // No `OleGuard` on this thread: `DoDragDrop` refuses at once, before any pointer is
+    // involved, so no drag starts.
+    let content = files_content(&[PathBuf::from(r"C:\a.md")]);
+    assert!(crate::ui::files::system_drag_out(&content).is_err());
+}
+
+#[test]
+fn dropped_folders_open_as_workspaces_and_the_files_with_them_in_tabs() {
+    with_app("hello\n", |app, platform, file| {
+        let [first, second, bundle, loose] =
+            ["one", "two", "note.textbundle", "loose.md"].map(|name| file.with_file_name(name));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        ssw_convert::textbundle::write_dir(&bundle, "# Bundle\n", &[]).unwrap();
+        std::fs::write(&loose, "loose\n").unwrap();
+        layout_now(platform);
+        // A window that is gone opens nothing, and no other one does it instead.
+        let gone = Request::OpenFiles(WindowId(9_999), vec![first.clone(), second.clone()]);
+        app.controller().push(gone);
+        app.pump();
+        assert_eq!(app.controller().windows().len(), 1);
+        assert!(platform.cell.tree.borrow().is_none());
+
+        let content = files_content(&[first.clone(), bundle, loose, second.clone()]);
+        let event = drag_at(platform, text_point(platform, 0), false);
+        assert_eq!(drops_of(platform).dropped(&event, &content), Effect::Copy);
+        app.pump();
+
+        let windows = app.controller().windows();
+        let roots: Vec<Option<PathBuf>> = windows
+            .iter()
+            .map(|cell| cell.tree.borrow().as_ref().and_then(|tree| tree.path(0)))
+            .collect();
+        assert_eq!(roots, [Some(first), Some(second)]);
+        let view = windows[0].view.borrow();
+        let names: Vec<String> = view
+            .tabs()
+            .iter()
+            .map(|tab| {
+                let path = tab.entry.path().unwrap();
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["notes.md", "note.textbundle", "loose.md"]);
     });
 }
 
@@ -1581,6 +2566,17 @@ fn objects_of_a_window_whose_jobs_were_cancelled_fail_at_once() {
         let provider = provider_of(platform);
         let state = provider.object(&request(ObjectKind::Math, "y^2", BLACK));
         assert_eq!(state, ObjectState::Failed);
+    });
+}
+
+#[test]
+fn a_picture_over_plain_http_is_not_loaded_before_the_user_asks_for_it() {
+    with_app("hello\n", |_app, platform, _| {
+        let picture = request(ObjectKind::Image, "http://example.com/pic.png", BLACK);
+        let provider = provider_of(platform);
+        assert_eq!(provider.object(&picture), ObjectState::Blocked);
+        let workers = Rc::clone(&platform.env.controller.core().borrow().workers);
+        assert_eq!(workers.pending(), 0, "nothing is on its way");
     });
 }
 
@@ -2018,4 +3014,428 @@ fn a_spare_window_hands_its_text_and_its_paints_to_its_handler() {
     spare.attach_graphics(devices).unwrap();
     send_message(spare.hwnd(), WM_PAINT, 0, 0);
     assert!(delivered.borrow().paints >= 1);
+}
+
+// ----- the keyboard elsewhere, one load per object, encoded paths, spell languages -----------------------
+
+#[test]
+fn a_composition_never_reaches_the_document_behind_the_find_bar_or_a_read_only_page() {
+    with_app("hello\n", |_app, platform, _| {
+        layout_now(platform);
+        let host = text_host(platform);
+        platform
+            .cell
+            .view
+            .borrow_mut()
+            .overlays_mut()
+            .open_find(false);
+        layout_now(platform);
+        assert_eq!(host.text(), "");
+        assert!(host.is_read_only());
+        assert!(!host.replace(0..0, "x"));
+        assert_eq!(doc_text(platform), "hello\n");
+    });
+    with_app("hello\n", |_app, platform, _| {
+        let host = text_host(platform);
+        assert!(!host.is_read_only());
+        platform
+            .cell
+            .view
+            .borrow_mut()
+            .active_editor_mut()
+            .unwrap()
+            .set_read_only(true);
+        assert!(host.is_read_only());
+    });
+}
+
+/// What the control that has the keyboard holds.
+fn focused_value(platform: &Platform) -> Option<String> {
+    let tree = platform.access_tree().expect("the view is free");
+    let node = tree.focused().expect("a control has the keyboard");
+    node.value.clone()
+}
+
+/// Opens an overlay with a text box and runs the turns that give the box the keyboard.
+fn open_overlay(app: &UiApp, platform: &Platform, open: impl FnOnce(&mut Overlays)) {
+    open(platform.cell.view.borrow_mut().overlays_mut());
+    layout_now(platform);
+    app.pump();
+}
+
+#[test]
+fn a_composition_in_the_find_bar_or_quick_open_writes_into_its_text_box() {
+    with_app("hello\n", |app, platform, _| {
+        let host = text_host(platform);
+        let compose = || {
+            assert!(!host.is_read_only());
+            assert_eq!(host.text(), "");
+            host.ime(ImeEvent::Start);
+            host.ime(ImeEvent::Update {
+                text: "ㅎ".to_owned(),
+                caret: 3,
+                attrs: Vec::new(),
+            });
+            host.ime(ImeEvent::Commit("한".to_owned()));
+            host.ime(ImeEvent::End);
+            assert_eq!(host.text(), "한");
+            assert_eq!(host.selection(), Selection::caret(3));
+            assert_eq!(focused_value(platform).as_deref(), Some("한"));
+        };
+        // Escape gives the keyboard back to the document, and text services with it.
+        let leave = || {
+            host.deliver(&Event::Key(KeyEvent::press(vk::ESCAPE, Modifiers::NONE)));
+            layout_now(platform);
+            app.pump();
+            assert_eq!(host.text(), "hello\n");
+        };
+        open_overlay(app, platform, |overlays| overlays.open_find(false));
+        compose();
+        leave();
+        open_overlay(app, platform, |overlays| {
+            let files = vec!["한글.md".to_owned()];
+            overlays.open_quick_open(QuickOpenMode::Files, files, Vec::new(), &Toc::default());
+        });
+        compose();
+        leave();
+    });
+}
+
+#[test]
+fn text_services_select_and_replace_what_they_wrote_in_a_text_box() {
+    with_app("hello\n", |app, platform, _| {
+        let host = text_host(platform);
+        open_overlay(app, platform, |overlays| overlays.open_find(false));
+        // The store and the box hold the same text after every step.
+        let assert_text = |text: &str| {
+            assert_eq!(host.text(), text);
+            assert_eq!(focused_value(platform).as_deref(), Some(text));
+        };
+        let commit = |text: &str| {
+            host.ime(ImeEvent::Start);
+            host.ime(ImeEvent::Commit(text.to_owned()));
+            host.ime(ImeEvent::End);
+        };
+        commit("abc déf");
+        assert_text("abc déf");
+        host.set_selection(Selection::new(4, 8));
+        assert_eq!(host.selection(), Selection::new(4, 8));
+        commit("x");
+        assert_text("abc x");
+        // Backwards, and from one selection to the next.
+        host.set_selection(Selection::new(5, 3));
+        commit("y");
+        assert_text("abcy");
+        host.set_selection(Selection::new(0, 2));
+        host.set_selection(Selection::new(1, 4));
+        commit("z");
+        assert_text("az");
+
+        // An edit keeps the caret where it is in the text.
+        assert!(host.replace(0..1, "one"));
+        assert_text("onez");
+        assert_eq!(host.selection(), Selection::caret(4));
+        commit("!");
+        assert_text("onez!");
+        // What is not in the text is refused.
+        assert!(!host.replace(3..99, "x"));
+        host.set_selection(Selection::caret(99));
+        assert_eq!(host.selection(), Selection::caret(5));
+        assert_text("onez!");
+        assert_eq!(doc_text(platform), "hello\n");
+
+        // The candidate window opens at the box, not at the caret of the document.
+        let tree = platform.access_tree().unwrap();
+        let bounds = tree.focused().unwrap().bounds;
+        assert_eq!(host.view_rect(), Some(bounds));
+        assert_eq!(host.range_rect(0..1), Some(bounds));
+        assert_eq!(host.composition_rect(0..1), Some(bounds));
+        assert_eq!(host.offset_at_point(Point::new(bounds.x, bounds.y)), None);
+    });
+}
+
+#[test]
+fn text_services_write_into_the_find_box_and_start_over_after_every_word() {
+    with_app("hello\n", |app, platform, _| {
+        app.pump();
+        assert_eq!(tsf_text(platform), "hello\n");
+        open_overlay(app, platform, |overlays| overlays.open_find(false));
+        assert_eq!(tsf_text(platform), "");
+        tsf_write(platform, "한글");
+        assert_eq!(focused_value(platform).as_deref(), Some("한글"));
+        assert_eq!(tsf_text(platform), "한글");
+        // The next turn makes the word a part of the box, and an empty line follows it.
+        app.pump();
+        assert_eq!(tsf_text(platform), "");
+        tsf_write(platform, "!");
+        assert_eq!(focused_value(platform).as_deref(), Some("한글!"));
+        assert_eq!(doc_text(platform), "hello\n");
+    });
+}
+
+#[test]
+fn objects_that_no_layout_shows_are_dropped_beyond_the_budget_and_the_shown_ones_stay() {
+    with_app("first\n\n$x^2$\n", |_app, platform, _| {
+        let spare = spare_window();
+        let images = ImageStore::new(Wic::new().unwrap());
+        spare.set_assets(CanvasAssets::new(images, DWriteEngine::new().unwrap()));
+        let provider = provider_of(platform);
+        layout_now(platform);
+        let asked_for = provider.entries.borrow().keys().next().cloned();
+        let shown = asked_for.expect("the layout asks for the formula");
+        let key = |kind: ObjectKind, source: &str| ObjectKey {
+            kind: kind as u8,
+            source: source.to_owned(),
+            font_bits: 0,
+            color: [0, 0, 0, 255],
+            base: None,
+        };
+        let finish = |done: Done| {
+            provider.done.borrow_mut().push(done);
+            platform.apply_objects(&spare);
+        };
+        let visual_of = |key: &ObjectKey| match provider.entries.borrow().get(key)?.entry {
+            Entry::Ready(loaded) => Some(loaded.visual),
+            Entry::Pending | Entry::Failed => None,
+        };
+        let scene = || {
+            let size = ssw_render::scene::Size::new(10.0, 10.0);
+            Some(ssw_render::scene::Scene::new(size))
+        };
+
+        // Within the budget everything stays.
+        let diagram = key(ObjectKind::Mermaid, "diagram");
+        let picture = key(ObjectKind::Image, "picture");
+        assert_eq!(visual_of(&shown), None, "still loading");
+        finish(Done::Scene(shown.clone(), scene()));
+        finish(Done::Scene(diagram.clone(), scene()));
+        finish(Done::Image(picture.clone(), Some(red_picture())));
+        provider.store(key(ObjectKind::Math, "loading"), Entry::Pending, 0);
+        let [shown_as, diagram_as, picture_as] =
+            [&shown, &diagram, &picture].map(|key| visual_of(key).expect("loaded"));
+
+        // One byte too much: the object that was not needed for the longest time goes. The
+        // formula is older, but it is on screen.
+        provider.budget.set(0);
+        let bytes = provider.excess();
+        provider.budget.set(bytes + "failed".len() - 1);
+        finish(Done::Scene(key(ObjectKind::Math, "failed"), None));
+        assert_eq!(visual_of(&diagram), None);
+        assert_eq!(visual_of(&picture), Some(picture_as));
+        assert_eq!(visual_of(&shown), Some(shown_as));
+
+        // No room at all: what is on screen and what is loading still stays.
+        provider.budget.set(0);
+        finish(Done::Scene(key(ObjectKind::Math, "failed too"), None));
+        assert_eq!(provider.entries.borrow().len(), 2);
+        assert_eq!(visual_of(&shown), Some(shown_as));
+        // The window let go of what was dropped.
+        let removed = |visual: ObjectVisual| {
+            spare.with_assets(|assets| match visual {
+                ObjectVisual::Image(id) => assets.images.remove(id),
+                ObjectVisual::Scene(id) => assets.remove_scene(id),
+            })
+        };
+        assert_eq!(removed(diagram_as), Some(false));
+        assert_eq!(removed(picture_as), Some(false));
+        assert_eq!(removed(shown_as), Some(true));
+    });
+}
+
+#[test]
+fn a_scene_takes_the_memory_of_everything_it_draws() {
+    use ssw_render::scene::{
+        Color, Fill, FillRule, FontRef, Glyph, Glyphs, Group, Image, ImageData, LineCap, LineJoin,
+        Paint, Path, PathVerb, Rect, SceneItem, Stroke,
+    };
+    let paint = Paint::Solid(Color::BLACK);
+    let mut path = Path::new();
+    path.move_to(0.0, 0.0);
+    path.line_to(9.0, 9.0);
+    let fill = SceneItem::Fill(Fill {
+        path: path.clone(),
+        rule: FillRule::NonZero,
+        paint: paint.clone(),
+    });
+    let stroke = SceneItem::Stroke(Stroke {
+        path,
+        paint: paint.clone(),
+        width: 1.0,
+        cap: LineCap::Butt,
+        join: LineJoin::Miter,
+        dash: None,
+        miter_limit: 4.0,
+    });
+    let glyph = Glyph {
+        id: 1,
+        x: 0.0,
+        y: 0.0,
+    };
+    let glyphs = SceneItem::Glyphs(Glyphs {
+        font: FontRef(0),
+        size: 16.0,
+        glyphs: vec![glyph; 3],
+        width: 27.0,
+        paint,
+    });
+    let picture = SceneItem::Image(Image {
+        data: Arc::new(ImageData::rgba8(10, 10, vec![0; 400])),
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+    });
+    let group = SceneItem::Group(Group::new(vec![glyphs, picture]));
+    assert_eq!(
+        scene_bytes(&[fill, stroke, group]),
+        5 * size_of::<SceneItem>() + 4 * size_of::<PathVerb>() + 3 * size_of::<Glyph>() + 400
+    );
+}
+
+#[test]
+fn one_load_of_an_object_serves_every_column_width() {
+    with_app("hello\n", |app, platform, _| {
+        let wide = request(ObjectKind::Mermaid, "graph TD\n  A-->B\n", BLACK);
+        let shown = ready(settled(app, platform, &wide));
+        let mut narrow = wide.clone();
+        narrow.max_width = 40.0;
+        // Ready at once: nothing is drawn or registered again.
+        let scaled = ready(provider_of(platform).object(&narrow));
+        assert_eq!(scaled.visual, shown.visual);
+        assert!(scaled.size.width <= 40.01 && shown.size.width > 40.01);
+    });
+}
+
+/// A PNG file of 2 × 2 pixels.
+fn red_picture() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
+#[test]
+fn a_percent_encoded_picture_path_names_the_file() {
+    with_app("hello\n", |app, platform, file| {
+        let folder = file.parent().unwrap();
+        std::fs::write(folder.join("my pic.png"), red_picture()).unwrap();
+        let picture = request(ObjectKind::Image, "my%20pic.png", BLACK);
+        ready(settled(app, platform, &picture));
+    });
+}
+
+#[test]
+fn a_picture_path_that_could_reach_another_computer_is_not_read() {
+    with_app("hello\n", |app, platform, file| {
+        let path = file.with_file_name("pic.png");
+        std::fs::write(&path, red_picture()).unwrap();
+        let path = path.to_string_lossy();
+        let picture = request(ObjectKind::Image, &path, BLACK);
+        ready(settled(app, platform, &picture));
+        // Windows opens the file by its device path too, but such a path can name a share.
+        let device = format!(r"\\.\{path}");
+        assert!(std::fs::read(&device).is_ok());
+        for source in [device.replace('\\', "%5C"), device] {
+            let picture = request(ObjectKind::Image, &source, BLACK);
+            assert_eq!(
+                settled(app, platform, &picture),
+                ObjectState::Failed,
+                "{source}"
+            );
+        }
+    });
+}
+
+/// Runs turns of the loop until `condition` holds for what the window paints.
+#[track_caller]
+fn until_painted(app: &UiApp, platform: &Platform, condition: impl Fn(&RecordingCanvas) -> bool) {
+    let hwnd = hwnd_of(app, platform);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        app.pump();
+        send_message(hwnd, WM_PAINT, 0, 0);
+        let mut canvas = RecordingCanvas::new();
+        platform
+            .cell
+            .view
+            .borrow_mut()
+            .paint(&mut canvas, &platform.env.text, false);
+        if condition(&canvas) {
+            return;
+        }
+        let texts = canvas.texts();
+        assert!(Instant::now() < deadline, "painted {texts:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether `canvas` shows the chip of `report.pdf` with the icon of its type.
+fn shows_report(canvas: &RecordingCanvas) -> bool {
+    let texts = canvas.texts();
+    texts.contains(&"report.pdf")
+        && texts.contains(&"PDF")
+        && canvas.ops().any(|op| matches!(op, DrawOp::Image { .. }))
+}
+
+const REPORT_LINK: &str = "text\n\n[The report](report.pdf)\n";
+
+#[test]
+fn a_link_to_a_file_is_a_chip_from_when_the_file_is_there_until_it_goes() {
+    with_app(REPORT_LINK, |app, platform, file| {
+        let is_link = |canvas: &RecordingCanvas| canvas.texts().contains(&"The report");
+        until_painted(app, platform, is_link);
+        let report = file.with_file_name("report.pdf");
+        std::fs::write(&report, b"%PDF").unwrap();
+        until_painted(app, platform, shows_report);
+        std::fs::remove_file(&report).unwrap();
+        until_painted(app, platform, is_link);
+    });
+}
+
+#[test]
+fn a_link_names_a_file_next_to_the_document_wherever_it_is_saved() {
+    with_app(REPORT_LINK, |app, platform, file| {
+        layout_now(platform);
+        app.pump();
+        let folder = file.with_file_name("elsewhere");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("report.pdf"), b"%PDF").unwrap();
+        let entry = Rc::clone(&platform.cell.view.borrow().active_tab().unwrap().entry);
+        let docs = platform.env.controller.docs();
+        docs.save_as(&entry, &folder.join("notes.md")).unwrap();
+        until_painted(app, platform, shows_report);
+    });
+}
+
+#[test]
+fn changed_spell_languages_apply_to_the_open_window() {
+    with_app("hello\n", |app, platform, _| {
+        let controller = &platform.env.controller;
+        let mut settings = controller.settings().clone();
+        settings.editor.spell_languages = vec!["en-US".to_owned()];
+        controller.install_settings(settings, false);
+        app.pump();
+        let spelling = platform.spelling.borrow();
+        let spelling = spelling.as_ref().expect("Windows checks English");
+        assert_eq!(spelling.languages, ["en-US"]);
+    });
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn spelling_is_still_checked_when_there_is_no_checker_for_the_new_languages() {
+    with_app("hello\n", |_app, platform, _| {
+        let controller = &platform.env.controller;
+        let mut settings = controller.settings().clone();
+        settings.editor.spell_languages = vec!["en-US".to_owned()];
+        controller.install_settings(settings, false);
+        ssw_win::fault::arm(0);
+        platform.apply_spell_languages();
+        let refused = ssw_win::fault::tripped();
+        ssw_win::fault::disarm();
+        assert!(refused);
+
+        let spelling = platform.spelling.borrow();
+        let spelling = spelling.as_ref().expect("Windows checks English");
+        assert_eq!(spelling.languages, ["en-US"], "not tried again every turn");
+        assert_eq!(spelling.provider.check("wrrrong").len(), 1);
+    });
 }

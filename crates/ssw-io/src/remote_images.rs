@@ -18,6 +18,7 @@ use rusqlite::params;
 use thiserror::Error;
 
 use crate::net::{Accept, FetchOptions, Http, NetError, Scheme, Url, fetch};
+use crate::save::temp_path;
 use crate::store::{Store, StoreError, UnixSeconds, query_optional, query_rows};
 
 /// Largest image downloaded.
@@ -197,11 +198,13 @@ impl RemoteImages {
         let parsed = Url::parse(url)?;
         let key = key_of_url(&parsed);
         std::fs::create_dir_all(&self.dir).map_err(io_error(&self.dir))?;
-        let temp = self.dir.join(format!("{key}.tmp"));
         let target = self.dir.join(&key);
-        std::fs::write(&temp, &image.bytes).map_err(io_error(&temp))?;
-        if let Err(source) = std::fs::rename(&temp, &target) {
-            // Best effort: the rename error is the one worth reporting.
+        // A name of its own: two documents can load the same image at the same time.
+        let temp = temp_path(&target);
+        let stored =
+            std::fs::write(&temp, &image.bytes).and_then(|()| std::fs::rename(&temp, &target));
+        if let Err(source) = stored {
+            // Best effort: the error above is the one worth reporting.
             let _ = std::fs::remove_file(&temp);
             return Err(ImageError::Io {
                 path: target,

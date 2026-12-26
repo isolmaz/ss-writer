@@ -520,6 +520,11 @@ fn tables_html_and_callouts_resync_after_edits_next_to_them() {
     let dashes = at(&text, "|---|---|");
     edit(&mut parser, &mut text, dashes..dashes + 9, "|-|");
     edit(&mut parser, &mut text, dashes..dashes + 3, "|---|---|");
+    // A backslash before a pipe joins two cells, and a second one keeps them joined.
+    let pipe = at(&text, "| 2 |");
+    edit(&mut parser, &mut text, pipe..pipe, "\\");
+    edit(&mut parser, &mut text, pipe..pipe, "\\");
+    edit(&mut parser, &mut text, pipe..pipe + 2, "");
     // Break the callout tag and repair it.
     let tag = at(&text, "[!NOTE]");
     edit(&mut parser, &mut text, tag + 1..tag + 2, "");
@@ -638,6 +643,18 @@ fn a_definition_in_the_window_beats_a_later_one_for_references_in_the_window() {
         .link("late")
         .map(|def| def.dest.as_str());
     assert_eq!(dest, Some("/one"));
+}
+
+#[test]
+fn references_with_the_longest_labels_resolve_to_definitions_outside_the_window() {
+    // 999 bytes, the most a label can have; the second label grows when it is case-folded.
+    for label in ["a".repeat(999), "ŉ".repeat(499)] {
+        let mut text = format!("[{label}]: /u 'T'\n\nsee [{label}]\n\nend\n");
+        let mut parser = parser_for(&text);
+        let at_see = at(&text, "see");
+        edit(&mut parser, &mut text, at_see..at_see, "x");
+        assert!(parser.document().definitions.link(&label).is_some());
+    }
 }
 
 #[test]

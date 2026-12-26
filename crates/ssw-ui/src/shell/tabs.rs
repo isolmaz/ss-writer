@@ -104,8 +104,8 @@ pub enum TabsEvent {
     NewTab,
     /// A drag moved the tab to another position.
     Reordered { key: u64, from: usize, to: usize },
-    /// A drag moved the tab far enough off the strip to become its own window; `at` is the pointer
-    /// position in window coordinates.
+    /// A drag released the tab off the strip: it moves to the window whose tab row is there, or to
+    /// one of its own. `at` is the pointer position in window coordinates.
     TornOut { key: u64, at: Point },
     /// Right click, Apps key or Shift+F10: show the context menu at `at`.
     ContextMenu { key: u64, at: Point, menu: TabMenu },
@@ -196,6 +196,13 @@ impl DocumentTabs {
         self.strip.remove_tab(index);
         self.meta.retain(|meta| meta.key != key);
         true
+    }
+
+    /// Moves the tab with `key` to position `index` (the last one at most) without an event.
+    pub fn move_to(&mut self, key: u64, index: usize) {
+        if let Some(from) = self.index_of(key) {
+            self.strip.move_tab(from, index.min(self.len() - 1));
+        }
     }
 
     /// Makes the tab with `key` active without an event.
@@ -338,6 +345,12 @@ impl DocumentTabs {
         Some(boundary.min(self.strip.len()))
     }
 
+    /// The tab or the new-tab button under `point` and its name, the text of its tooltip.
+    #[must_use]
+    pub fn tooltip_at(&self, point: Point) -> Option<(Rect, &str)> {
+        self.strip.tooltip_at(point)
+    }
+
     /// The events since the last call, oldest first.
     pub fn take_events(&mut self) -> Vec<TabsEvent> {
         std::mem::take(&mut self.events)
@@ -449,6 +462,20 @@ mod tests {
             new_tab: "New tab".into(),
             unsaved: "Unsaved changes".into(),
         }
+    }
+
+    #[test]
+    fn a_tab_is_put_at_a_position_without_an_event_and_stays_active() {
+        let (_, mut tabs) = setup();
+        tabs.set_active_key(30);
+        tabs.move_to(30, 1);
+        assert_eq!(tabs.keys(), [10, 30, 20]);
+        assert_eq!(tabs.active_key(), Some(30));
+        tabs.move_to(10, 99);
+        assert_eq!(tabs.keys(), [30, 20, 10], "the last position at most");
+        tabs.move_to(77, 0);
+        assert_eq!(tabs.keys(), [30, 20, 10]);
+        assert!(tabs.take_events().is_empty());
     }
 
     /// Three tabs (keys 10, 20, 30) in a 700 DIP wide strip: 200 DIP tabs.
@@ -685,15 +712,16 @@ mod tests {
 
         let away = Point::new(310.0, 120.0);
         harness.pointer(&mut tabs, PointerEventKind::Move, None, away);
-        assert_eq!(
-            tabs.take_events(),
-            vec![TabsEvent::TornOut { key: 10, at: away }]
-        );
+        assert!(tabs.take_events().is_empty(), "it is still being dragged");
         harness.pointer(
             &mut tabs,
             PointerEventKind::Up,
             Some(PointerButton::Left),
             away,
+        );
+        assert_eq!(
+            tabs.take_events(),
+            vec![TabsEvent::TornOut { key: 10, at: away }]
         );
     }
 

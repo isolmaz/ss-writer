@@ -20,14 +20,17 @@ use crate::widgets::list::{ListEvent, ListView, SelectionMode};
 use crate::widgets::textbox::TextBox;
 use crate::widgets::{CONTROL_HEIGHT, Control, FONT_SIZE, SharedClipboard, ui_style};
 
-use super::form::{PAD, forward};
+use super::form::{PAD, forward, text_size};
 
 /// Gap between the filter, the list, the status line and the buttons.
 const SECTION_GAP: f32 = 8.0;
-/// Height of the status line.
+/// Height kept for the status; a longer text takes more.
 const STATUS_HEIGHT: f32 = 40.0;
-/// Gap between the buttons.
+/// Gap between the buttons, beside and below each other.
 const BUTTON_GAP: f32 = 8.0;
+/// F1 to F24. Except F10, which opens the menu, they are the only keys that can be a shortcut
+/// without Ctrl, Alt or Windows: the others type or edit text.
+const FUNCTION_KEYS: std::ops::RangeInclusive<u16> = 0x70..=0x87;
 /// Left and right Alt, left and right Shift/Ctrl, left and right Windows key.
 const MODIFIER_KEYS: &[u16] = &[
     vk::SHIFT,
@@ -99,6 +102,21 @@ enum Tone {
 struct Status {
     tone: Tone,
     text: String,
+}
+
+/// Places controls of `widths` side by side, in as many rows as `available` needs. Returns where
+/// each one starts relative to the first and the height of all rows.
+fn flow<const N: usize>(widths: [f32; N], available: f32) -> ([Point; N], f32) {
+    let mut next = Point::ZERO;
+    let places = widths.map(|width| {
+        if next.x > 0.0 && next.x + width > available {
+            next = Point::new(0.0, next.y + CONTROL_HEIGHT + BUTTON_GAP);
+        }
+        let place = next;
+        next.x += width + BUTTON_GAP;
+        place
+    });
+    (places, next.y + CONTROL_HEIGHT)
 }
 
 /// The page: a filter box, the command list, a status line and the action buttons.
@@ -340,15 +358,21 @@ impl ShortcutsPage {
         cx.invalidate(self.bounds);
     }
 
-    fn end_capture(&mut self, cx: &mut EventCx) {
+    /// Stops waiting for a key press and clears the status line.
+    pub(crate) fn cancel_capture(&mut self) {
         self.capture = None;
         self.status = None;
+    }
+
+    fn end_capture(&mut self, cx: &mut EventCx) {
+        self.cancel_capture();
         cx.invalidate(self.bounds);
     }
 
-    /// Takes the key press while capturing: Esc cancels, modifiers alone are ignored,
-    /// Ctrl+Alt chords the layout turns into text are refused (spec §11), anything else is
-    /// the new shortcut.
+    /// Takes the key press while capturing: Esc cancels, modifiers alone and the repeats of a
+    /// held key (the Enter that started the capture) are ignored. Keys that type or edit text and
+    /// the menu key F10 are refused, also Ctrl+Alt chords the layout turns into text (spec §11).
+    /// Anything else is the new shortcut.
     fn capture_key(
         &mut self,
         cx: &mut EventCx,
@@ -356,7 +380,7 @@ impl ShortcutsPage {
         key: &KeyEvent,
         env: &Env,
     ) -> EventResult {
-        if !key.is_down || MODIFIER_KEYS.contains(&key.vk) {
+        if !key.is_down || key.repeat || MODIFIER_KEYS.contains(&key.vk) {
             return EventResult::handled();
         }
         if key.vk == vk::ESCAPE && key.mods.is_empty() {
@@ -370,13 +394,18 @@ impl ShortcutsPage {
                 env.probe
                     .produces_char(chord.vk, key.scan, chord.shift, caps)
             });
-        if types_text {
+        let has_modifier = chord.ctrl || chord.alt || chord.win;
+        let opens_menu = chord == KeyChord::new(vk::F10);
+        let is_reserved = opens_menu || (!has_modifier && !FUNCTION_KEYS.contains(&chord.vk));
+        if types_text || is_reserved {
+            let message = if types_text {
+                "settings-shortcut-altgr"
+            } else {
+                "settings-shortcut-plain"
+            };
             self.status = Some(Status {
                 tone: Tone::Error,
-                text: env.loc.format(
-                    "settings-shortcut-altgr",
-                    &[("chord", Arg::Str(&chord_text))],
-                ),
+                text: env.loc.format(message, &[("chord", Arg::Str(&chord_text))]),
             });
             cx.invalidate(self.bounds);
             return EventResult::handled();
@@ -424,19 +453,30 @@ impl ShortcutsPage {
         EventResult::handled()
     }
 
-    /// Lays the page out in `bounds`: filter on top, buttons at the bottom, the status line and
-    /// the list in between.
+    /// Lays the page out in `bounds`: filter on top, buttons at the bottom (in several rows where
+    /// the page is narrow), the status line and the list in between.
     pub(crate) fn arrange(&mut self, cx: &mut LayoutCx, bounds: Rect) {
         self.bounds = bounds;
         let x = bounds.x + PAD;
         let width = (bounds.width - 2.0 * PAD).max(0.0);
         let filter_rect = Rect::new(x, bounds.y, width, CONTROL_HEIGHT);
-        let buttons_y = bounds.bottom() - PAD / 2.0 - CONTROL_HEIGHT;
+        let widths = self.buttons_mut().map(|button| {
+            let id = button.id();
+            let size = button.measure(&mut cx.for_widget(id), Size::UNBOUNDED);
+            size.width.min(width)
+        });
+        let (places, buttons_height) = flow(widths, width);
+        let buttons_y = bounds.bottom() - PAD / 2.0 - buttons_height;
+        let status_height = self.status.as_ref().map_or(STATUS_HEIGHT, |status| {
+            text_size(cx, &status.text, FONT_SIZE, width)
+                .height
+                .max(STATUS_HEIGHT)
+        });
         self.status_rect = Rect::new(
             x,
-            buttons_y - SECTION_GAP - STATUS_HEIGHT,
+            buttons_y - SECTION_GAP - status_height,
             width,
-            STATUS_HEIGHT,
+            status_height,
         );
         let list_top = filter_rect.bottom() + SECTION_GAP;
         let list_rect = Rect::new(
@@ -450,15 +490,12 @@ impl ShortcutsPage {
             .arrange(&mut cx.for_widget(filter_id), filter_rect);
         let list_id = self.list.id();
         self.list.arrange(&mut cx.for_widget(list_id), list_rect);
-        let mut left = x;
-        for button in self.buttons_mut() {
+        for ((button, width), place) in self.buttons_mut().into_iter().zip(widths).zip(places) {
             let id = button.id();
-            let size = button.measure(&mut cx.for_widget(id), Size::UNBOUNDED);
             button.arrange(
                 &mut cx.for_widget(id),
-                Rect::new(left, buttons_y, size.width, CONTROL_HEIGHT),
+                Rect::new(x + place.x, buttons_y + place.y, width, CONTROL_HEIGHT),
             );
-            left += size.width + BUTTON_GAP;
         }
     }
 
@@ -478,7 +515,7 @@ impl ShortcutsPage {
                 self.status_rect.width,
             );
             let color = match status.tone {
-                Tone::Prompt => tokens.accent,
+                Tone::Prompt => tokens.link,
                 Tone::Info => tokens.text_muted,
                 Tone::Warning => tokens.warning,
                 Tone::Error => tokens.error,
@@ -542,17 +579,17 @@ impl ShortcutsPage {
         if self.clear.take_activated()
             && let Some(command) = selected
         {
-            self.status = None;
+            self.cancel_capture();
             self.edits.push(Edit::Set(command, Vec::new()));
         }
         if self.reset.take_activated()
             && let Some(command) = selected
         {
-            self.status = None;
+            self.cancel_capture();
             self.edits.push(Edit::Reset(command));
         }
         if self.reset_all.take_activated() {
-            self.status = None;
+            self.cancel_capture();
             self.edits.push(Edit::ResetAll);
         }
         self.update_buttons();

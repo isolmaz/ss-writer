@@ -527,9 +527,12 @@ fn non_client_activation_dims_the_chrome() {
 }
 
 #[test]
-fn theme_changes_update_the_dwm_dark_mode_and_notify_the_handler() {
+fn theme_changes_notify_the_handler_which_decides_about_the_dark_mode() {
     let (host, log) = host();
     let hwnd = host.hwnd();
+    // The application keeps the window at the opposite of what the system uses.
+    let kept = !read_system_theme(&Win32Settings).dark;
+    ssw_win::window::apply_dark_mode(hwnd, kept);
     let unrelated: Vec<u16> = "intl\0".encode_utf16().collect();
     send(hwnd, WM_SETTINGCHANGE, 0, unrelated.as_ptr() as isize);
     assert!(log.borrow().themes.is_empty());
@@ -542,7 +545,7 @@ fn theme_changes_update_the_dwm_dark_mode_and_notify_the_handler() {
     assert_eq!(themes[0].theme, expected.theme);
     assert_eq!(
         dwm_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE),
-        i32::from(expected.dark)
+        i32::from(kept)
     );
 }
 

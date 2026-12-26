@@ -10,8 +10,9 @@
 //! line. A file header collapses and expands its matches (click, `Enter`, `Left` / `Right`).
 //!
 //! Keyboard: `Enter` in the box searches; `Down` moves into the results, `Up` on the first row
-//! moves back to the box. A regular expression that does not compile is rejected locally
-//! (red outline, "Invalid regular expression") without asking the app to search.
+//! moves back to the box; `Tab` walks through the controls. A regular expression that does not
+//! compile is rejected locally (red outline, "Invalid regular expression") without asking the app
+//! to search.
 //!
 //! Like the other overlays the panel asks for focus with [`FolderSearchPanel::take_focus_request`].
 
@@ -24,35 +25,56 @@ use ssw_core::search::{Query, SearchError, Searcher};
 use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::canvas::Canvas;
 use crate::geometry::{CornerRadii, Insets, Rect, Size};
-use crate::input::{Event, PointerButton, PointerEventKind, vk};
+use crate::input::{Event, KeyEvent, Modifiers, PointerButton, PointerEventKind, vk};
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use crate::widgets::anim::Motion;
 use crate::widgets::textbox::TextBox;
 use crate::widgets::{
-    CONTROL_HEIGHT, Control, FONT_SIZE, SharedClipboard, draw_left_centered, layout_line,
+    CONTROL_HEIGHT, Control, FONT_SIZE, SharedClipboard, draw_left_centered, step_focus, ui_style,
 };
 
 use super::find::{CHIP_SIZE, ToggleChip};
 use super::picker::{Row, RowClick, RowKey, RowList, RowOutcome};
+use super::settings::form::text_size;
 
 /// Padding around the controls.
 const PAD: f32 = 8.0;
 /// Gap between the toggle chips.
 const GAP: f32 = 2.0;
-/// Height of the status line.
+/// Height of a status text of one line.
 const STATUS_HEIGHT: f32 = 20.0;
+/// How many characters of a line its preview shows before the first match, so that the match is in
+/// view in a narrow sidebar.
+const LEAD_CHARS: usize = 20;
 
 /// One matching line (mirrors `ssw_io::folder_search::LineMatch`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderSearchLine {
     /// 1-based line number.
     pub line: u64,
-    /// Byte offset of the first match in the line.
+    /// Byte offset of the first match in the line, also when it lies beyond the preview.
     pub column: usize,
     /// Byte ranges of every match inside `preview`.
     pub ranges: Vec<Range<usize>>,
-    /// The line without its terminator.
+    /// The start of the line without its terminator (the search cuts long lines).
     pub preview: String,
+}
+
+impl FolderSearchLine {
+    /// Where the shown part of the preview starts: after the indentation or, when the first match
+    /// is far into the line, a little before it.
+    fn shown_from(&self) -> usize {
+        let indent = self.preview.len() - self.preview.trim_start().len();
+        let before = self
+            .ranges
+            .first()
+            .map_or("", |first| &self.preview[..first.start]);
+        before
+            .char_indices()
+            .rev()
+            .nth(LEAD_CHARS - 1)
+            .map_or(indent, |(at, _)| at.max(indent))
+    }
 }
 
 /// The matches of one file (mirrors `ssw_io::folder_search::FileMatches`).
@@ -86,7 +108,8 @@ pub struct FolderSearchHit {
     pub path: String,
     /// 1-based line number.
     pub line: u64,
-    /// Byte range of the first match in the line.
+    /// Byte range of the first match in the line; empty at its start when it lies beyond the
+    /// preview.
     pub range: Range<usize>,
 }
 
@@ -95,7 +118,8 @@ pub struct FolderSearchHit {
 pub enum FolderSearchEvent {
     /// Run this search (cancel a running one first).
     Search(FolderSearchRequest),
-    /// The query was emptied: cancel a running search; the results are gone.
+    /// The query was emptied, or replaced by an invalid one during a search: cancel a running
+    /// search; the results are gone.
     Cleared,
     /// Open the file at the match.
     Open(FolderSearchHit),
@@ -321,8 +345,12 @@ impl FolderSearchPanel {
             regex: request.regex,
         };
         if let Err(SearchError::InvalidRegex(message)) = Searcher::new(&query) {
-            self.state = State::Invalid(message);
+            let previous = std::mem::replace(&mut self.state, State::Invalid(message));
             self.set_files(Vec::new());
+            if previous == State::Searching {
+                // Its results would replace the message.
+                self.events.push(FolderSearchEvent::Cleared);
+            }
             return false;
         }
         self.state = State::Searching;
@@ -380,16 +408,21 @@ impl FolderSearchPanel {
             }
             for (line_index, line) in file.matches.iter().enumerate() {
                 let trimmed = line.preview.trim_start();
-                let skipped = line.preview.len() - trimmed.len();
+                let from = line.shown_from();
+                let shown = &line.preview[from..];
+                let ellipsis = if shown.len() < trimmed.len() {
+                    "…"
+                } else {
+                    ""
+                };
+                let place = |at: usize| at.saturating_sub(from) + ellipsis.len();
                 rows.push(Row {
                     prefix: line.line.to_string(),
-                    label: trimmed.to_owned(),
+                    label: format!("{ellipsis}{shown}"),
                     highlights: line
                         .ranges
                         .iter()
-                        .map(|range| {
-                            range.start.saturating_sub(skipped)..range.end.saturating_sub(skipped)
-                        })
+                        .map(|range| place(range.start)..place(range.end))
                         .filter(|range| range.start < range.end)
                         .collect(),
                     name: Some(l.format(
@@ -432,10 +465,11 @@ impl FolderSearchPanel {
             Some(RowRef::Line(file, line)) => {
                 let found = &self.files[file];
                 let matched = &found.matches[line];
+                let start = matched.column..matched.column;
                 self.events.push(FolderSearchEvent::Open(FolderSearchHit {
                     path: found.path.clone(),
                     line: matched.line,
-                    range: matched.ranges.first().cloned().unwrap_or(0..0),
+                    range: matched.ranges.first().cloned().unwrap_or(start),
                 }));
                 true
             }
@@ -458,7 +492,7 @@ impl FolderSearchPanel {
         self.input.take_changed();
     }
 
-    fn list_key(&mut self, cx: &mut EventCx, key: &crate::input::KeyEvent) -> EventResult {
+    fn list_key(&mut self, cx: &mut EventCx, key: &KeyEvent) -> EventResult {
         if !key.mods.is_empty() {
             return EventResult::ignored();
         }
@@ -500,13 +534,19 @@ impl FolderSearchPanel {
         } else if id == self.regex.id() {
             self.regex.perform(&mut cx.for_widget(id), a)
         } else {
-            match self.list.perform_item(id, a) {
+            let list_id = self.list.id();
+            let focusing = *a == AccessAction::Focus;
+            let performed = match self.list.perform_item(id, a) {
                 Some(RowOutcome::Click(RowClick::Item(row) | RowClick::Header(row))) => {
                     self.activate_row(row)
                 }
                 Some(RowOutcome::Selected) => true,
-                None => false,
+                None => focusing && id == list_id,
+            };
+            if performed && focusing {
+                cx.focus.focus(list_id);
             }
+            performed
         };
         if performed {
             self.collect();
@@ -546,7 +586,13 @@ impl Widget for FolderSearchPanel {
         let case = Rect::new(input.x, chips_y, CHIP_SIZE, CHIP_SIZE);
         let word = case.translate(CHIP_SIZE + GAP, 0.0);
         let regex = word.translate(CHIP_SIZE + GAP, 0.0);
-        self.status_rect = Rect::new(input.x, case.bottom() + PAD, inner, STATUS_HEIGHT);
+        let status = text_size(cx, &self.status_text(), FONT_SIZE, inner).height;
+        self.status_rect = Rect::new(
+            input.x,
+            case.bottom() + PAD,
+            inner,
+            status.max(STATUS_HEIGHT),
+        );
         let list_top = self.status_rect.bottom() + PAD;
         let list = Rect::new(
             bounds.x,
@@ -581,7 +627,9 @@ impl Widget for FolderSearchPanel {
         }
         let status = self.status_text();
         if !status.is_empty() {
-            let layout = layout_line(cx.text, cx.theme, &status, FONT_SIZE);
+            let style = ui_style(cx.theme, FONT_SIZE);
+            let width = self.status_rect.width;
+            let layout = cx.text.layout(&status, &style, &[], &[], width);
             let color = if self.is_invalid() {
                 tokens.error
             } else {
@@ -612,13 +660,25 @@ impl Widget for FolderSearchPanel {
         if let Event::Key(key) = e
             && key.is_down
         {
+            let plain = key.mods.is_empty();
+            if key.vk == vk::TAB && (plain || key.mods == Modifiers::SHIFT) {
+                let stops = [
+                    input_id,
+                    self.case.id(),
+                    self.word.id(),
+                    self.regex.id(),
+                    list_id,
+                ];
+                if stops.iter().any(|id| cx.focus.is_focused(*id)) {
+                    step_focus(cx.focus, &stops, plain);
+                    cx.invalidate(self.bounds);
+                    return EventResult::handled();
+                }
+            }
             if cx.focus.is_focused(list_id) {
                 return self.list_key(cx, key);
             }
-            if cx.focus.is_focused(input_id)
-                && key.mods.is_empty()
-                && key.vk == vk::DOWN
-                && !self.list.is_empty()
+            if cx.focus.is_focused(input_id) && plain && key.vk == vk::DOWN && !self.list.is_empty()
             {
                 cx.focus.focus(list_id);
                 cx.invalidate(self.bounds);

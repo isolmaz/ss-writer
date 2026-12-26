@@ -64,6 +64,12 @@ impl ShortcutRouter {
         self.keymap = keymap;
     }
 
+    /// Something other than a key happened (a press, the wheel, the focus left): a held Alt belongs
+    /// to that and its release opens no menu.
+    pub fn interrupt(&mut self) {
+        self.alt_pending = false;
+    }
+
     /// The chord of a key event: its virtual key and held modifiers.
     #[must_use]
     pub fn chord_of(event: &KeyEvent) -> KeyChord {
@@ -94,8 +100,11 @@ impl ShortcutRouter {
             };
         }
         if is_alt {
-            // Auto-repeat of a held Alt keeps the pending state; a first press starts it.
-            self.alt_pending = true;
+            // Auto-repeat of a held Alt keeps the pending state; a first press starts it. AltGr
+            // arrives as Ctrl+Alt: on its own it types nothing and opens nothing.
+            if !event.repeat {
+                self.alt_pending = !event.mods.ctrl();
+            }
             return ShortcutOutcome::Unhandled;
         }
         self.alt_pending = false;
@@ -376,6 +385,50 @@ mod tests {
                 ShortcutOutcome::OpenMenu
             );
         }
+    }
+
+    #[test]
+    fn kit_shortcuts_altgr_alone_does_not_open_menu() {
+        let mut router = router();
+        let down = KeyEvent::press(vk::MENU, Modifiers::CTRL | Modifiers::ALT);
+        router.route(&down, &TurkishQ, false);
+        let up = KeyEvent {
+            is_down: false,
+            mods: Modifiers::NONE,
+            ..down
+        };
+        assert_eq!(
+            router.route(&up, &TurkishQ, false),
+            ShortcutOutcome::Unhandled
+        );
+    }
+
+    #[test]
+    fn kit_shortcuts_an_interrupted_alt_does_not_open_menu() {
+        let mut router = router();
+        let down = KeyEvent::press(vk::MENU, Modifiers::ALT);
+        let up = KeyEvent {
+            is_down: false,
+            ..down
+        };
+        router.route(&down, &UsLayout, false);
+        router.interrupt();
+        // Alt goes on repeating while it is held.
+        let repeat = KeyEvent {
+            repeat: true,
+            ..down
+        };
+        router.route(&repeat, &UsLayout, false);
+        assert_eq!(
+            router.route(&up, &UsLayout, false),
+            ShortcutOutcome::Unhandled
+        );
+        // The next Alt alone counts again.
+        router.route(&down, &UsLayout, false);
+        assert_eq!(
+            router.route(&up, &UsLayout, false),
+            ShortcutOutcome::OpenMenu
+        );
     }
 
     #[test]

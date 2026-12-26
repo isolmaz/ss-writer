@@ -236,7 +236,9 @@ fn push_pieces<'a>(inlines: &'a [Inline], src: &'a str, out: &mut Vec<Piece<'a>>
             | InlineKind::Highlight { .. }
             | InlineKind::Link(_)
             | InlineKind::Image(_) => push_pieces(&inline.children, src, out),
-            InlineKind::FootnoteRef { .. } | InlineKind::InlineMath | InlineKind::RawHtml => {}
+            InlineKind::FootnoteRef { .. }
+            | InlineKind::InlineMath { .. }
+            | InlineKind::RawHtml => {}
         }
     }
 }

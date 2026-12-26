@@ -9,6 +9,8 @@ use crate::text::TextRange;
 
 use super::Ctx;
 use super::format::longest_backtick_run;
+use super::lists::{line_is_empty, text_start};
+use super::typing::continuation_of;
 
 /// A heading found in the tree.
 struct HeadingInfo {
@@ -44,23 +46,39 @@ fn enclosing_blocks<'a>(ctx: Ctx<'a>) -> impl Iterator<Item = &'a Block> {
         .filter_map(NodeRef::as_block)
 }
 
-/// True when line-prefix operations must not touch `line` (code, math, HTML, tables).
-pub(crate) fn line_is_protected(ctx: Ctx<'_>, line: usize) -> bool {
-    let start = ctx.line_range(line).start;
-    ctx.in_verbatim_block(start)
+/// True when a prefix must not be put in front of the text at `offset` (code, math, HTML,
+/// tables).
+fn is_protected(ctx: Ctx<'_>, offset: usize) -> bool {
+    ctx.in_verbatim_block(offset)
         || ctx
             .ast
-            .path_at(start)
+            .path_at(offset)
             .into_iter()
             .any(|n| matches!(n.as_block().map(|b| &b.kind), Some(BlockKind::Table(_))))
 }
 
-/// Lines a heading command applies to: the selected lines without blank ones (a lone blank
-/// caret line is allowed) and without protected ones.
+/// True when list markers must not be added to `line` or taken from it (code, math, HTML,
+/// tables). Such a block inside an item or a quote starts behind the indentation and the quote
+/// markers of its line. Behind a list marker it leaves the marker free to change.
+pub(crate) fn line_is_protected(ctx: Ctx<'_>, line: usize) -> bool {
+    is_protected(ctx, text_start(ctx, line))
+}
+
+/// True for a caret on a line of code, math, HTML or a table: that line alone in a quote would
+/// tear the block apart.
+fn caret_is_protected(ctx: Ctx<'_>) -> bool {
+    let caret = ctx.selection.head;
+    ctx.selection.is_caret()
+        && (ctx.in_verbatim_block(caret) || line_is_protected(ctx, ctx.line_of(caret)))
+}
+
+/// Lines a heading command applies to: the selected lines without empty ones (a lone empty
+/// caret line is allowed) and without those of code, math, HTML and tables.
 fn heading_lines(ctx: Ctx<'_>) -> Vec<usize> {
     let (first, last) = ctx.selected_lines();
     (first..=last)
-        .filter(|&l| (first == last || !ctx.is_blank_line(l)) && !line_is_protected(ctx, l))
+        .filter(|&l| first == last || !line_is_empty(ctx, l))
+        .filter(|&l| !is_protected(ctx, ctx.content_start(l)))
         .collect()
 }
 
@@ -70,8 +88,8 @@ fn heading_on_line<'a>(
     line: usize,
 ) -> Option<&'a HeadingInfo> {
     let lr = ctx.line_range(line);
-    list.iter()
-        .find(|h| lr.start <= h.range.start && h.range.start <= lr.end)
+    list.get(list.partition_point(|h| h.range.start < lr.start))
+        .filter(|h| h.range.start <= lr.end)
 }
 
 fn clear_heading_edits(h: &HeadingInfo) -> Vec<Edit> {
@@ -137,7 +155,8 @@ fn target_lines(ctx: Ctx<'_>) -> (usize, usize) {
 }
 
 /// Adds a quote level to the selected lines, or removes one when every non-blank line is
-/// already quoted. `None` for a caret inside code or math.
+/// already quoted. `None` for a caret inside code, math or HTML, and for one in a table outside
+/// of a callout.
 pub fn toggle_quote(ctx: Ctx<'_>) -> Option<Transaction> {
     if ctx.selection.is_caret() && ctx.in_verbatim_block(ctx.selection.head) {
         return None;
@@ -158,6 +177,7 @@ pub fn toggle_quote(ctx: Ctx<'_>) -> Option<Transaction> {
         .flatten();
     let (first, last) = match callout {
         Some((block, ..)) => (ctx.line_of(block.range.start), ctx.line_of(block.range.end)),
+        None if caret_is_protected(ctx) => return None,
         None => target_lines(ctx),
     };
     let non_blank: Vec<usize> = (first..=last).filter(|&l| !ctx.is_blank_line(l)).collect();
@@ -233,14 +253,16 @@ pub fn set_callout(ctx: Ctx<'_>, kind: CalloutKind) -> Option<Transaction> {
             Some(ctx.transaction_mapped(vec![edit]))
         }
         Some(block) => {
+            // The tag takes the line of the first marker (which may also start a list item) and
+            // the quoted text continues below it.
             let marker = block.markers[0];
             let line_start = ctx.line_range(ctx.line_of(marker.start)).start;
-            let prefix = ctx.slice(TextRange::new(line_start, marker.end));
-            let header = format!("{prefix} {tag}\n");
-            Some(ctx.transaction_mapped(vec![Edit::insert(line_start, header)]))
+            let prefix = continuation_of(&ctx.slice(TextRange::new(line_start, marker.end)));
+            let header = format!(" {tag}\n{prefix}");
+            Some(ctx.transaction_mapped(vec![Edit::insert(marker.end, header)]))
         }
         None => {
-            if ctx.selection.is_caret() && ctx.in_verbatim_block(ctx.selection.head) {
+            if caret_is_protected(ctx) {
                 return None;
             }
             let (first, last) = target_lines(ctx);
@@ -488,6 +510,67 @@ mod tests {
         check_none("«\n\n»", |c| toggle_heading(c, 1));
     }
 
+    /// Blocks whose lines take no heading, list marker or quote of their own.
+    const PROTECTED: [&str; 4] = [
+        "```\nx\n```",
+        "$$\nx\n$$",
+        "| a |\n|---|\n| b |",
+        "<div>\nx\n</div>",
+    ];
+
+    /// `block` with `prefix` in front of every line.
+    fn prefixed(block: &str, prefix: &str) -> String {
+        let lines: Vec<String> = block.lines().map(|l| format!("{prefix}{l}")).collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn heading_skips_code_and_tables_inside_items_and_quotes() {
+        for block in PROTECTED {
+            let nested = prefixed(block, "  ");
+            check(
+                &format!("«- a\n\n{nested}»"),
+                &format!("«- # a\n\n{nested}»"),
+                |c| toggle_heading(c, 1),
+            );
+            check_none(&format!("- a\n\n«{nested}»"), |c| toggle_heading(c, 1));
+            // Directly behind the marker.
+            check_none(&format!("«- {}»", &nested[2..]), |c| toggle_heading(c, 1));
+            let quoted = prefixed(block, "> ");
+            check(
+                &format!("«> a\n>\n{quoted}»"),
+                &format!("«> # a\n>\n{quoted}»"),
+                |c| toggle_heading(c, 1),
+            );
+        }
+    }
+
+    #[test]
+    fn quote_keeps_code_and_tables_inside_items_whole() {
+        for block in PROTECTED {
+            let nested = prefixed(block, "  ");
+            check(
+                &format!("«- a\n\n{nested}»"),
+                &format!("> «- a\n>\n{}»", prefixed(&nested, "> ")),
+                toggle_quote,
+            );
+            // One line alone would leave the block, also with the caret in the indentation.
+            for (at, _) in nested.match_indices("  ") {
+                let caret = format!("- a\n\n{}‸{}", &nested[..at], &nested[at..]);
+                check_none(&caret, toggle_quote);
+                check_none(&caret, |c| set_callout(c, CalloutKind::Note));
+            }
+        }
+        // The caret behind the marker of an item that starts with code.
+        check_none("- ``‸`\n  x\n  ```", toggle_quote);
+        // A callout around a table goes as a whole.
+        check(
+            "> [!NOTE]\n> | a‸ |\n> |---|",
+            "| a‸ |\n|---|",
+            toggle_quote,
+        );
+    }
+
     #[test]
     fn clear_heading_turns_headings_into_paragraphs() {
         check("## Ti‸tle", "Ti‸tle", clear_heading);
@@ -550,6 +633,9 @@ mod tests {
         });
         check("> > in‸ner", "> > [!CAUTION]\n> > in‸ner", |c| {
             set_callout(c, CalloutKind::Caution)
+        });
+        check("- > te‸xt", "- > [!NOTE]\n  > te‸xt", |c| {
+            set_callout(c, CalloutKind::Note)
         });
     }
 

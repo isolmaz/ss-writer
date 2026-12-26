@@ -14,7 +14,7 @@ use ssw_io::session::{
     RECENT_LIMIT, RecentKind, Session, SessionTab, SessionWindow, TabDocument, ViewState,
     WindowPlacement,
 };
-use ssw_io::store::{Store, StoreError};
+use ssw_io::store::{MIGRATIONS, Store, StoreError};
 use tempfile::{TempDir, tempdir};
 
 const NOW: i64 = 1_700_000_000;
@@ -114,6 +114,44 @@ fn a_migration_that_fails_is_reported_and_rolled_back() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!((first_table, version), (0, 0));
+}
+
+#[test]
+fn a_migration_that_cannot_recompute_the_keys_is_rolled_back() {
+    let cases = [
+        // A table that holds keys is missing.
+        ("DROP TABLE file_view_state", "no such table"),
+        // A key cannot be written.
+        (
+            "INSERT INTO recent_items (kind, key, path, opened_at) VALUES (0, 'ISI', 'ısı', 1);
+             CREATE TRIGGER keep_keys BEFORE UPDATE ON recent_items
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+            "injected failure",
+        ),
+    ];
+    for (breakage, expected) in cases {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..5] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 5).unwrap();
+            conn.execute_batch("INSERT INTO index_roots VALUES (1, 'K', 'k', 1)")
+                .unwrap();
+            conn.execute_batch(breakage).unwrap();
+        }
+        fails_with(Store::open(&path), expected);
+        let conn = Connection::open(&path).unwrap();
+        let (version, roots): (i64, i64) = (
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap(),
+            conn.query_row("SELECT COUNT(*) FROM index_roots", [], |row| row.get(0))
+                .unwrap(),
+        );
+        assert_eq!((version, roots), (5, 1), "{breakage}");
+    }
 }
 
 #[test]
@@ -549,6 +587,31 @@ fn a_stale_file_that_cannot_be_dropped_keeps_the_whole_index() {
     ix.db.abort("DELETE", "index_files");
     fails_with(ix.index(), "injected failure");
     assert_eq!(ix.db.count("index_files"), 2);
+}
+
+#[test]
+fn a_stale_index_that_cannot_be_dropped_is_reported() {
+    let mut ix = indexed(&[("doc.md", DOC)]);
+    let other = ix.db._tmp.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    ix.db.abort("DELETE", "index_files");
+    let result = ix.db.store.index_workspace(
+        &other,
+        &IndexOptions::default(),
+        &no_placeholders,
+        &AtomicBool::new(false),
+        NOW + 31 * DAY,
+    );
+    fails_with(result, "injected failure");
+    assert_eq!(ix.db.count("index_files"), 1);
+}
+
+#[test]
+fn keeping_an_index_needs_the_root_table() {
+    let ix = indexed(&[("doc.md", DOC)]);
+    ix.db.sql("DROP TABLE index_roots");
+    let open = std::slice::from_ref(&ix.root);
+    fails_with(ix.db.store.index_keep(open, NOW), "no such table");
 }
 
 #[test]

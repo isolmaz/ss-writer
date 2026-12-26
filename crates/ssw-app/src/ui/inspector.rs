@@ -6,28 +6,25 @@
 //! recomputed while the document, the selection and the index stay the same, and maps the
 //! panel's events (a clicked heading or backlink) back to the editor.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
 
 use ssw_core::edit::Selection;
 use ssw_core::i18n::{Arg, Localizer};
 use ssw_core::stats;
 use ssw_core::text::TextRange;
 use ssw_core::toc::Toc;
-use ssw_io::encoding::LineEnding;
-use ssw_io::fs::{FileSystem, FileTime, RealFs};
-use ssw_io::index::IndexOptions;
-use ssw_io::recovery::now_millis;
+use ssw_io::encoding::{LineEnding, TextFormat};
+use ssw_io::fs::{FileSystem, FileTime};
 use ssw_io::store::Store;
 use ssw_ui::shell::inspector::{Backlink, FileInfo, InfoStats, InspectorEvent};
-use ssw_win::locale::Locale;
+use ssw_win::locale::{Locale, local_date};
 
 use super::controller::{Controller, WindowCell};
 use super::shell_view::ShellView;
 use crate::documents::{DocEntry, DocMode};
-use crate::workers::{JobKey, JobKind, JobSpec, WindowId};
+use crate::workers::WindowId;
 
 /// What the inspector feed reads besides the window.
 #[derive(Clone, Copy)]
@@ -101,7 +98,7 @@ pub fn file_info(entry: &DocEntry, env: &FeedEnv<'_>) -> Option<FileInfo> {
     let unavailable = i18n.text("panels-inspector-unavailable");
     let meta = env.fs.metadata(&path).ok();
     let date = |time: FileTime| {
-        civil_date(time)
+        local_date(time.0)
             .and_then(|(year, month, day)| env.locale.format_date_short(year, month, day))
             .unwrap_or_else(|| unavailable.clone())
     };
@@ -114,11 +111,7 @@ pub fn file_info(entry: &DocEntry, env: &FeedEnv<'_>) -> Option<FileInfo> {
     } else {
         format.encoding.name().to_owned()
     };
-    let line_endings = i18n.text(match format.line_ending {
-        LineEnding::Lf => "panels-eol-lf",
-        LineEnding::Crlf => "panels-eol-crlf",
-        LineEnding::Cr => "panels-eol-cr",
-    });
+    let line_endings = i18n.text(line_ending_id(format.line_ending));
     Some(FileInfo {
         path: path.to_string_lossy().into_owned(),
         size: meta.as_ref().map_or_else(
@@ -136,29 +129,13 @@ pub fn file_info(entry: &DocEntry, env: &FeedEnv<'_>) -> Option<FileInfo> {
     })
 }
 
-/// The (UTC) calendar date of `time`; `None` outside the years 1601 to 9999.
-fn civil_date(time: FileTime) -> Option<(u16, u16, u16)> {
-    let days = time.unix_millis().div_euclid(86_400_000);
-    // Howard Hinnant's `civil_from_days`.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    if !(1601..=9999).contains(&year) {
-        return None;
+/// The message that names `line_ending`.
+pub(super) fn line_ending_id(line_ending: LineEnding) -> &'static str {
+    match line_ending {
+        LineEnding::Lf => "panels-eol-lf",
+        LineEnding::Crlf => "panels-eol-crlf",
+        LineEnding::Cr => "panels-eol-cr",
     }
-    // The range check bounds the year; the algorithm yields months 1..=12 and days 1..=31.
-    Some((year as u16, month as u16, day as u16))
 }
 
 /// The documents of the workspace `root` that link to `file`, as the inspector lists them: the
@@ -196,6 +173,10 @@ struct FeedKey {
     /// current section).
     selection: Option<(usize, usize)>,
     path: Option<PathBuf>,
+    mode: DocMode,
+    format: TextFormat,
+    /// Saving changes the file (its size and date) but not the version.
+    dirty: bool,
     reading_wpm: u32,
     index_epoch: u64,
 }
@@ -211,8 +192,6 @@ struct WindowFeed {
 #[derive(Debug, Default)]
 pub struct InspectorFeeds {
     windows: HashMap<WindowId, WindowFeed>,
-    /// The workspace roots whose index was started this session (lower-cased paths).
-    indexed: HashSet<String>,
 }
 
 impl InspectorFeeds {
@@ -242,6 +221,9 @@ impl InspectorFeeds {
             version,
             selection: (!range.is_empty()).then_some((range.start, range.end)),
             path: entry.path(),
+            mode: entry.mode(),
+            format: entry.format(),
+            dirty: entry.is_dirty(),
             reading_wpm: env.reading_wpm,
             index_epoch: env.index_epoch,
         };
@@ -294,21 +276,6 @@ impl InspectorFeeds {
     pub fn forget(&mut self, window: WindowId) {
         self.windows.remove(&window);
     }
-
-    /// Records that the index of `root` is being built; `None` when that was already done or
-    /// is under way. The number identifies the job.
-    fn mark_indexing(&mut self, root: &Path) -> Option<u64> {
-        let key = root.to_string_lossy().to_lowercase();
-        if !self.indexed.insert(key) {
-            return None;
-        }
-        Some(self.indexed.len() as u64)
-    }
-
-    /// Allows indexing `root` again (the job could not be started).
-    fn unmark_indexing(&mut self, root: &Path) {
-        self.indexed.remove(&root.to_string_lossy().to_lowercase());
-    }
 }
 
 impl Controller {
@@ -320,7 +287,7 @@ impl Controller {
             return;
         }
         if let Some(root) = view.active_tab().and_then(|tab| tab.workspace.clone()) {
-            self.ensure_index(id, &root);
+            self.update_index(&root);
         }
         let locale = Locale::user_default();
         let docs = self.docs();
@@ -335,62 +302,6 @@ impl Controller {
             index_epoch,
         };
         self.inspector_feeds.borrow_mut().sync(id, view, &env);
-    }
-
-    /// Starts the first full index of `root` in the background (once per session).
-    pub(super) fn ensure_index(&self, window: WindowId, root: &Path) {
-        let Some(number) = self.inspector_feeds.borrow_mut().mark_indexing(root) else {
-            return;
-        };
-        let Ok(core) = self.core().try_borrow() else {
-            self.inspector_feeds.borrow_mut().unmark_indexing(root);
-            return;
-        };
-        let database = core.paths.state_db();
-        let job_root = root.to_path_buf();
-        let epoch = Rc::clone(&self.index_epoch);
-        let spec = JobSpec {
-            kind: JobKind::Index,
-            window: Some(window),
-            key: JobKey(number),
-            generation: 0,
-        };
-        let submitted = core.workers.submit(
-            spec,
-            move |_cancel| {
-                ssw_win::perf::mark_latest(crate::perf::INDEX_STARTED);
-                let cancel = AtomicBool::new(false);
-                let now = i64::try_from(now_millis() / 1000).unwrap_or(i64::MAX);
-                let fs = RealFs;
-                // OneDrive placeholders are listed, never read (spec §4.3).
-                let placeholder =
-                    |path: &Path| fs.metadata(path).is_ok_and(|meta| meta.is_placeholder());
-                let indexed = Store::open(&database)
-                    .ok()
-                    .and_then(|mut store| {
-                        store
-                            .index_workspace(
-                                &job_root,
-                                &IndexOptions::default(),
-                                &placeholder,
-                                &cancel,
-                                now,
-                            )
-                            .ok()
-                    })
-                    .is_some();
-                ssw_win::perf::mark_latest(crate::perf::INDEX_FINISHED);
-                indexed
-            },
-            move |result| {
-                if matches!(result, Ok(true)) {
-                    epoch.set(epoch.get() + 1);
-                }
-            },
-        );
-        if submitted.is_err() {
-            self.inspector_feeds.borrow_mut().unmark_indexing(root);
-        }
     }
 
     /// Carries out what the user did in the inspector panel of window `cell`: a clicked heading
@@ -416,32 +327,5 @@ impl Controller {
             }
             InspectorEvent::TabChanged(_) | InspectorEvent::LevelFilterChanged(_) => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn time_of(unix_millis: i64) -> FileTime {
-        // FILETIME ticks are 100 ns since 1601-01-01; the Unix epoch is 11 644 473 600 s later.
-        let ticks = (unix_millis + 11_644_473_600_000) * 10_000;
-        FileTime(u64::try_from(ticks).unwrap())
-    }
-
-    #[test]
-    fn civil_dates_follow_the_calendar() {
-        assert_eq!(civil_date(time_of(0)), Some((1970, 1, 1)));
-        // 2026-10-10 12:00 UTC.
-        assert_eq!(civil_date(time_of(1_791_633_600_000)), Some((2026, 10, 10)));
-        // A leap day.
-        assert_eq!(civil_date(time_of(951_782_400_000)), Some((2000, 2, 29)));
-        // Just before and after midnight.
-        assert_eq!(civil_date(time_of(86_399_999)), Some((1970, 1, 1)));
-        assert_eq!(civil_date(time_of(86_400_000)), Some((1970, 1, 2)));
-        // Before 1970.
-        assert_eq!(civil_date(time_of(-86_400_000)), Some((1969, 12, 31)));
-        // The FILETIME epoch itself and below.
-        assert_eq!(civil_date(FileTime(0)), Some((1601, 1, 1)));
     }
 }

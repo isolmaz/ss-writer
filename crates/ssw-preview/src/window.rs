@@ -22,13 +22,14 @@ use ssw_ui::widget::EventResult;
 use ssw_ui::widgets::SharedClipboard;
 use ssw_win::canvas::{CanvasAssets, D2dCanvas, ImageStore, TargetResources};
 use ssw_win::com::{OsResultExt, WinError};
+use ssw_win::dmanip::wheel_scroll_lines;
 use ssw_win::dpi::{DEFAULT_DPI, point_px_to_dip, scale_for_dpi, window_dpi};
 use ssw_win::gfx::{GfxDevices, WindowSurface};
 use ssw_win::services::clipboard::WindowsClipboard;
 use ssw_win::services::timers::{TimerTable, WindowTimers};
 use ssw_win::theme::SystemTheme;
 use ssw_win::wic::{DecodedImage, Wic};
-use ssw_win::window::{ClickTracker, key_event, modifiers_from, wheel_event, wheel_scroll_lines};
+use ssw_win::window::{ClickTracker, key_event, modifiers_from, wheel_event};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -39,16 +40,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::IPreviewHandlerFrame;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetMessagePos, GetMessageTime, GetWindowLongPtrW, HTCLIENT, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, KillTimer, LoadCursorW, MSG, RegisterClassExW,
-    SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetParent, SetWindowLongPtrW,
-    SetWindowPos, UnregisterClassW, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetMessagePos, GetMessageTime, GetWindowLongPtrW, HTCLIENT, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IDC_WAIT, KillTimer, LoadCursorW, MSG, RegisterClassExW, SIZE_MINIMIZED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetCursor, SetParent, SetWindowLongPtrW, SetWindowPos, UnregisterClassW,
+    WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -81,11 +82,11 @@ fn class_users() -> MutexGuard<'static, usize> {
     CLASS_USERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The window class of the preview child window.
+/// The window class of the preview child window. It has no `CS_DBLCLKS`: that style replaces the
+/// second press of a double click with a message of its own, while [`ClickTracker`] counts presses.
 fn window_class() -> WNDCLASSEXW {
     WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: module_handle(),
         // SAFETY: loading a stock cursor.
@@ -164,7 +165,8 @@ struct WindowState {
     started: Instant,
     cursor: Cursor,
     tracking_mouse: bool,
-    captured: bool,
+    /// A press of the left button, which captures the mouse, waits for its release.
+    left_down: bool,
     timers: Rc<RefCell<TimerTable>>,
     painting: bool,
 }
@@ -411,15 +413,20 @@ impl WindowState {
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
             | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => self.button(msg, wparam, lparam),
+            // The release of a press that lost the mouse goes to another window.
+            WM_CAPTURECHANGED => {
+                if std::mem::take(&mut self.left_down) {
+                    self.pointer(PointerEventKind::Cancel, None, Point::new(-1.0, -1.0));
+                }
+                (Some(LRESULT(0)), After::None)
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                 let position = self.client_point(point_of(lparam));
-                let mut event =
+                let wheel =
                     wheel_event(delta, msg == WM_MOUSEHWHEEL, position, current_modifiers());
-                // One notch scrolls the number of lines the user configured; the editor
-                // assumes three.
-                event.delta.y *= wheel_scroll_lines().min(100) as f32 / 3.0;
-                self.dispatch(&Event::Wheel(event));
+                self.content.wheel(wheel, wheel_scroll_lines());
+                self.settle();
                 (Some(LRESULT(0)), After::None)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -499,21 +506,21 @@ impl WindowState {
         let mut after = After::None;
         if down {
             // Keep receiving the drag when the pointer leaves the window.
-            if button == PointerButton::Left && !self.captured {
+            if button == PointerButton::Left {
                 // SAFETY: captures the mouse for our own window; released on button up.
                 unsafe { SetCapture(self.hwnd) };
-                self.captured = true;
+                self.left_down = true;
             }
             // SAFETY: plain query.
             if unsafe { GetFocus() } != self.hwnd {
                 after = After::Focus;
             }
-        } else if button == PointerButton::Left && self.captured {
-            self.captured = false;
-            // SAFETY: releases the capture taken on the press.
+        } else if button == PointerButton::Left {
+            // SAFETY: gives back what the press captured; harmless without a capture.
             unsafe {
                 let _ = ReleaseCapture();
             }
+            self.left_down = false;
         }
         self.pointer(kind, Some(button), position);
         let result = if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
@@ -676,7 +683,7 @@ impl PreviewWindow {
             started: Instant::now(),
             cursor: Cursor::Arrow,
             tracking_mouse: false,
-            captured: false,
+            left_down: false,
             timers: Rc::new(RefCell::new(TimerTable::default())),
             painting: false,
         }));
@@ -839,13 +846,14 @@ mod tests {
     use ssw_win::theme::{Win32Settings, read_system_theme};
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
     use windows::Win32::UI::Shell::{IPreviewHandlerFrame_Impl, PREVIEWHANDLERFRAMEINFO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_DBLCLKS, GetClassInfoExW, GetCursor, GetParent, HTCAPTION, SendMessageW, SetTimer,
+        WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    };
     #[cfg(feature = "fault-injection")]
     use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassInfoExW, GetCursor, GetParent, HTCAPTION, SendMessageW, SetTimer, WINDOW_EX_STYLE,
-        WS_OVERLAPPEDWINDOW,
-    };
     use windows::core::implement;
 
     use super::*;
@@ -1249,7 +1257,8 @@ mod tests {
     fn only_the_left_button_captures_the_mouse_and_x_buttons_answer_true() {
         let rig = rig("Hello selected world, a line of text.\n");
         let hwnd = rig.window.hwnd();
-        let captured = || rig.window.state.borrow().captured;
+        // SAFETY: a plain query of the thread's mouse capture.
+        let captured = || unsafe { GetCapture() } == hwnd;
         for (down, up) in [
             (WM_RBUTTONDOWN, WM_RBUTTONUP),
             (WM_MBUTTONDOWN, WM_MBUTTONUP),
@@ -1282,6 +1291,56 @@ mod tests {
             !captured(),
             "releasing the left button gives the mouse back"
         );
+    }
+
+    #[test]
+    fn a_press_after_the_capture_was_taken_away_captures_the_mouse_again() {
+        let rig = rig("Hello selected world, a line of text.\n");
+        let hwnd = rig.window.hwnd();
+        // SAFETY: a plain query of the thread's mouse capture.
+        let captured = || unsafe { GetCapture() } == hwnd;
+        send(hwnd, WM_LBUTTONDOWN, 1, pack(30, 40));
+        assert!(captured());
+        // Another window takes the mouse during the drag: the release of the button never comes.
+        // SAFETY: captures the mouse for the test host on its own thread.
+        unsafe { SetCapture(rig.host.0) };
+        assert!(!captured());
+        send(hwnd, WM_LBUTTONDOWN, 1, pack(30, 40));
+        assert!(captured(), "the next drag may leave the pane as well");
+        send(hwnd, WM_LBUTTONUP, 0, pack(30, 40));
+        assert!(!captured());
+    }
+
+    #[test]
+    fn a_drag_ends_when_the_pane_loses_the_mouse() {
+        let rig = rig(&long_document());
+        let hwnd = rig.window.hwnd();
+        let timers = Rc::clone(&rig.window.state.borrow().timers);
+        send(hwnd, WM_LBUTTONDOWN, 1, pack(30, 40));
+        send(hwnd, WM_MOUSEMOVE, 1, pack(300, 500));
+        assert_eq!(timers.borrow().len(), 1, "the drag scrolls the view");
+        // SAFETY: captures the mouse for the test host on its own thread.
+        unsafe { SetCapture(rig.host.0) };
+        assert!(timers.borrow().is_empty());
+        // The release went to the other window: a move is no drag any more.
+        send(hwnd, WM_MOUSEMOVE, 0, pack(300, 500));
+        assert!(timers.borrow().is_empty());
+        assert_eq!(send(hwnd, WM_CAPTURECHANGED, 0, 0), 0, "no press is open");
+        // SAFETY: gives back the capture of this thread.
+        unsafe { ReleaseCapture() }.unwrap();
+    }
+
+    #[test]
+    fn the_second_press_of_a_double_click_reaches_the_pane_as_a_press() {
+        let _rig = rig("Hello selected world, a line of text.\n");
+        let mut info = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a valid out structure with its size set and a constant class name.
+        unsafe { GetClassInfoExW(Some(module_handle()), CLASS_NAME, &mut info) }.unwrap();
+        // With CS_DBLCLKS the system turns it into WM_LBUTTONDBLCLK, which no click count sees.
+        assert_eq!(info.style.0 & CS_DBLCLKS.0, 0);
     }
 
     #[test]

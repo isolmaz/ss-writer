@@ -4,7 +4,7 @@
 mod settings_support;
 
 use settings_support::{Host, localizer};
-use ssw_ui::access::{AccessAction, Role};
+use ssw_ui::access::{AccessAction, AccessNode, Role};
 use ssw_ui::canvas::DrawOp;
 use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{
@@ -368,37 +368,60 @@ fn the_panel_is_one_access_tree() {
     assert!(canvas.is_balanced());
 }
 
-/// 300 unchanged lines: taller than the panel.
-fn long_hunk() -> DiffHunk {
-    let lines = (0..300)
-        .map(|n| {
-            line(
-                DiffLineKind::Context,
-                Some(n),
-                Some(n),
-                &format!("line {n}"),
-            )
-        })
+/// `count` unchanged lines; `text` writes each of them.
+fn unchanged(count: usize, text: impl Fn(usize) -> String) -> DiffHunk {
+    let lines = (0..count)
+        .map(|n| line(DiffLineKind::Context, Some(n), Some(n), &text(n)))
         .collect();
     DiffHunk {
         old_start: 0,
-        old_count: 300,
+        old_count: count,
         new_start: 0,
-        new_count: 300,
+        new_count: count,
         lines,
     }
 }
 
-/// Selects version 3 and gives it the long diff.
-fn open_with_a_long_diff(motion: Motion) -> (HistoryPanel, Host) {
+/// 300 unchanged lines: taller than the panel.
+fn long_hunk() -> DiffHunk {
+    unchanged(300, |n| format!("line {n}"))
+}
+
+/// 200 unchanged lines of nine words. Two words are too long for a line of the panel, so each
+/// line is much taller than its length suggests.
+fn ragged_hunk() -> DiffHunk {
+    unchanged(200, |n| vec![format!("{n:019}"); 9].join(" "))
+}
+
+/// Selects version 3 and gives it `hunk`.
+fn open_with_diff(motion: Motion, hunk: DiffHunk) -> (HistoryPanel, Host) {
     let mut panel = HistoryPanel::new(localizer(), motion);
     let mut host = Host::new(PANEL);
     panel.set_entries(entries());
     host.layout(&mut panel);
     select_first(&mut panel, &mut host);
-    assert!(panel.set_diff(3, vec![long_hunk()]));
+    assert!(panel.set_diff(3, vec![hunk]));
     host.layout(&mut panel);
     (panel, host)
+}
+
+/// Selects version 3 and gives it the long diff.
+fn open_with_a_long_diff(motion: Motion) -> (HistoryPanel, Host) {
+    open_with_diff(motion, long_hunk())
+}
+
+/// The list of changes.
+fn changes_list(host: &Host, panel: &HistoryPanel) -> AccessNode {
+    host.node(panel, Role::List, "Changes since this version")
+}
+
+/// The rows of the changes in view, top to bottom.
+fn changes(host: &Host, panel: &HistoryPanel) -> Vec<AccessNode> {
+    host.tree(panel)
+        .children(changes_list(host, panel).id)
+        .filter(|node| node.role == Role::ListItem)
+        .cloned()
+        .collect()
 }
 
 #[test]
@@ -567,6 +590,224 @@ fn assistive_technology_selects_versions_and_scrolls_the_changes() {
     assert!(host.perform(&mut panel, bar.id, AccessAction::SetRangeValue(max)));
     assert!(row_names(&host, &panel).contains(&"line 299".to_owned()));
     assert!(!host.perform(&mut panel, bar.id, AccessAction::Invoke));
+}
+
+#[test]
+fn a_very_large_diff_lays_out_only_the_rows_in_view() {
+    let (mut panel, mut host) = open();
+    select_first(&mut panel, &mut host);
+    let hunk = unchanged(50_000, |n| format!("line {n}"));
+    assert!(panel.set_diff(3, vec![hunk]));
+    host.engine.layouts.set(0);
+    host.layout(&mut panel);
+    let opening = host.engine.layouts.take();
+    assert!(opening < 100, "{opening} texts laid out");
+    for dy in [-400_000.0, -48.0, 200_000.0] {
+        host.wheel(&mut panel, Point::new(200.0, 400.0), dy);
+        let scrolling = host.engine.layouts.take();
+        assert!(scrolling < 100, "{scrolling} texts laid out");
+    }
+    assert!(!row_names(&host, &panel).contains(&"line 0".to_owned()));
+}
+
+#[test]
+fn scrolling_up_moves_the_rows_by_the_wheel_while_new_ones_get_their_height() {
+    let (mut panel, mut host) = open_with_diff(Motion::reduced(), ragged_hunk());
+    let list = changes_list(&host, &panel);
+    assert!(host.perform(&mut panel, list.id, AccessAction::Focus));
+    host.key(&mut panel, vk::END, Modifiers::NONE);
+    let shown = changes(&host, &panel);
+    let last = shown.last().expect("rows");
+    assert!(last.name.starts_with("0000000000000000199"));
+    assert!((last.bounds.bottom() - list.bounds.bottom()).abs() < 0.1);
+    for _ in 0..20 {
+        let before = changes(&host, &panel).remove(0);
+        host.wheel(&mut panel, list.bounds.center(), 48.0);
+        let after = changes(&host, &panel)
+            .into_iter()
+            .find(|row| row.id == before.id)
+            .expect("the row stays in view");
+        let moved = after.bounds.y - before.bounds.y;
+        assert!((moved - 48.0).abs() < 0.1, "moved by {moved}");
+    }
+}
+
+#[test]
+fn every_jump_to_the_end_reaches_the_last_row_whatever_its_height() {
+    let to_the_end: [fn(&mut HistoryPanel, &mut Host); 3] = [
+        |panel, host| {
+            let list = changes_list(host, panel);
+            let action = AccessAction::ScrollTo {
+                horizontal: None,
+                vertical: Some(100.0),
+            };
+            assert!(host.perform(panel, list.id, action));
+        },
+        |panel, host| {
+            let bar = host.node(panel, Role::ScrollBar, "Changes since this version");
+            let max = bar.patterns.range_value.expect("range").max;
+            assert!(host.perform(panel, bar.id, AccessAction::SetRangeValue(max)));
+        },
+        |panel, host| {
+            let bar = host.node(panel, Role::ScrollBar, "Changes since this version");
+            let grab = Point::new(bar.bounds.center().x, bar.bounds.y + 4.0);
+            let end = Point::new(grab.x, bar.bounds.bottom() + 50.0);
+            for (kind, at) in [
+                (PointerEventKind::Down, grab),
+                (PointerEventKind::Move, end),
+                (PointerEventKind::Up, end),
+            ] {
+                let event = PointerEvent {
+                    click_count: 1,
+                    ..PointerEvent::mouse(kind, Some(PointerButton::Left), at)
+                };
+                host.event(panel, Event::Pointer(event));
+            }
+        },
+    ];
+    for jump in to_the_end {
+        let (mut panel, mut host) = open_with_diff(Motion::reduced(), ragged_hunk());
+        jump(&mut panel, &mut host);
+        let list = changes_list(&host, &panel);
+        let shown = changes(&host, &panel);
+        let last = shown.last().expect("rows");
+        assert!(
+            last.name.starts_with("0000000000000000199"),
+            "{}",
+            last.name
+        );
+        assert!((last.bounds.bottom() - list.bounds.bottom()).abs() < 0.1);
+    }
+}
+
+#[test]
+fn a_new_width_keeps_the_place_in_the_changes() {
+    let (mut panel, mut host) = open_with_diff(Motion::reduced(), ragged_hunk());
+    let list = changes_list(&host, &panel);
+    assert!(host.perform(&mut panel, list.id, AccessAction::Focus));
+    for _ in 0..20 {
+        host.key(&mut panel, vk::PAGE_DOWN, Modifiers::NONE);
+    }
+    let first_line = |host: &Host, panel: &HistoryPanel| -> usize {
+        let name = &changes(host, panel)[0].name;
+        name[..19].parse().expect("the number of the line")
+    };
+    let before = first_line(&host, &panel);
+    assert!(before > 20, "{before}");
+    host.bounds.width = 700.0;
+    host.layout(&mut panel);
+    let after = first_line(&host, &panel);
+    assert!(
+        (before..=before + 3).contains(&after),
+        "{before} -> {after}"
+    );
+}
+
+#[test]
+fn a_very_long_line_is_shown_in_parts_that_together_are_the_line() {
+    let texts = ["word ".repeat(1000), "€".repeat(1500)];
+    let hunk = unchanged(2, |n| texts[n].clone());
+    let (mut panel, mut host) = open_with_diff(Motion::reduced(), hunk);
+    let list = changes_list(&host, &panel);
+    assert!(host.perform(&mut panel, list.id, AccessAction::Focus));
+    assert!(host.paint(&panel).texts().contains(&"1"));
+    let mut parts: Vec<AccessNode> = Vec::new();
+    for _ in 0..20 {
+        for row in changes(&host, &panel) {
+            if parts.iter().all(|part| part.id != row.id) {
+                parts.push(row);
+            }
+        }
+        host.key(&mut panel, vk::PAGE_DOWN, Modifiers::NONE);
+    }
+    // The header, then three parts of each line.
+    assert_eq!(parts.len(), 7);
+    let joined =
+        |parts: &[AccessNode]| -> String { parts.iter().map(|part| part.name.as_str()).collect() };
+    assert_eq!(joined(&parts[1..4]), texts[0]);
+    assert_eq!(joined(&parts[4..]), texts[1]);
+    // The end of the second line is in view, its number stands at the start.
+    assert!(!host.paint(&panel).texts().contains(&"2"));
+}
+
+#[test]
+fn tab_reaches_the_changes_and_the_arrow_and_page_keys_scroll_them() {
+    let (mut panel, mut host) = open_with_a_long_diff(Motion::reduced());
+    let list = changes_list(&host, &panel);
+    assert!(list.state.focusable && panel.owns(list.id));
+    let restore = host.node(&panel, Role::Button, "Restore this version").id;
+    let close = host.node(&panel, Role::Button, "Close").id;
+    let versions = panel.focus_id();
+    // The click that chose the version left the keyboard in the list of versions.
+    assert!(host.focus.is_focused(versions));
+    let ringed = |host: &Host, panel: &HistoryPanel| {
+        let ring = host.theme.tokens.focus_ring;
+        host.paint(panel).ops().any(|op| {
+            matches!(op, DrawOp::StrokeRoundedRect { rect, color, .. }
+                if *color == ring && rect.contains_rect(list.bounds))
+        })
+    };
+    assert!(!ringed(&host, &panel));
+    for (mods, stop) in [
+        (Modifiers::SHIFT, close),
+        (Modifiers::SHIFT, restore),
+        (Modifiers::NONE, close),
+        (Modifiers::NONE, versions),
+        (Modifiers::NONE, list.id),
+    ] {
+        assert!(host.key(&mut panel, vk::TAB, mods).handled);
+        assert!(host.focus.is_focused(stop));
+    }
+    assert!(ringed(&host, &panel));
+    assert!(changes_list(&host, &panel).state.focused);
+
+    for (key, first) in [
+        (vk::DOWN, "line 1"),
+        (vk::UP, "Lines 1–300 before, 1–300 now"),
+        (vk::PAGE_DOWN, "line 13"),
+        (vk::PAGE_UP, "Lines 1–300 before, 1–300 now"),
+    ] {
+        assert!(host.key(&mut panel, key, Modifiers::NONE).handled);
+        assert_eq!(changes(&host, &panel)[0].name, first);
+    }
+    host.key(&mut panel, vk::END, Modifiers::NONE);
+    let end = changes(&host, &panel);
+    assert_eq!(end.last().expect("rows").name, "line 299");
+    host.key(&mut panel, vk::HOME, Modifiers::NONE);
+    assert_eq!(changes(&host, &panel)[1].name, "line 0");
+    // Other keys and shortcuts are left to the window.
+    assert!(!host.key(&mut panel, vk::LEFT, Modifiers::NONE).handled);
+    assert!(!host.key(&mut panel, vk::DOWN, Modifiers::CTRL).handled);
+}
+
+#[test]
+fn a_click_in_the_changes_gives_them_the_keyboard() {
+    let (mut panel, mut host) = open_with_a_long_diff(Motion::reduced());
+    let list = changes_list(&host, &panel);
+    assert!(!host.focus.is_focused(list.id));
+    host.click(&mut panel, list.bounds.center());
+    assert!(host.focus.is_focused(list.id));
+}
+
+#[test]
+fn assistive_technology_focuses_and_scrolls_the_changes() {
+    let (mut panel, mut host) = open_with_a_long_diff(Motion::reduced());
+    let list = changes_list(&host, &panel);
+    let percent = |host: &Host, panel: &HistoryPanel| {
+        let scroll = changes_list(host, panel).patterns.scroll;
+        scroll.expect("the changes scroll").vertical_percent
+    };
+    assert_eq!(percent(&host, &panel), 0.0);
+    assert!(host.perform(&mut panel, list.id, AccessAction::Focus));
+    assert!(host.focus.is_focused(list.id));
+    let to_the_end = AccessAction::ScrollTo {
+        horizontal: None,
+        vertical: Some(100.0),
+    };
+    assert!(host.perform(&mut panel, list.id, to_the_end));
+    assert_eq!(percent(&host, &panel), 100.0);
+    assert!(row_names(&host, &panel).contains(&"line 299".to_owned()));
+    assert!(!host.perform(&mut panel, list.id, AccessAction::Invoke));
 }
 
 #[test]

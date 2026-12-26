@@ -247,6 +247,22 @@ fn invalid_numbers_block_the_export_until_fixed() {
 }
 
 #[test]
+fn tab_finds_back_into_the_dialog_when_the_focused_button_is_disabled() {
+    for (mods, entered) in [(Modifiers::NONE, "Format"), (Modifiers::SHIFT, "Cancel")] {
+        let (mut dialog, mut host) = defaults();
+        host.focus_control(&mut dialog, "Export");
+        let margin = host.control(&dialog, "Margins");
+        host.perform(&mut dialog, margin.id, AccessAction::SetValue("500".into()));
+        host.layout(&mut dialog);
+        assert_eq!(host.focus.focused(), None, "Export cannot be pressed");
+        host.key(&mut dialog, vk::TAB, mods);
+        let focused = host.focus.focused().expect("a control has the keyboard");
+        let node = host.tree(&dialog).node(focused).cloned().expect("a node");
+        assert_eq!(node.name, entered);
+    }
+}
+
+#[test]
 fn enter_exports_from_the_list_and_from_a_text_box() {
     let (mut dialog, mut host) = defaults();
     let list = host.node(&dialog, Role::List, "Format");
@@ -293,6 +309,39 @@ fn the_format_list_is_the_control_to_focus_when_the_dialog_opens() {
     let (dialog, host) = defaults();
     let list = host.node(&dialog, Role::List, "Format");
     assert_eq!(dialog.focus_id(), list.id);
+}
+
+#[test]
+fn tab_walks_through_the_controls_and_stays_in_the_dialog() {
+    // The options need more room than the window has: they scroll along.
+    let (mut dialog, mut host) = dialog_in(&ExportSettings::default(), SHORT);
+    host.focus.focus(dialog.focus_id());
+    let stops = [
+        "Page size",
+        "Margins",
+        "Base font size",
+        "Page numbers",
+        "Black text",
+        "Light theme",
+        "Include the title",
+        "Cancel",
+        "Export",
+        "Format",
+    ];
+    let tab = |dialog: &mut ExportDialog, host: &mut Host, mods: Modifiers| {
+        assert!(host.key(dialog, vk::TAB, mods).handled);
+        let focused = host.focus.focused().expect("a control has the keyboard");
+        let node = host.tree(dialog).node(focused).cloned().expect("a node");
+        assert!(!node.state.offscreen, "{} is out of view", node.name);
+        node.name
+    };
+    for stop in stops {
+        assert_eq!(tab(&mut dialog, &mut host, Modifiers::NONE), stop);
+    }
+    for stop in stops.iter().rev().skip(1) {
+        assert_eq!(tab(&mut dialog, &mut host, Modifiers::SHIFT), *stop);
+    }
+    assert!(dialog.take_events().is_empty());
 }
 
 #[test]

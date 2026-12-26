@@ -12,7 +12,7 @@ use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, W
 use super::anim::Motion;
 use super::button::Button;
 use super::scroll::{ScrollModel, WHEEL_STEP};
-use super::{Control, FONT_SIZE, focus_ring, glyph, layout_line, perform_focus};
+use super::{Control, FONT_SIZE, focus_ring, glyph, layout_line, perform_focus, text_on_fill};
 
 /// Height of the strip.
 pub const TAB_HEIGHT: f32 = 40.0;
@@ -51,7 +51,8 @@ pub enum TabEvent {
     NewTab,
     /// A drag moved the tab with this key to a new position.
     Reordered { key: u64, from: usize, to: usize },
-    /// A drag moved the tab with this key far enough off the strip to become its own window.
+    /// A drag released the tab with this key off the strip: it leaves for a window of its own or
+    /// for the strip it was dropped on.
     TornOff(u64),
     /// Right click on this tab.
     ContextMenu(u64),
@@ -59,12 +60,20 @@ pub enum TabEvent {
 
 #[derive(Debug, Clone, Copy)]
 struct Drag {
-    /// Index the dragged tab currently has.
-    index: usize,
+    /// Key of the dragged tab.
+    key: u64,
+    /// Its position before the drag.
+    from: usize,
     /// Distance from the tab's left edge to the pointer.
     grab: f32,
     start: Point,
-    torn: bool,
+}
+
+impl Drag {
+    /// Whether the pointer at `position` is far enough off the strip to take the tab with it.
+    fn is_off_strip(&self, position: Point) -> bool {
+        (position.y - self.start.y).abs() > TEAR_OFF_DISTANCE
+    }
 }
 
 /// A strip of tabs with a new-tab button.
@@ -165,7 +174,7 @@ impl TabStrip {
     pub fn set_active(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
-            self.reveal_active();
+            self.reveal(index);
         }
     }
 
@@ -217,7 +226,23 @@ impl TabStrip {
     /// The tab being dragged.
     #[must_use]
     pub fn dragging(&self) -> Option<usize> {
-        self.drag.map(|drag| drag.index)
+        self.drag.and_then(|drag| self.index_of(drag.key))
+    }
+
+    fn index_of(&self, key: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.key == key)
+    }
+
+    /// The tab or the new-tab button under `point` and its name, the text of its tooltip: the
+    /// title of a narrow tab is cut off.
+    #[must_use]
+    pub fn tooltip_at(&self, point: Point) -> Option<(Rect, &str)> {
+        let button = self.new_tab_rect();
+        if button.contains(point) {
+            return Some((button, self.new_button.label()));
+        }
+        let index = self.tab_at(point)?;
+        Some((self.tab_rect(index), self.tabs[index].title.as_str()))
     }
 
     /// The events since the last call, oldest first.
@@ -245,9 +270,10 @@ impl TabStrip {
         self.scroll.set_extent(viewport, content);
     }
 
-    fn reveal_active(&mut self) {
+    /// Scrolls tab `index` into view.
+    fn reveal(&mut self, index: usize) {
         let width = self.tab_width();
-        let left = self.active as f32 * width;
+        let left = index as f32 * width;
         self.scroll.ensure_visible(left, left + width);
     }
 
@@ -311,7 +337,13 @@ impl TabStrip {
             self.active = index;
             self.events.push(TabEvent::Activated(self.tabs[index].key));
         }
-        self.reveal_active();
+        self.reveal(self.active);
+    }
+
+    fn collect_new_tab(&mut self) {
+        if self.new_button.take_activated() {
+            self.events.push(TabEvent::NewTab);
+        }
     }
 
     fn close_visible(&self, index: usize) -> bool {
@@ -326,20 +358,46 @@ impl TabStrip {
         let forwarded = self
             .new_button
             .event(&mut cx.for_widget(new_id), &Event::Pointer(*event));
-        if self.new_button.take_activated() {
-            self.events.push(TabEvent::NewTab);
-        }
+        self.collect_new_tab();
         if forwarded.handled {
             return forwarded;
         }
         let tab = self.tab_at(event.position);
-        if event.kind == PointerEventKind::Move && (tab.is_some() || self.drag.is_some()) {
-            cx.set_cursor(Cursor::Hand);
-        }
         if event.kind == PointerEventKind::Move
             && let Some(drag) = self.drag
         {
+            // Off the strip the tab leaves it on release.
+            cx.set_cursor(if drag.is_off_strip(event.position) {
+                Cursor::SizeAll
+            } else {
+                Cursor::Hand
+            });
             self.drag_to(cx, drag, event.position);
+            return EventResult::handled();
+        }
+        if event.kind == PointerEventKind::Move && tab.is_some() {
+            cx.set_cursor(Cursor::Hand);
+        }
+        if event.kind == PointerEventKind::Up
+            && event.button == Some(PointerButton::Left)
+            && let Some(drag) = self.drag.take()
+        {
+            if drag.is_off_strip(event.position) && self.index_of(drag.key).is_some() {
+                self.events.push(TabEvent::TornOff(drag.key));
+            }
+            cx.release_pointer();
+            cx.invalidate(self.bounds);
+            return EventResult::handled();
+        }
+        if event.kind == PointerEventKind::Cancel
+            && let Some(drag) = self.drag.take()
+        {
+            if let Some(index) = self.index_of(drag.key) {
+                // Tabs may have been closed meanwhile.
+                self.reorder(index, drag.from.min(self.tabs.len() - 1));
+            }
+            cx.release_pointer();
+            cx.invalidate(self.bounds);
             return EventResult::handled();
         }
         match (event.kind, event.button) {
@@ -353,10 +411,10 @@ impl TabStrip {
                 } else {
                     self.activate(index);
                     self.drag = Some(Drag {
-                        index,
+                        key: self.tabs[index].key,
+                        from: index,
                         grab: event.position.x - self.tab_rect(index).x,
                         start: event.position,
-                        torn: false,
                     });
                     cx.capture_pointer();
                 }
@@ -381,12 +439,6 @@ impl TabStrip {
                 }
                 None => EventResult::ignored(),
             },
-            (PointerEventKind::Up, Some(PointerButton::Left)) if self.drag.is_some() => {
-                self.drag = None;
-                cx.release_pointer();
-                cx.invalidate(self.bounds);
-                EventResult::handled()
-            }
             (PointerEventKind::Move | PointerEventKind::Enter, _) => {
                 // Hovering a tab reveals its close button, so any tab's button can be hovered.
                 let close =
@@ -409,43 +461,50 @@ impl TabStrip {
     }
 
     /// Continues the tab drag `drag` (the current `self.drag`) to `position`.
-    fn drag_to(&mut self, cx: &mut EventCx, mut drag: Drag, position: Point) {
-        if drag.index >= self.tabs.len() {
+    fn drag_to(&mut self, cx: &mut EventCx, drag: Drag, position: Point) {
+        let Some(from) = self.index_of(drag.key) else {
             // The dragged tab was closed meanwhile.
             self.drag = None;
             cx.release_pointer();
             return;
+        };
+        if drag.is_off_strip(position) {
+            return;
         }
-        if !drag.torn && (position.y - drag.start.y).abs() > TEAR_OFF_DISTANCE {
-            drag.torn = true;
-            self.events
-                .push(TabEvent::TornOff(self.tabs[drag.index].key));
-        }
-        if !drag.torn {
-            let width = self.tab_width();
-            let left = position.x - drag.grab - self.bounds.x + self.scroll.offset();
-            let target = ((left / width + 0.5).floor().max(0.0) as usize).min(self.tabs.len() - 1);
-            if target != drag.index {
-                let tab = self.tabs.remove(drag.index);
-                let key = tab.key;
-                self.tabs.insert(target, tab);
-                if self.active == drag.index {
-                    self.active = target;
-                } else if drag.index < self.active && target >= self.active {
-                    self.active -= 1;
-                } else if drag.index > self.active && target <= self.active {
-                    self.active += 1;
-                }
-                self.events.push(TabEvent::Reordered {
-                    key,
-                    from: drag.index,
-                    to: target,
-                });
-                drag.index = target;
-            }
-        }
-        self.drag = Some(drag);
+        let width = self.tab_width();
+        let left = position.x - drag.grab - self.bounds.x + self.scroll.offset();
+        let to = ((left / width + 0.5).floor().max(0.0) as usize).min(self.tabs.len() - 1);
+        self.reorder(from, to);
         cx.invalidate(self.bounds);
+    }
+
+    /// Moves tab `from` to position `to` for the user and reports it.
+    fn reorder(&mut self, from: usize, to: usize) {
+        if to == from {
+            return;
+        }
+        self.move_tab(from, to);
+        self.events.push(TabEvent::Reordered {
+            key: self.tabs[to].key,
+            from,
+            to,
+        });
+    }
+
+    /// Moves tab `from` to position `to` without notifying the owner and scrolls to it. Both are
+    /// positions of tabs; the active tab stays the same tab.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && to >= self.active {
+            self.active -= 1;
+        } else if from > self.active && to <= self.active {
+            self.active += 1;
+        }
+        // Dragging on at an end of a strip that overflows reaches the tabs beyond it.
+        self.reveal(to);
     }
 
     fn wheel(&mut self, cx: &mut EventCx, event: &WheelEvent) -> EventResult {
@@ -499,20 +558,25 @@ impl TabStrip {
         }
         node.state.selected = index == self.active;
         node.state.disabled = !self.enabled;
-        node.state.focusable = false;
+        node.state.focusable = self.enabled;
         node.state.focused = cx.is_focused() && index == self.active;
         node.state.offscreen = !self.tabs_area().intersects(node.bounds);
         node.patterns.selection_item = true;
         node
     }
 
-    /// Carries out `action` on the tab whose access node has id `item`.
+    /// Carries out `action` on the tab or the new-tab button whose access node has id `item`.
     pub fn perform_item(
         &mut self,
         cx: &mut EventCx,
         item: WidgetId,
         action: &AccessAction,
     ) -> bool {
+        if item == self.new_button.id() {
+            let done = self.new_button.perform(&mut cx.for_widget(item), action);
+            self.collect_new_tab();
+            return done;
+        }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == item) else {
             return false;
         };
@@ -520,15 +584,14 @@ impl TabStrip {
             return false;
         }
         let done = match action {
-            AccessAction::Select => {
+            AccessAction::Select | AccessAction::Focus => {
                 self.activate(index);
-                cx.focus_self();
+                let id = self.id;
+                cx.for_widget(id).focus_self();
                 true
             }
             AccessAction::ScrollIntoView => {
-                let width = self.tab_width();
-                self.scroll
-                    .ensure_visible(index as f32 * width, (index as f32 + 1.0) * width);
+                self.reveal(index);
                 true
             }
             _ => false,
@@ -557,8 +620,13 @@ impl Widget for TabStrip {
     }
 
     fn arrange(&mut self, cx: &mut LayoutCx, bounds: Rect) {
+        let resized = bounds.width != self.bounds.width;
         self.bounds = bounds;
         self.update_extent();
+        // Only then: the user may have scrolled the active tab out of view.
+        if resized {
+            self.reveal(self.active);
+        }
         if self.enabled && !self.tabs.is_empty() {
             cx.add_tab_stop();
         }
@@ -612,10 +680,12 @@ impl Widget for TabStrip {
                     Dash::Solid,
                 );
             }
-            let color = if self.enabled {
-                tokens.text
-            } else {
+            let color = if !self.enabled {
                 tokens.text_disabled
+            } else if hovered && !active {
+                text_on_fill(cx.theme, tokens.text)
+            } else {
+                tokens.text
             };
             let title = layout_line(cx.text, cx.theme, &tab.title, FONT_SIZE);
             canvas.push_clip_rect(Rect::new(
@@ -628,12 +698,14 @@ impl Widget for TabStrip {
             canvas.pop_clip();
             let close = self.close_rect(index);
             if self.close_visible(index) {
+                let mut color = color;
                 if self.hover_close && hovered {
                     canvas.fill_rounded_rect(
                         close,
                         CornerRadii::uniform(tokens.metrics.control_radius),
                         tokens.hover_bg,
                     );
+                    color = text_on_fill(cx.theme, color);
                 }
                 if !(tab.dirty && !hovered) {
                     canvas.draw_icon(
@@ -674,6 +746,12 @@ impl Widget for TabStrip {
                 } else {
                     EventResult::ignored()
                 }
+            }
+            Event::Key(_) if self.enabled => {
+                let id = self.new_button.id();
+                let result = self.new_button.event(&mut cx.for_widget(id), e);
+                self.collect_new_tab();
+                result
             }
             Event::Focus(FocusEvent::Gained | FocusEvent::Lost) => {
                 cx.invalidate(self.bounds);
@@ -726,7 +804,7 @@ impl Widget for TabStrip {
 mod tests {
     use super::*;
     use crate::canvas::DrawOp;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     fn strip(count: u64, width: f32) -> (Harness, TabStrip) {
         let mut harness = Harness::new();
@@ -861,9 +939,15 @@ mod tests {
         assert_eq!(cursor_at(&mut harness, &mut strip, away), None);
         press(&mut harness, &mut strip, PointerButton::Left, tab);
         harness.requests.take_cursor();
+        // A dragged tab keeps the hand near its row and shows that it leaves the row farther away.
+        let near = Point::new(tab.x, strip.bounds.bottom() + 5.0);
+        assert_eq!(
+            cursor_at(&mut harness, &mut strip, near),
+            Some(Cursor::Hand)
+        );
         assert_eq!(
             cursor_at(&mut harness, &mut strip, away),
-            Some(Cursor::Hand)
+            Some(Cursor::SizeAll)
         );
         strip.set_enabled(false);
         assert_eq!(cursor_at(&mut harness, &mut strip, tab), None);
@@ -904,36 +988,34 @@ mod tests {
         );
         assert_eq!(strip.key_at(2), Some(10));
         assert_eq!(strip.active(), 2);
-        // Moving too far off the strip tears the tab off exactly once.
-        harness.pointer(
-            &mut strip,
-            PointerEventKind::Move,
-            None,
-            Point::new(first.x + 1000.0, first.y + 80.0),
-        );
-        harness.pointer(
-            &mut strip,
-            PointerEventKind::Move,
-            None,
-            Point::new(first.x + 50.0, first.y + 90.0),
-        );
-        let events = strip.take_events();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| **e == TabEvent::TornOff(10))
-                .count(),
-            1
-        );
-        assert_eq!(strip.key_at(2), Some(10), "no reordering once torn off");
+        // Too far off the strip nothing is reordered; the tab leaves it where it is released.
+        strip.take_events();
+        let off = Point::new(first.x + 50.0, first.y + 90.0);
+        harness.hover(&mut strip, off);
+        assert_eq!(harness.requests.take_cursor(), Some(Cursor::SizeAll));
+        assert_eq!(strip.key_at(2), Some(10));
+        assert_eq!(strip.take_events(), vec![]);
         harness.pointer(
             &mut strip,
             PointerEventKind::Up,
             Some(PointerButton::Left),
-            first,
+            off,
         );
+        assert_eq!(strip.take_events(), vec![TabEvent::TornOff(10)]);
         assert_eq!(strip.dragging(), None);
         assert!(!harness.capture.is_captured_by(strip.id()));
+        // Back on the strip before the release, it stays.
+        let last = strip.tab_rect(2).center();
+        press(&mut harness, &mut strip, PointerButton::Left, last);
+        harness.hover(&mut strip, off);
+        harness.pointer(
+            &mut strip,
+            PointerEventKind::Up,
+            Some(PointerButton::Left),
+            last,
+        );
+        assert_eq!(strip.take_events(), vec![]);
+        assert_eq!(strip.dragging(), None);
         // Dragging a tab left past an earlier active tab keeps the active tab selected.
         let (mut harness, mut strip) = self::strip(4, 800.0);
         strip.set_active(1);
@@ -955,10 +1037,10 @@ mod tests {
         let (mut harness, mut strip) = self::strip(3, 700.0);
         strip.set_active(1);
         strip.drag = Some(Drag {
-            index: 0,
+            key: 10,
+            from: 0,
             grab: 100.0,
             start: Point::new(100.0, 20.0),
-            torn: false,
         });
         harness.pointer(
             &mut strip,
@@ -968,10 +1050,10 @@ mod tests {
         );
         assert_eq!(strip.active(), 0);
         strip.drag = Some(Drag {
-            index: 2,
+            key: 10,
+            from: 2,
             grab: 100.0,
             start: Point::new(100.0, 20.0),
-            torn: false,
         });
         harness.pointer(
             &mut strip,
@@ -984,10 +1066,10 @@ mod tests {
         let (mut harness, mut strip) = self::strip(4, 800.0);
         let width = strip.tab_width();
         strip.drag = Some(Drag {
-            index: 1,
+            key: 11,
+            from: 1,
             grab: 0.0,
             start: Point::new(width, 20.0),
-            torn: false,
         });
         harness.pointer(
             &mut strip,
@@ -998,10 +1080,10 @@ mod tests {
         assert_eq!((strip.key_at(2), strip.active()), (Some(11), 0));
         strip.set_active(3);
         strip.drag = Some(Drag {
-            index: 2,
+            key: 11,
+            from: 2,
             grab: 0.0,
             start: Point::new(2.0 * width, 20.0),
-            torn: false,
         });
         harness.pointer(
             &mut strip,
@@ -1056,6 +1138,10 @@ mod tests {
                 mods: crate::input::Modifiers::NONE,
             })
         };
+        strip.set_enabled(false);
+        assert!(!harness.send(&mut strip, wheel(-30.0, true, over)).handled);
+        assert_eq!(strip.scroll_offset(), 0.0, "disabled");
+        strip.set_enabled(true);
         assert!(harness.send(&mut strip, wheel(-30.0, true, over)).handled);
         assert_eq!(strip.scroll_offset(), 30.0);
         assert!(
@@ -1295,6 +1381,46 @@ mod tests {
     }
 
     #[test]
+    fn kit_tabs_a_drag_that_loses_the_pointer_puts_the_tab_back() {
+        let (mut harness, mut strip) = strip(3, 700.0);
+        let left = Some(PointerButton::Left);
+        let gone = Point::new(-1.0, -1.0);
+        let first = strip.tab_rect(0).center();
+        press(&mut harness, &mut strip, PointerButton::Left, first);
+        harness.hover(&mut strip, Point::new(first.x + 400.0, first.y));
+        assert_eq!((strip.key_at(2), strip.active()), (Some(10), 2));
+        strip.take_events();
+        let lost = harness.pointer(&mut strip, PointerEventKind::Cancel, None, gone);
+        assert!(lost.handled);
+        assert_eq!(
+            strip.take_events(),
+            vec![TabEvent::Reordered {
+                key: 10,
+                from: 2,
+                to: 0
+            }]
+        );
+        assert_eq!((strip.key_at(0), strip.active()), (Some(10), 0));
+        assert_eq!(strip.dragging(), None);
+        assert!(!harness.capture.is_captured_by(strip.id()));
+        // The release arrives after all: nothing is torn off.
+        let off = Point::new(first.x, first.y + 90.0);
+        assert!(
+            !harness
+                .pointer(&mut strip, PointerEventKind::Up, left, off)
+                .handled
+        );
+        // Without a drag there is nothing to take back, nor for a tab that was closed.
+        let idle = harness.pointer(&mut strip, PointerEventKind::Cancel, None, gone);
+        assert!(!idle.handled);
+        press(&mut harness, &mut strip, PointerButton::Left, first);
+        strip.remove_tab(0);
+        harness.pointer(&mut strip, PointerEventKind::Cancel, None, gone);
+        assert_eq!(strip.take_events(), vec![]);
+        assert_eq!(strip.dragging(), None);
+    }
+
+    #[test]
     fn kit_tabs_a_closed_dragged_tab_ends_the_drag() {
         let (mut harness, mut strip) = strip(3, 700.0);
         let last = strip.tab_rect(2).center();
@@ -1308,6 +1434,113 @@ mod tests {
             Point::new(last.x + 5.0, last.y),
         );
         assert_eq!(strip.dragging(), None);
+        // The tab that took the place of the closed one is not dragged in its stead.
+        let first = strip.tab_rect(0).center();
+        press(&mut harness, &mut strip, PointerButton::Left, first);
+        strip.take_events();
+        strip.remove_tab(0);
+        harness.pointer(
+            &mut strip,
+            PointerEventKind::Up,
+            Some(PointerButton::Left),
+            Point::new(first.x, first.y + 90.0),
+        );
+        assert_eq!(strip.take_events(), vec![]);
+        assert!(!harness.capture.is_captured_by(strip.id()));
+    }
+
+    #[test]
+    fn kit_tabs_dragging_at_the_end_of_an_overflowing_strip_scrolls_on() {
+        let (mut harness, mut strip) = strip(10, 700.0);
+        // The viewport ends inside the seventh tab.
+        let seventh = Point::new(660.0, 20.0);
+        press(&mut harness, &mut strip, PointerButton::Left, seventh);
+        for _ in 0..5 {
+            harness.hover(&mut strip, Point::new(720.0, 20.0));
+        }
+        assert_eq!(strip.key_at(9), Some(16), "it reached the end");
+        assert_eq!(strip.tab_rect(9).right(), 668.0, "and is in view");
+    }
+
+    #[test]
+    fn kit_tabs_the_active_tab_stays_in_view_when_the_strip_is_resized() {
+        let (mut harness, mut strip) = strip(10, 1100.0);
+        strip.set_active(9);
+        harness.arrange(&mut strip, Rect::new(0.0, 0.0, 700.0, 40.0));
+        assert_eq!(strip.tab_rect(9).right(), 668.0);
+        // An arrange at the same size leaves the scrolling of the user alone.
+        strip.scroll.jump(0.0);
+        harness.arrange(&mut strip, Rect::new(0.0, 0.0, 700.0, 40.0));
+        assert_eq!(strip.scroll_offset(), 0.0);
+    }
+
+    #[test]
+    fn kit_tabs_the_new_tab_button_works_from_the_keyboard_and_for_assistive_technology() {
+        let (mut harness, mut strip) = strip(2, 700.0);
+        let button = strip.new_button.id();
+        harness.focus.focus(button);
+        assert!(harness.key(&mut strip, vk::RETURN).handled);
+        assert_eq!(strip.take_events(), vec![TabEvent::NewTab]);
+        assert!(!harness.key(&mut strip, vk::RIGHT).handled);
+        let mut cx = harness.event_cx(button);
+        assert!(strip.perform_item(&mut cx, button, &AccessAction::Invoke));
+        assert_eq!(strip.take_events(), vec![TabEvent::NewTab]);
+    }
+
+    #[test]
+    fn kit_tabs_focusing_a_tab_item_activates_it_and_focuses_the_strip() {
+        let (mut harness, mut strip) = strip(3, 700.0);
+        let item = strip.tabs[2].id;
+        // The caller addresses the item, not the strip.
+        let mut cx = harness.event_cx(item);
+        assert!(strip.perform_item(&mut cx, item, &AccessAction::Focus));
+        assert_eq!(strip.active(), 2);
+        assert_eq!(harness.focus.focused(), Some(strip.id()));
+        let tree = harness.tree(&strip);
+        let state = tree.node(item).expect("item").state;
+        assert!(state.focusable && state.focused);
+    }
+
+    #[test]
+    fn kit_tabs_name_what_is_under_the_pointer_for_the_tooltip() {
+        let (_, strip) = strip(2, 700.0);
+        let tab = strip.tab_rect(1);
+        assert_eq!(strip.tooltip_at(tab.center()), Some((tab, "doc1.md")));
+        let button = strip.new_tab_rect();
+        assert_eq!(strip.tooltip_at(button.center()), Some((button, "New tab")));
+        assert_eq!(strip.tooltip_at(Point::new(690.0, 20.0)), None);
+    }
+
+    #[test]
+    fn kit_tabs_hovered_titles_and_close_glyphs_are_readable_in_high_contrast() {
+        let (mut harness, mut strip) = strip(3, 700.0);
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        let colors = |harness: &mut Harness, strip: &TabStrip| {
+            harness
+                .paint(strip)
+                .ops()
+                .filter_map(|op| match op {
+                    DrawOp::Text { color, .. } | DrawOp::Icon { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Title and close glyph of the active tab, two titles, the new-tab glyph.
+        assert_eq!(colors(&mut harness, &strip), vec![tokens.text; 5]);
+        let close = strip.close_rect(1).center();
+        harness.hover(&mut strip, close);
+        assert_eq!(
+            colors(&mut harness, &strip),
+            vec![
+                tokens.text,
+                tokens.text,
+                tokens.hover_text,
+                tokens.hover_text,
+                tokens.text,
+                tokens.text,
+            ]
+        );
     }
 
     #[test]

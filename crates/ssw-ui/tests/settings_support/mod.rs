@@ -4,7 +4,7 @@
 // Every test crate uses a different subset of the helpers.
 #![allow(dead_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ssw_core::i18n::Localizer;
@@ -18,7 +18,9 @@ use ssw_ui::input::{
 use ssw_ui::services::MemoryClipboard;
 use ssw_ui::shell::settings::{DisplayKeyNames, LanguageChoice, SettingsEnv, SettingsWindow};
 use ssw_ui::shortcuts::CharProbe;
-use ssw_ui::text::MonoTextEngine;
+use ssw_ui::text::{
+    InlineObject, MonoTextEngine, StyledRange, TextLayout, TextLayoutEngine, TextStyle,
+};
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widget::{
     AccessCx, EventCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests,
@@ -79,11 +81,32 @@ pub fn settings_window(settings: Settings) -> SettingsWindow {
     SettingsWindow::new(settings, localizer(), settings_env())
 }
 
+/// [`MonoTextEngine`] counting the texts it lays out.
+#[derive(Default)]
+pub struct CountingEngine {
+    engine: MonoTextEngine,
+    pub layouts: Cell<usize>,
+}
+
+impl TextLayoutEngine for CountingEngine {
+    fn layout(
+        &self,
+        text: &str,
+        base: &TextStyle,
+        ranges: &[StyledRange],
+        objects: &[InlineObject],
+        max_width: f32,
+    ) -> Box<dyn TextLayout> {
+        self.layouts.set(self.layouts.get() + 1);
+        self.engine.layout(text, base, ranges, objects, max_width)
+    }
+}
+
 /// Lays a root control out in a fixed window and routes events like the real host: the layout is
 /// redone after every event so enabled states, tab stops and scrolling are always current.
 pub struct Host {
     pub theme: Theme,
-    pub engine: MonoTextEngine,
+    pub engine: CountingEngine,
     pub focus: FocusManager,
     pub capture: PointerCapture,
     pub requests: Requests,
@@ -94,7 +117,7 @@ impl Host {
     pub fn new(bounds: Rect) -> Self {
         Self {
             theme: Theme::light(DEFAULT_ACCENT),
-            engine: MonoTextEngine::default(),
+            engine: CountingEngine::default(),
             focus: FocusManager::new(),
             capture: PointerCapture::new(),
             requests: Requests::new(),

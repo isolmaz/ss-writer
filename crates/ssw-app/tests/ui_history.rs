@@ -20,22 +20,28 @@ use ssw_app::ui::host::{UiApp, UiOptions, UiServices};
 use ssw_app::ui::scripted_services::{Answer, DialogKind, ScriptedServices};
 use ssw_app::ui::shell_view::ShellAction;
 use ssw_app::workers::WindowId;
-use ssw_core::command::CommandId;
+use ssw_core::command::{CommandGroup, CommandId};
+use ssw_core::edit::Selection;
 use ssw_io::encoding::TextFormat;
 use ssw_io::history::{SnapshotInfo, SnapshotOutcome, SnapshotReason};
 use ssw_io::recovery::{MANIFEST_NAME, RecoveryDoc, RecoveryKind, now_millis};
-use ssw_ui::access::{AccessNode, AccessTree, Role};
+use ssw_ui::access::{AccessAction, AccessNode, AccessTree, Role};
 use ssw_ui::canvas::RecordingCanvas;
 use ssw_ui::geometry::Point;
-use ssw_ui::input::{Event, PointerButton, PointerEvent, PointerEventKind};
+use ssw_ui::input::{
+    Event, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind, TextInput, vk,
+};
 use ssw_ui::services::{Clock, FakeClock, MemoryClipboard, MessageBoxResult};
 use ssw_ui::shell::banners::BannerKind;
+use ssw_ui::shell::layout::Pane;
 use ssw_ui::shell::tabs::TabsEvent;
 use ssw_ui::shell::titlebar::TitleEvent;
 use ssw_ui::text::MonoTextEngine;
-use ssw_ui::widgets::SharedClipboard;
+use ssw_ui::widget::WidgetId;
+use ssw_ui::widgets::{Control, SharedClipboard};
 use ssw_win::dragdrop::OleGuard;
 use ssw_win::gfx::Driver;
+use ssw_win::locale::local_date_time;
 use ssw_win::menus::{PopupHost, PopupRequest};
 use ssw_win::window::current_os_version;
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
@@ -43,6 +49,12 @@ use windows::Win32::UI::WindowsAndMessaging::HMENU;
 /// 2020-01-01 12:30:00 UTC: far older than the snapshots the flows take while a test runs (they
 /// use the clock), so the versions a test stores itself are listed after those.
 const T1: i64 = 1_577_881_800;
+
+/// The time of day the history shows for `unix_seconds`, on the clocks of this computer.
+fn local_time(unix_seconds: i64) -> String {
+    let (.., hour, minute) = local_date_time(unix_seconds).unwrap();
+    format!(" {hour:02}:{minute:02}")
+}
 
 /// Autosave would write the unsaved edits these tests keep.
 const NO_AUTOSAVE: &str = r#"{"general":{"autosave":false}}"#;
@@ -250,27 +262,63 @@ impl Rig {
             .unwrap_or_else(|| panic!("no {role:?} named {name:?}"))
     }
 
-    /// A click: the actions the window content reports are carried out like the loop owner does.
-    fn click(&self, at: Point) {
+    /// Delivers `event`: the actions the window content reports are carried out like the loop
+    /// owner does.
+    fn send(&self, event: &Event) {
         let window = self.window();
+        let actions = window.view.borrow_mut().event(event, &self.engine);
+        for action in actions {
+            self.controller.handle_action(window.id, action);
+        }
+    }
+
+    fn click(&self, at: Point) {
         for kind in [PointerEventKind::Down, PointerEventKind::Up] {
             let event = PointerEvent {
                 click_count: 1,
                 ..PointerEvent::mouse(kind, Some(PointerButton::Left), at)
             };
-            let actions = window
-                .view
-                .borrow_mut()
-                .event(&Event::Pointer(event), &self.engine);
-            for action in actions {
-                self.controller.handle_action(window.id, action);
-            }
+            self.send(&Event::Pointer(event));
         }
+    }
+
+    fn key(&self, vk: u16) {
+        self.send(&Event::Key(KeyEvent::press(vk, Modifiers::NONE)));
+    }
+
+    fn type_text(&self, text: &str) {
+        self.send(&Event::Text(TextInput(text.to_owned())));
+    }
+
+    /// F6 until `pane` has the keyboard.
+    fn go_to(&self, pane: Pane) {
+        while self.window().view.borrow_mut().next_pane(true) != pane {}
+        self.tree();
+    }
+
+    /// The control that has the keyboard after a layout, and its pane.
+    fn keyboard(&self) -> (Option<WidgetId>, Pane) {
+        self.tree();
+        let window = self.window();
+        let view = window.view.borrow();
+        (view.focused_widget(), view.focused_pane())
     }
 
     fn press(&self, name: &str) {
         let node = self.find(Role::Button, name);
         self.click(node.bounds.center());
+    }
+
+    /// What assistive technology does to the node `id`.
+    fn act(&self, id: WidgetId, action: &AccessAction) {
+        let window = self.window();
+        let actions = window
+            .view
+            .borrow_mut()
+            .perform_access(id, action, &self.engine);
+        for action in actions {
+            self.controller.handle_action(window.id, action);
+        }
     }
 
     /// Presses the button `name` of the banner `kind`.
@@ -393,12 +441,12 @@ fn the_history_lists_the_versions_newest_first_and_shows_what_changed() {
                 .collect();
             assert_eq!(listed, [(newer, 23), (old, 17)]);
             assert!(
-                panel.entries()[0].time.ends_with(" 12:40 UTC"),
+                panel.entries()[0].time.ends_with(&local_time(T1 + 600)),
                 "{}",
                 panel.entries()[0].time
             );
             assert!(
-                panel.entries()[1].time.ends_with(" 12:30 UTC"),
+                panel.entries()[1].time.ends_with(&local_time(T1)),
                 "{}",
                 panel.entries()[1].time
             );
@@ -407,11 +455,11 @@ fn the_history_lists_the_versions_newest_first_and_shows_what_changed() {
         let rows = rig.version_rows();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(
-            rows[0].contains("12:40 UTC") && rows[0].ends_with("23 bytes"),
+            rows[0].contains(&local_time(T1 + 600)) && rows[0].ends_with("23 bytes"),
             "{rows:?}"
         );
         assert!(
-            rows[1].contains("12:30 UTC") && rows[1].ends_with("17 bytes"),
+            rows[1].contains(&local_time(T1)) && rows[1].ends_with("17 bytes"),
             "{rows:?}"
         );
 
@@ -519,7 +567,7 @@ fn the_version_history_command_opens_the_panel_of_the_active_document() {
         let rows = rig.version_rows();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(
-            rows[0].contains("12:30 UTC") && rows[0].ends_with("5 bytes"),
+            rows[0].contains(&local_time(T1)) && rows[0].ends_with("5 bytes"),
             "{rows:?}"
         );
     });
@@ -1172,4 +1220,255 @@ fn the_activation_request_of_a_window_reloads_what_another_program_changed() {
         },
     );
     assert_eq!(code, 0);
+}
+
+#[test]
+fn the_panes_beside_the_open_history_take_the_keyboard_and_the_covered_editor_never_does() {
+    let files = [("a.md", "alpha\n"), ("b.md", "beta\n")];
+    with_rig(NO_AUTOSAVE, &files, nothing, |rig| {
+        let path = rig.path();
+        let folder = path.parent().expect("a folder");
+        rig.controller.show_workspace(&rig.window(), folder);
+        rig.settle();
+        rig.snapshot("old\n", T1);
+        rig.controller.open_history(rig.id(), None);
+        let versions = rig.find(Role::List, "Saved versions").id;
+        let in_history = (Some(versions), Pane::Editor);
+        assert_eq!(rig.keyboard(), in_history);
+
+        // The arrow keys move in the tree of the sidebar while the history stays open.
+        let selected = || {
+            let window = rig.window();
+            let view = window.view.borrow();
+            view.sidebar().expect("the sidebar").selected_key()
+        };
+        rig.go_to(Pane::Sidebar);
+        let before = selected();
+        rig.key(vk::DOWN);
+        assert!(selected().is_some() && selected() != before);
+        rig.type_text("x");
+        assert!(rig.history_open());
+
+        // The keyboard that goes to the editor pane, by F6 or from assistive technology, is in
+        // the history that covers it.
+        rig.go_to(Pane::Editor);
+        assert_eq!(rig.keyboard(), in_history);
+        rig.type_text("x");
+        let editor = {
+            let window = rig.window();
+            let view = window.view.borrow();
+            view.active_tab().expect("a tab").editor.id()
+        };
+        rig.act(editor, &AccessAction::Focus);
+        rig.type_text("x");
+        assert_eq!(rig.keyboard(), in_history);
+        assert_eq!(rig.text(), "alpha\n");
+
+        // A click on a version takes the keyboard back from the sidebar.
+        rig.go_to(Pane::Sidebar);
+        rig.select_version("4 bytes");
+        assert_eq!(rig.keyboard(), in_history);
+
+        // The closed history leaves the keyboard to the editor.
+        rig.key(vk::ESCAPE);
+        assert!(!rig.history_open());
+        rig.type_text("x");
+        assert!(rig.text().contains('x'));
+    });
+}
+
+#[test]
+fn a_click_in_the_title_bar_leaves_the_keyboard_to_the_open_history() {
+    let files = [("a.md", "first\n"), ("b.md", "second\n")];
+    with_rig(NO_AUTOSAVE, &files, nothing, |rig| {
+        let other = rig.path().with_file_name("b.md");
+        rig.controller.open_file(&rig.window(), &other).unwrap();
+        rig.controller.refresh_all();
+        rig.controller.open_history(rig.id(), None);
+        let versions = rig.find(Role::List, "Saved versions").id;
+        let tab = |name: &str| {
+            let tree = rig.tree();
+            let mut tabs = tree
+                .nodes()
+                .iter()
+                .filter(|node| node.role == Role::TabItem);
+            let tab = tabs.find(|node| node.name.contains(name)).expect("the tab");
+            tab.bounds.center()
+        };
+        // The tab of the document whose versions are listed.
+        rig.click(tab("b"));
+        rig.type_text("x");
+        rig.key(vk::DELETE);
+        assert_eq!(rig.tab_texts(), ["first\n", "second\n"]);
+        assert!(rig.history_open());
+        assert_eq!(rig.keyboard(), (Some(versions), Pane::Editor));
+        // Another tab closes the history: what is typed is for the document it shows.
+        rig.click(tab("a"));
+        rig.type_text("x");
+        assert!(!rig.history_open());
+        assert_eq!(rig.tab_texts(), ["xfirst\n", "second\n"]);
+    });
+}
+
+#[test]
+fn what_the_find_bar_does_not_use_never_reaches_the_editor_under_the_history() {
+    with_rig(NO_AUTOSAVE, &[("a.md", "alpha\n")], nothing, |rig| {
+        rig.snapshot("old\n", T1);
+        rig.controller.open_history(rig.id(), None);
+        rig.tree();
+        rig.window().view.borrow_mut().open_find(false);
+        let option = rig.find(Role::ToggleButton, "Match case").id;
+        rig.act(option, &AccessAction::Focus);
+        assert_eq!(rig.keyboard(), (Some(option), Pane::Editor));
+        rig.type_text("x");
+        rig.key(vk::DELETE);
+        rig.key(vk::RETURN);
+        assert_eq!(rig.text(), "alpha\n");
+        assert!(rig.history_open());
+    });
+}
+
+#[test]
+fn the_clipboard_keys_leave_the_document_under_the_open_history_alone() {
+    with_rig(NO_AUTOSAVE, &[("a.md", "alpha\n")], nothing, |rig| {
+        rig.snapshot("old\n", T1);
+        rig.controller
+            .run_command(rig.id(), CommandId::EditSelectAll);
+        let x = ssw_core::keymap::vk::X;
+        let cut = || rig.send(&Event::Key(KeyEvent::press(x, Modifiers::CTRL)));
+        rig.controller.open_history(rig.id(), None);
+        rig.tree();
+        // The list of versions has the keyboard, then an option of the find bar.
+        cut();
+        assert_eq!(rig.text(), "alpha\n");
+        rig.window().view.borrow_mut().open_find(false);
+        let option = rig.find(Role::ToggleButton, "Match case").id;
+        rig.act(option, &AccessAction::Focus);
+        cut();
+        assert_eq!(rig.text(), "alpha\n");
+        // Without the panels the same key cuts what is selected.
+        rig.key(vk::ESCAPE);
+        rig.key(vk::ESCAPE);
+        assert!(!rig.history_open());
+        cut();
+        assert_eq!(rig.text(), "");
+    });
+}
+
+#[test]
+fn no_command_edits_the_document_under_the_open_history() {
+    use CommandId as C;
+    // The edit and table commands that leave the text as it is.
+    const READING: [CommandId; 10] = [
+        C::EditCopy,
+        C::EditSelectAll,
+        C::EditCopyAsPlainText,
+        C::EditCopyAsMarkdown,
+        C::EditCopyAsRichText,
+        C::EditCopyAsHtml,
+        C::TableCopyAsMarkdown,
+        C::TableCopyAsCsv,
+        C::TableCopyAsHtml,
+        C::TableEditRaw,
+    ];
+    let files = [
+        ("a.md", "| a | b |\n| --- | --- |\n| one | two |\n"),
+        ("b.json", "{\"a\":1}\n"),
+    ];
+    with_rig(NO_AUTOSAVE, &files, nothing, |rig| {
+        for (name, text) in files {
+            let path = rig.path().with_file_name(name);
+            rig.controller.open_file(&rig.window(), &path).unwrap();
+            // There is something to undo, to redo, to cut and to format.
+            rig.set_text(&format!("{text}\n1\n"));
+            rig.set_text(&format!("{text}\n2\n"));
+            rig.controller.run_command(rig.id(), C::EditUndo);
+            rig.active()
+                .document()
+                .borrow_mut()
+                .set_selections(Selection::new(2, 3), &[]);
+            let covered = rig.text();
+            let enabled =
+                |command: CommandId| rig.controller.menu_state(&rig.window()).enabled(command);
+            let pill = || rig.window().view.borrow().titlebar().format_enabled();
+            assert!(enabled(C::EditUndo) && enabled(C::EditRedo) && enabled(C::SearchReplace));
+            assert_eq!(enabled(C::EditFormatDocument), name == "b.json");
+
+            rig.controller.open_history(rig.id(), None);
+            rig.controller.refresh_all();
+            for &command in CommandId::ALL {
+                let in_text = matches!(
+                    command.group(),
+                    CommandGroup::Edit | CommandGroup::Format | CommandGroup::Table
+                );
+                if command != C::SearchReplace && (!in_text || READING.contains(&command)) {
+                    continue;
+                }
+                assert!(!enabled(command), "{command:?} is offered");
+                let outcome = rig.controller.run_command(rig.id(), command);
+                assert!(matches!(outcome, Dispatch::Unhandled), "{command:?} ran");
+                assert_eq!(rig.text(), covered, "{command:?}");
+            }
+            for command in READING {
+                assert!(enabled(command), "{command:?}");
+            }
+            assert!(enabled(C::FileSave) && enabled(C::SearchFind));
+            assert!(!pill());
+            // The find bar searches the text but does not offer to replace in it.
+            rig.window().view.borrow_mut().open_find(true);
+            rig.tree();
+            let replacing = {
+                let window = rig.window();
+                let view = window.view.borrow();
+                view.overlays().find().is_replace_open()
+            };
+            assert!(!replacing);
+
+            rig.key(vk::ESCAPE);
+            rig.key(vk::ESCAPE);
+            assert!(!rig.history_open());
+            assert_eq!(pill(), name == "a.md");
+            rig.controller.run_command(rig.id(), C::EditRedo);
+            assert_eq!(rig.text(), format!("{text}\n2\n"));
+        }
+    });
+}
+
+#[test]
+fn opening_the_history_closes_the_link_popup_over_the_text() {
+    with_rig(NO_AUTOSAVE, &[("a.md", "alpha\n")], nothing, |rig| {
+        rig.controller
+            .run_command(rig.id(), CommandId::EditSelectAll);
+        rig.controller.run_command(rig.id(), CommandId::FormatLink);
+        let shown = || {
+            let window = rig.window();
+            let view = window.view.borrow();
+            view.overlays().link().is_visible()
+        };
+        assert!(shown());
+        rig.controller.open_history(rig.id(), None);
+        assert!(!shown());
+    });
+}
+
+#[test]
+fn assistive_technology_selects_and_restores_a_version() {
+    let v1 = "alpha\nbeta\ngamma\n";
+    with_rig(NO_AUTOSAVE, &[("notes.md", v1)], nothing, |rig| {
+        rig.snapshot(v1, T1);
+        rig.set_text("alpha\n");
+        rig.controller.open_history(rig.id(), None);
+        let tree = rig.tree();
+        let version = tree
+            .nodes()
+            .iter()
+            .find(|node| node.role == Role::ListItem && node.name.ends_with("17 bytes"))
+            .expect("the version is listed");
+        rig.act(version.id, &AccessAction::Select);
+        rig.settle();
+        let restore = rig.find(Role::Button, "Restore this version");
+        rig.act(restore.id, &AccessAction::Invoke);
+        assert_eq!(rig.text(), v1);
+        assert!(!rig.history_open());
+    });
 }

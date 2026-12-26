@@ -26,8 +26,10 @@ fn read_only(text: &str) -> Harness {
 fn the_flag_is_off_by_default_and_reported() {
     let mut h = Harness::new(TEXT);
     assert!(!h.view.is_read_only());
+    assert!(!h.access().state.read_only);
     h.view.set_read_only(true);
     assert!(h.view.is_read_only());
+    assert!(h.access().state.read_only, "screen readers can tell");
     h.view.set_read_only(false);
     assert!(!h.view.is_read_only());
 }

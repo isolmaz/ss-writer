@@ -47,6 +47,8 @@ pub use shortcuts_page::{DisplayKeyNames, KeyNames};
 
 /// Width of the navigation column.
 const NAV_WIDTH: f32 = 220.0;
+/// Largest share of the window the navigation column takes: a narrow window leaves the page room.
+const NAV_SHARE: f32 = 0.3;
 /// Padding around the navigation list.
 const NAV_PAD: f32 = 8.0;
 /// Height of a navigation row.
@@ -395,6 +397,7 @@ impl SettingsWindow {
     /// Rebuilds the forms from the settings (the controls start from the stored values).
     fn rebuild_forms(&mut self) {
         self.language_options = language_options(&self.loc, &self.env, &self.settings);
+        let old = std::mem::take(&mut self.forms);
         self.forms = SettingsSection::ALL
             .iter()
             .copied()
@@ -407,6 +410,10 @@ impl SettingsWindow {
                     &self.language_options,
                     section,
                 );
+                let form = match find_form(&old, section) {
+                    Some(old) => form.keep_ids(old),
+                    None => form,
+                };
                 (section, form)
             })
             .collect();
@@ -444,7 +451,7 @@ impl SettingsWindow {
     /// Shows every text in the language of `loc` (after the user picked another language).
     pub fn relocalize(&mut self, loc: Rc<Localizer>) {
         self.loc = loc;
-        self.nav = Self::build_nav(&self.loc, self.env.motion);
+        self.nav = Self::build_nav(&self.loc, self.env.motion).with_id(self.nav.id());
         self.nav.select(self.section_index());
         self.scroll = FormScroll::new(self.loc.text("settings-scroll"), self.env.motion);
         self.shortcuts = ShortcutsPage::new(
@@ -480,6 +487,7 @@ impl SettingsWindow {
         if section != self.section {
             self.section = section;
             self.scroll.reset();
+            self.shortcuts.cancel_capture();
         }
     }
 
@@ -661,7 +669,7 @@ impl Widget for SettingsWindow {
         self.nav_rect = Rect::new(
             bounds.x,
             bounds.y,
-            NAV_WIDTH.min(bounds.width),
+            NAV_WIDTH.min(bounds.width * NAV_SHARE),
             bounds.height,
         );
         self.page_rect = Rect::new(

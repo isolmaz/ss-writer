@@ -499,7 +499,7 @@ pub fn metrics_for(scenario: &str, runs: &[Value]) -> Vec<Metric> {
             metric(
                 "tree_visible_ms",
                 per_run(&|r| between(r, "folder_open_begin", "tree_presented")),
-                None,
+                limit(300.0, "§14: tree visible < 300 ms"),
             ),
             metric(
                 "index_ms",
@@ -834,6 +834,10 @@ mod tests {
         assert_eq!(typing[0].values, [10.0, 30.0, 10.0, 30.0]);
         assert_eq!(typing[0].target.as_ref().unwrap().limit, 20.0);
         assert_eq!(typing[0].verdict(), Verdict::Fail);
+        let slow = json!({ "marks": { "folder_open_begin": 100.0, "tree_presented": 401.0 } });
+        let tree = metrics_for("folder-10k", &[slow]);
+        assert_eq!(tree[0].values, [301.0]);
+        assert_eq!(tree[0].verdict(), Verdict::Fail, "300 ms is the limit");
         // A run without the marks contributes nothing instead of a bogus value.
         let sparse = metrics_for("folder-10k", &[json!({ "marks": {} })]);
         assert!(sparse.iter().all(|m| m.values.is_empty()));

@@ -7,21 +7,37 @@
 //! panics on malformed input: unbalanced groups, truncated escapes and absurd nesting are
 //! tolerated.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use crate::doc::md::flank;
+use ssw_core::markdown::ast::HighlightColor;
+
+use crate::assets::is_unsafe_link;
+use crate::doc::fields::hyperlink;
+use crate::doc::md::{self, Align, Block, Ctx, Fmt, Inline, MAX_NUMBER};
+use crate::docx::styles::{is_mono_font, is_quote_style};
 use crate::import::{Asset, ImportError, ImportResult, LossKind, fit_table};
+use crate::odt::styles::highlight_from_hex;
 
 /// Group nesting beyond this depth is ignored (the groups are still balanced).
 const MAX_DEPTH: usize = 256;
+/// Counter of the list items that name no list (`\ls`).
+const NO_LIST: i32 = -1;
+/// Twips of one CSS pixel.
+const TWIPS_PER_PX: i64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dest {
     Body,
     Skip,
     FontTable,
+    ColorTable,
     Stylesheet,
     Pict,
+    /// Shape properties of a picture: pairs of a name and a value.
+    PictProps,
+    PropName,
+    PropValue,
     Footnote,
     FldInst,
     ListTable,
@@ -37,6 +53,11 @@ struct State {
     ul: bool,
     strike: bool,
     hidden: bool,
+    /// Deleted by a tracked change.
+    deleted: bool,
+    /// Superscript or subscript.
+    shifted: bool,
+    highlight: Option<HighlightColor>,
     uc: usize,
     font: i32,
     group_start: bool,
@@ -46,8 +67,13 @@ struct State {
     ls: Option<i32>,
     ilvl: usize,
     intbl: bool,
+    align: Align,
+    /// Left indent in twips.
+    left: i32,
+    /// The paragraph has a line above or below it.
+    ruled: bool,
     /// Destination of the HYPERLINK field whose result this group is part of.
-    link: Option<String>,
+    link: Option<Rc<str>>,
 }
 
 impl State {
@@ -59,6 +85,9 @@ impl State {
             ul: false,
             strike: false,
             hidden: false,
+            deleted: false,
+            shifted: false,
+            highlight: None,
             uc: 1,
             font: -1,
             group_start: false,
@@ -68,20 +97,18 @@ impl State {
             ls: None,
             ilvl: 0,
             intbl: false,
+            align: Align::None,
+            left: 0,
+            ruled: false,
             link: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A piece of a paragraph and the link it belongs to.
 struct Run {
-    bold: bool,
-    italic: bool,
-    ul: bool,
-    strike: bool,
-    link: Option<String>,
-    raw: bool,
-    text: String,
+    inline: Inline,
+    link: Option<Rc<str>>,
 }
 
 enum Token<'a> {
@@ -92,6 +119,8 @@ enum Token<'a> {
     Symbol(char),
     Star,
     Text(&'a [u8]),
+    /// The data behind `\binN`.
+    Binary(&'a [u8]),
 }
 
 struct Tokenizer<'a> {
@@ -158,6 +187,13 @@ impl<'a> Tokenizer<'a> {
             if self.data.get(self.pos) == Some(&b' ') {
                 self.pos += 1;
             }
+            if name == "bin" {
+                let len = param.map_or(0, |n| n.max(0) as usize);
+                let rest = &self.data[self.pos..];
+                let bytes = &rest[..len.min(rest.len())];
+                self.pos += bytes.len();
+                return Token::Binary(bytes);
+            }
             return Token::Word(name, param);
         }
         self.pos += 1;
@@ -186,6 +222,38 @@ impl<'a> Tokenizer<'a> {
 
 fn hex_value(b: u8) -> Option<u8> {
     char::from(b).to_digit(16).map(|d| d as u8)
+}
+
+/// The character a control word stands for.
+fn special_char(name: &str) -> Option<char> {
+    Some(match name {
+        "emdash" => '\u{2014}',
+        "endash" => '\u{2013}',
+        "bullet" => '\u{2022}',
+        "lquote" => '\u{2018}',
+        "rquote" => '\u{2019}',
+        "ldblquote" => '\u{201c}',
+        "rdblquote" => '\u{201d}',
+        "emspace" => '\u{2003}',
+        "enspace" => '\u{2002}',
+        "qmspace" => '\u{2005}',
+        "zwbo" => '\u{200b}',
+        "zwnj" => '\u{200c}',
+        "zwj" => '\u{200d}',
+        "ltrmark" => '\u{200e}',
+        "rtlmark" => '\u{200f}',
+        "zwnbo" => '\u{2060}',
+        _ => return None,
+    })
+}
+
+/// Whether `b` is the first byte of a two-byte character in an East Asian code page.
+fn is_lead_byte(codepage: u32, b: u8) -> bool {
+    match codepage {
+        932 => matches!(b, 0x81..=0x9F | 0xE0..=0xFC),
+        936 | 949 | 950 => matches!(b, 0x81..=0xFE),
+        _ => false,
+    }
 }
 
 fn codepage_for_charset(charset: i32) -> Option<u32> {
@@ -232,56 +300,10 @@ fn decode_bytes(codepage: u32, bytes: &[u8]) -> String {
     enc.decode_without_bom_handling(bytes).0.into_owned()
 }
 
-/// Escapes Markdown-significant characters in plain text.
-fn escape_md(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(
-            c,
-            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>' | '~' | '$' | '|'
-        ) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Escapes a leading character that would start a block construct.
-fn escape_line_start(text: &str) -> String {
-    let trimmed = text.trim_start();
-    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-    let after_digits = trimmed[digits..].chars().next();
-    if trimmed.starts_with('#')
-        || trimmed.starts_with("- ")
-        || trimmed.starts_with("+ ")
-        || trimmed.starts_with("\\>")
-    {
-        return format!("\\{trimmed}");
-    }
-    if digits > 0 && matches!(after_digits, Some('.' | ')')) {
-        return format!("{}\\{}", &trimmed[..digits], &trimmed[digits..]);
-    }
-    text.to_string()
-}
-
 #[derive(Debug, Default, Clone)]
 struct ListLevels {
     /// `\levelnfc` of each level (23 is a bullet).
     nfc: Vec<Option<i32>>,
-}
-
-#[derive(Debug)]
-enum Block {
-    Heading(u8, String),
-    Para(String),
-    Item {
-        level: usize,
-        marker: String,
-        text: String,
-    },
-    Table(Vec<Vec<String>>),
-    PageBreak,
 }
 
 struct Reader {
@@ -290,7 +312,16 @@ struct Reader {
     result: ImportResult,
     ansi_cp: u32,
     font_charset: HashMap<i32, i32>,
+    /// The fonts that mark code.
+    mono_fonts: HashSet<i32>,
     font_def: i32,
+    font_name: String,
+    /// `\deff`: the font of text that names none.
+    default_font: i32,
+    /// The highlight each entry of the color table stands for.
+    colors: Vec<Option<HighlightColor>>,
+    /// Red, green and blue of the entry that is being read.
+    color: Option<[i32; 3]>,
     styles: HashMap<i32, String>,
     style_def: Option<i32>,
     style_name: String,
@@ -299,7 +330,10 @@ struct Reader {
     list_of_ls: HashMap<i32, i32>,
     cur_override_list: Option<i32>,
     runs: Vec<Run>,
-    saved_runs: Vec<Vec<Run>>,
+    /// Paragraphs of the footnote that is being read.
+    note: Vec<String>,
+    /// `runs` and `note` of the text around the open footnotes.
+    around_notes: Vec<(Vec<Run>, Vec<String>)>,
     pending_bytes: Vec<u8>,
     pending_codepage: u32,
     pending_high: Option<u16>,
@@ -310,19 +344,26 @@ struct Reader {
     pict_nibbles: Vec<u8>,
     pict_kind: Option<&'static str>,
     pict_unsupported: bool,
+    /// `\picwgoal`: display width in twips before scaling.
+    pict_width: i32,
+    /// `\picscalex`: percent.
+    pict_scale: i32,
+    pict_alt: String,
+    prop_name: String,
+    prop_value: String,
     image_count: usize,
     footnotes: Vec<String>,
     blocks: Vec<Block>,
     cells: Vec<String>,
+    cell_aligns: Vec<Align>,
     rows: Vec<Vec<String>>,
+    row_aligns: Vec<Vec<Align>>,
     cells_used: usize,
     cell_text: String,
     /// The current row is a header row (`\\trhdr`).
     row_header: bool,
-    counters: Vec<u32>,
-    /// `\ls` the counters belong to; another list starts numbering again.
-    counters_ls: Option<i32>,
-    subsup: usize,
+    /// The last number of every level, by `\ls`.
+    counters: HashMap<i32, [u32; 9]>,
 }
 
 impl Reader {
@@ -333,7 +374,12 @@ impl Reader {
             result: ImportResult::default(),
             ansi_cp: 1252,
             font_charset: HashMap::new(),
+            mono_fonts: HashSet::new(),
             font_def: -1,
+            font_name: String::new(),
+            default_font: -1,
+            colors: Vec::new(),
+            color: None,
             styles: HashMap::new(),
             style_def: None,
             style_name: String::new(),
@@ -342,7 +388,8 @@ impl Reader {
             list_of_ls: HashMap::new(),
             cur_override_list: None,
             runs: Vec::new(),
-            saved_runs: Vec::new(),
+            note: Vec::new(),
+            around_notes: Vec::new(),
             pending_bytes: Vec::new(),
             pending_codepage: 1252,
             pending_high: None,
@@ -352,17 +399,22 @@ impl Reader {
             pict_nibbles: Vec::new(),
             pict_kind: None,
             pict_unsupported: false,
+            pict_width: 0,
+            pict_scale: 100,
+            pict_alt: String::new(),
+            prop_name: String::new(),
+            prop_value: String::new(),
             image_count: 0,
             footnotes: Vec::new(),
             blocks: Vec::new(),
             cells: Vec::new(),
+            cell_aligns: Vec::new(),
             rows: Vec::new(),
+            row_aligns: Vec::new(),
             cells_used: 0,
             cell_text: String::new(),
             row_header: false,
-            counters: Vec::new(),
-            counters_ls: None,
-            subsup: 0,
+            counters: HashMap::new(),
         }
     }
 
@@ -384,14 +436,21 @@ impl Reader {
                 Token::Close => self.close(),
                 Token::Word(name, param) => {
                     self.flush_bytes();
+                    if self.skip > 0 && special_char(name).is_some() {
+                        // the fallback for a reader that does not know `\u`
+                        self.skip -= 1;
+                        continue;
+                    }
                     self.skip = 0;
                     self.word(name, param);
                 }
                 Token::Byte(b) => self.byte(b),
-                Token::Symbol(c) => {
-                    self.flush_bytes();
-                    self.state().group_start = false;
-                    self.emit_char(c);
+                Token::Symbol(c) => self.symbol(c),
+                Token::Binary(bytes) => {
+                    if self.cur().dest == Dest::Pict {
+                        let nibbles = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
+                        self.pict_nibbles.extend(nibbles);
+                    }
                 }
                 Token::Star => {
                     self.flush_bytes();
@@ -439,21 +498,28 @@ impl Reader {
         match dest {
             Dest::Pict => self.finish_pict(),
             Dest::Footnote => {
-                let inner = std::mem::take(&mut self.runs);
-                self.runs = self.saved_runs.pop().unwrap_or_default();
-                self.footnotes
-                    .push(render_runs(&inner, false).trim().replace('\n', " "));
-                let n = self.footnotes.len();
-                self.push_run(format!("[^{n}]"), true);
+                self.note_paragraph();
+                let note = std::mem::take(&mut self.note);
+                (self.runs, self.note) = self.around_notes.pop().unwrap_or_default();
+                self.footnotes.push(note.join("\n\n"));
+                self.push(Inline::Raw(format!("[^{}]", self.footnotes.len())));
+            }
+            Dest::PropValue => {
+                if self.prop_name.trim() == "wzDescription" {
+                    self.pict_alt = std::mem::take(&mut self.prop_value);
+                }
             }
             Dest::FldInst => {
-                // The enclosing `\field` group is current again; its result inherits the link.
-                let instr = self.fldinst.trim().to_string();
-                let link = parse_hyperlink(&instr);
-                if link.is_none() && !instr.is_empty() {
+                let instr = std::mem::take(&mut self.fldinst);
+                let link = hyperlink(&instr);
+                if link.is_none() && !instr.trim().is_empty() {
                     self.result.record_loss(LossKind::Fields, 1, None);
                 }
-                self.state().link = link;
+                // The enclosing `\field` group is current again; its result inherits the link.
+                self.state().link = link
+                    .and_then(|l| l.external().or_else(|| l.anchor.map(|a| format!("#{a}"))))
+                    .filter(|url| !is_unsafe_link(url))
+                    .map(|url| url.replace(' ', "%20").into());
             }
             _ => {}
         }
@@ -478,7 +544,10 @@ impl Reader {
                     relative_path: path.clone(),
                     bytes,
                 });
-                self.push_run(format!("![]({path})"), true);
+                let twips = i64::from(self.pict_width) * i64::from(self.pict_scale) / 100;
+                let width = u32::try_from(twips / TWIPS_PER_PX).ok().filter(|w| *w > 0);
+                let image = md::image_markdown(self.pict_alt.trim(), &path, width);
+                self.push(Inline::Raw(image));
             }
             _ => {
                 if unsupported || !nibbles.is_empty() {
@@ -491,16 +560,32 @@ impl Reader {
 
     fn word(&mut self, name: &str, param: Option<i32>) {
         let first = std::mem::take(&mut self.state().group_start);
-        let star = self.cur().star;
+        if self.cur().dest == Dest::Skip {
+            return;
+        }
         if first {
-            if let Some(dest) = self.dest_for(name) {
-                self.state().dest = dest;
-                self.enter(name);
-            } else if star {
-                self.state().dest = Dest::Skip;
+            let (outer, star) = (self.cur().dest, self.cur().star);
+            match self.dest_for(name) {
+                Some(dest) if dest != outer => {
+                    self.state().dest = dest;
+                    self.enter(name);
+                }
+                // `\*\shppict` holds the picture for readers that know it, as this one does
+                None if star && name != "shppict" => self.state().dest = Dest::Skip,
+                _ => {}
             }
         }
         match self.cur().dest {
+            Dest::Skip => return,
+            Dest::ColorTable => {
+                let channel = match name {
+                    "red" => 0,
+                    "green" => 1,
+                    "blue" => 2,
+                    _ => return,
+                };
+                self.color.get_or_insert([0; 3])[channel] = param.unwrap_or(0).clamp(0, 255);
+            }
             Dest::FontTable => match name {
                 "f" => self.font_def = param.unwrap_or(-1),
                 "fcharset" => {
@@ -544,13 +629,11 @@ impl Reader {
                 "emfblip" | "wmetafile" | "macpict" | "dibitmap" | "wbitmap" => {
                     self.pict_unsupported = true
                 }
+                "picwgoal" => self.pict_width = param.unwrap_or(0),
+                "picscalex" => self.pict_scale = param.unwrap_or(100),
                 _ => {}
             },
-            Dest::Skip | Dest::FldInst | Dest::PnText => {}
-            Dest::Body | Dest::Footnote => {}
-        }
-        if self.cur().dest == Dest::Skip {
-            return;
+            _ => {}
         }
         self.format_word(name, param);
     }
@@ -558,16 +641,20 @@ impl Reader {
     fn dest_for(&self, name: &str) -> Option<Dest> {
         Some(match name {
             "fonttbl" => Dest::FontTable,
+            "colortbl" => Dest::ColorTable,
             "stylesheet" => Dest::Stylesheet,
             "pict" => Dest::Pict,
+            "picprop" => Dest::PictProps,
+            "sn" => Dest::PropName,
+            "sv" => Dest::PropValue,
             "footnote" => Dest::Footnote,
             "fldinst" => Dest::FldInst,
             "listtable" => Dest::ListTable,
             "listoverridetable" => Dest::ListOverrides,
             "pntext" | "listtext" => Dest::PnText,
-            "colortbl" | "info" | "header" | "footer" | "headerl" | "headerr" | "headerf"
-            | "footerl" | "footerr" | "footerf" | "nonshppict" | "shp" | "annotation"
-            | "object" | "xe" | "tc" | "txe" | "pnseclvl" | "private" | "themedata"
+            "info" | "header" | "footer" | "headerl" | "headerr" | "headerf" | "footerl"
+            | "footerr" | "footerf" | "nonshppict" | "shp" | "mmath" | "annotation" | "objdata"
+            | "nonesttables" | "xe" | "tc" | "txe" | "pnseclvl" | "private" | "themedata"
             | "datastore" | "latentstyles" | "rsidtbl" | "generator" | "xmlnstbl"
             | "colorschememapping" | "mmathpr" | "fldtype" | "bkmkstart" | "bkmkend" | "atnid"
             | "atnauthor" | "atnicn" | "atntime" | "atrfstart" | "atrfend" | "pn" | "falt"
@@ -586,15 +673,29 @@ impl Reader {
             }
             "annotation" => self.result.record_loss(LossKind::Comments, 1, None),
             "shp" => self.result.record_loss(LossKind::VectorShapes, 1, None),
+            "mmath" => {
+                self.result
+                    .record_loss(LossKind::UnsupportedEquations, 1, None);
+                self.push(Inline::Raw("[equation]".to_string()));
+            }
             "footnote" => {
-                self.saved_runs.push(std::mem::take(&mut self.runs));
+                let around = (
+                    std::mem::take(&mut self.runs),
+                    std::mem::take(&mut self.note),
+                );
+                self.around_notes.push(around);
             }
             "fldinst" => self.fldinst.clear(),
             "pict" => {
                 self.pict_nibbles.clear();
                 self.pict_kind = None;
                 self.pict_unsupported = false;
+                self.pict_width = 0;
+                self.pict_scale = 100;
+                self.pict_alt.clear();
             }
+            "sn" => self.prop_name.clear(),
+            "sv" => self.prop_value.clear(),
             "pntext" | "listtext" => self.pn_text.clear(),
             "listtable" => self.lists.clear(),
             "listoverridetable" => self.list_of_ls.clear(),
@@ -618,18 +719,38 @@ impl Reader {
                 }
                 self.state().hidden = on;
             }
-            "super" | "sub" => {
-                if on {
-                    self.subsup += 1;
+            "deleted" | "revised" => {
+                let tracked = usize::from(on);
+                self.result
+                    .record_loss(LossKind::TrackedChanges, tracked, None);
+                if name == "deleted" {
+                    self.state().deleted = on;
                 }
             }
+            "highlight" => {
+                let color = param
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| self.colors.get(index).copied().flatten());
+                self.state().highlight = color;
+            }
+            "super" | "sub" => self.state().shifted = on,
+            "nosupersub" => self.state().shifted = false,
+            "deff" => {
+                self.default_font = param.unwrap_or(-1);
+                self.state().font = self.default_font;
+            }
             "plain" => {
+                let font = self.default_font;
                 let s = self.state();
                 s.bold = false;
                 s.italic = false;
                 s.ul = false;
                 s.strike = false;
                 s.hidden = false;
+                s.deleted = false;
+                s.shifted = false;
+                s.highlight = None;
+                s.font = font;
             }
             "f" => {
                 if let Some(p) = param {
@@ -643,7 +764,15 @@ impl Reader {
                 s.ls = None;
                 s.ilvl = 0;
                 s.intbl = false;
+                s.align = Align::None;
+                s.left = 0;
+                s.ruled = false;
             }
+            "qc" => self.state().align = Align::Center,
+            "qr" => self.state().align = Align::Right,
+            "ql" | "qj" => self.state().align = Align::None,
+            "li" => self.state().left = param.unwrap_or(0),
+            "brdrt" | "brdrb" => self.state().ruled = true,
             "s" => self.state().style = param,
             "outlinelevel" => self.state().outline = param.and_then(|p| u8::try_from(p).ok()),
             "ls" => self.state().ls = param,
@@ -665,28 +794,35 @@ impl Reader {
             "par" => self.end_paragraph(),
             "trowd" => self.row_header = false,
             "trhdr" => self.row_header = true,
-            "cell" | "nestcell" => self.end_cell(),
-            "row" | "nestrow" => self.end_row(),
-            "line" => self.push_run("\n".to_string(), true),
-            "tab" => self.emit_char(' '),
+            "cell" => self.end_cell(),
+            // the cells of a nested table are paragraphs of the cell around it
+            "nestcell" => self.cell_paragraph(),
+            "row" => self.end_row(),
+            "line" => {
+                if self.visible() {
+                    self.push(Inline::Break);
+                }
+            }
+            "tab" => self.emit_char('\t'),
+            "sect" => {
+                self.end_paragraph();
+                self.result.record_loss(LossKind::SectionBreaks, 1, None);
+            }
             "page" => {
                 self.end_paragraph();
                 self.flush_table();
                 self.blocks.push(Block::PageBreak);
             }
-            "emdash" => self.emit_char('\u{2014}'),
-            "endash" => self.emit_char('\u{2013}'),
-            "bullet" => self.emit_char('\u{2022}'),
-            "lquote" => self.emit_char('\u{2018}'),
-            "rquote" => self.emit_char('\u{2019}'),
-            "ldblquote" => self.emit_char('\u{201c}'),
-            "rdblquote" => self.emit_char('\u{201d}'),
             "u" => {
                 if let Some(p) = param {
                     self.unicode(p);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(c) = special_char(name) {
+                    self.emit_char(c);
+                }
+            }
         }
     }
 
@@ -727,6 +863,34 @@ impl Reader {
         self.byte_raw(b);
     }
 
+    /// An escaped character (`\{`, `\~`).
+    fn symbol(&mut self, c: char) {
+        self.state().group_start = false;
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
+        if c.is_ascii() && self.takes_trail(c as u8) {
+            return;
+        }
+        self.flush_bytes();
+        self.emit_char(c);
+    }
+
+    /// Takes `b` as the second byte of a character when its first byte (`\'83`) is still alone:
+    /// writers leave a second byte that is an ASCII character as it is.
+    fn takes_trail(&mut self, b: u8) -> bool {
+        let codepage = self.pending_codepage;
+        let alone = self
+            .pending_bytes
+            .iter()
+            .fold(false, |lead, &byte| !lead && is_lead_byte(codepage, byte));
+        if alone {
+            self.pending_bytes.push(b);
+        }
+        alone
+    }
+
     fn codepage(&self) -> u32 {
         self.font_charset
             .get(&self.cur().font)
@@ -750,6 +914,9 @@ impl Reader {
             let n = self.skip.min(bytes.len());
             bytes = &bytes[n..];
             self.skip -= n;
+        }
+        if bytes.first().is_some_and(|&b| self.takes_trail(b)) {
+            bytes = &bytes[1..];
         }
         if bytes.is_empty() {
             return;
@@ -786,10 +953,31 @@ impl Reader {
     fn emit_str(&mut self, s: &str) {
         match self.cur().dest {
             Dest::Body | Dest::Footnote => {
-                if self.cur().hidden {
-                    return;
+                if self.visible() {
+                    self.push_text(s);
                 }
-                self.push_run(s.to_string(), false);
+            }
+            Dest::PropName => self.prop_name.push_str(s),
+            Dest::PropValue => self.prop_value.push_str(s),
+            Dest::ColorTable => {
+                for _ in s.matches(';') {
+                    let color = self.color.take().and_then(|[r, g, b]| {
+                        highlight_from_hex(&format!("#{r:02x}{g:02x}{b:02x}"))
+                    });
+                    self.colors.push(color);
+                }
+            }
+            Dest::FontTable => {
+                for c in s.chars() {
+                    if c != ';' {
+                        self.font_name.push(c);
+                        continue;
+                    }
+                    if is_mono_font(self.font_name.trim()) {
+                        self.mono_fonts.insert(self.font_def);
+                    }
+                    self.font_name.clear();
+                }
             }
             Dest::FldInst => self.fldinst.push_str(s),
             Dest::PnText => self.pn_text.push_str(s),
@@ -806,149 +994,199 @@ impl Reader {
                     }
                 }
             }
-            Dest::Skip | Dest::FontTable | Dest::ListTable | Dest::ListOverrides => {}
+            Dest::Skip | Dest::PictProps | Dest::ListTable | Dest::ListOverrides => {}
         }
     }
 
-    fn push_run(&mut self, text: String, raw: bool) {
+    /// Whether text at this point is part of the document.
+    fn visible(&self) -> bool {
         let s = self.cur();
-        let run = Run {
-            bold: s.bold,
-            italic: s.italic,
-            ul: s.ul,
-            strike: s.strike,
-            link: self.link_for_run(),
-            raw,
-            text,
-        };
-        self.runs.push(run);
+        matches!(s.dest, Dest::Body | Dest::Footnote) && !s.hidden && !s.deleted
     }
 
-    /// A field result is a link while its group is open and a HYPERLINK instruction was seen.
-    fn link_for_run(&self) -> Option<String> {
-        self.cur().link.clone()
+    fn push_text(&mut self, text: &str) {
+        let s = self.cur();
+        // the underline of a link is its styling, and `~~` cannot hold `~`
+        let underline = s.ul && s.link.is_none();
+        let clash = underline && s.strike;
+        let fmt = Fmt {
+            bold: s.bold,
+            italic: s.italic,
+            strike: s.strike,
+            underline: underline && !s.strike,
+            highlight: s.highlight,
+            code: self.mono_fonts.contains(&s.font),
+        };
+        let shifted = s.shifted && !text.trim().is_empty();
+        self.result
+            .record_loss(LossKind::Underline, usize::from(clash), None);
+        self.result
+            .record_loss(LossKind::SubSuperscript, usize::from(shifted), None);
+        self.push(Inline::Text(text.to_string(), fmt));
+    }
+
+    fn push(&mut self, inline: Inline) {
+        // A field result is a link while its group is open and a HYPERLINK instruction was seen.
+        let link = self.cur().link.clone();
+        self.runs.push(Run { inline, link });
+    }
+
+    fn note_paragraph(&mut self) {
+        self.pn_text.clear();
+        let runs = std::mem::take(&mut self.runs);
+        let text = md::render_inlines(&inlines(runs, true), Ctx::Heading);
+        if !text.is_empty() {
+            self.note.push(md::escape_block_starts(&text));
+        }
     }
 
     fn end_paragraph(&mut self) {
         self.flush_bytes();
         let state = self.cur().clone();
         if state.dest == Dest::Footnote {
-            // Paragraphs of a footnote join into the note's single line.
-            if !self.runs.is_empty() {
-                self.push_run(" ".to_string(), true);
-            }
+            self.note_paragraph();
             return;
         }
         if state.intbl {
-            let runs = std::mem::take(&mut self.runs);
-            let text = self.cell_text_of(runs);
-            if !text.trim().is_empty() {
-                if !self.cell_text.is_empty() {
-                    self.cell_text.push(' ');
-                    self.result
-                        .record_loss(LossKind::MultiParagraphCells, 1, None);
-                }
-                self.cell_text.push_str(text.trim());
-            }
+            self.cell_paragraph();
             return;
         }
         self.flush_table();
         let runs = std::mem::take(&mut self.runs);
-        let pn = std::mem::take(&mut self.pn_text);
-        let heading = state
+        let label = std::mem::take(&mut self.pn_text);
+        let label = label.trim();
+        if state.align != Align::None && !runs.is_empty() {
+            self.result.record_loss(LossKind::Alignment, 1, None);
+        }
+        let style = state
             .style
             .and_then(|s| self.styles.get(&s))
-            .and_then(|n| heading_level_from_name(n))
-            .or_else(|| state.outline.filter(|o| *o <= 5).map(|o| o + 1));
-        let is_list =
-            state.ls.is_some_and(|ls| ls > 0 && state.ls != Some(2047)) || !pn.trim().is_empty();
-        if heading.is_none() && is_list {
-            let text = render_runs(&runs, false);
-            let text = text.trim();
-            if text.is_empty() {
-                return;
+            .cloned()
+            .unwrap_or_default();
+        let heading = heading_level_from_name(&style)
+            .or_else(|| state.outline.filter(|o| *o <= 8).map(|o| (o + 1).min(6)));
+        if let Some(level) = heading {
+            let text = md::render_inlines(&inlines(runs, false), Ctx::Heading);
+            if !text.is_empty() {
+                let text = md::escape_heading(&text);
+                self.blocks.push(Block::Heading(level, text));
             }
-            let text = hard_breaks(text);
-            let ordered = if !pn.trim().is_empty() {
-                pn.trim_start().starts_with(|c: char| c.is_alphanumeric())
-            } else {
-                self.list_is_ordered(state.ls, state.ilvl)
-            };
-            let level = state.ilvl.min(8);
-            if self.counters_ls != state.ls {
-                self.counters.clear();
-                self.counters_ls = state.ls;
-            }
-            self.counters.truncate(level + 1);
-            self.counters.resize(level + 1, 0);
-            self.counters[level] += 1;
-            let marker = if ordered {
-                format!("{}.", self.counters[level])
-            } else {
-                "-".to_string()
-            };
-            let (marker, text) = split_task(marker, &text);
+            return;
+        }
+        if state.ls.is_some_and(|ls| ls > 0 && ls != 2047) || !label.is_empty() {
+            let (level, marker) = self.marker(&state, label);
+            let text = md::render_inlines(&inlines(runs, true), Ctx::Body);
             self.blocks.push(Block::Item {
                 level,
                 marker,
-                text,
+                text: md::escape_block_starts(&task_text(label, &text)),
             });
             return;
         }
-        self.counters.clear();
-        let text = render_runs(&runs, heading.is_some());
-        let text = text.trim();
+        self.counters.remove(&NO_LIST);
+        let code = code_text(&runs);
+        let text = md::render_inlines(&inlines(runs, true), Ctx::Body);
+        let last = self.blocks.last_mut();
         if text.is_empty() {
-            return;
-        }
-        match heading {
-            Some(level) => self
-                .blocks
-                .push(Block::Heading(level, text.replace('\n', " "))),
-            None => {
-                let lines: Vec<String> = text.split('\n').map(escape_line_start).collect();
-                self.blocks
-                    .push(Block::Para(hard_breaks(&lines.join("\n"))));
+            if state.ruled {
+                self.blocks.push(Block::Rule);
+            } else if self.mono_fonts.contains(&state.font)
+                && let Some(Block::Code(lines)) = last
+            {
+                // an empty line of code
+                lines.push('\n');
             }
+        } else if is_quote_style(&style) {
+            let text = md::escape_block_starts(&text);
+            match last {
+                Some(Block::Quote(quote)) => {
+                    quote.push_str("\n\n");
+                    quote.push_str(&text);
+                }
+                _ => self.blocks.push(Block::Quote(text)),
+            }
+        } else if let Some(code) = code {
+            match last {
+                Some(Block::Code(lines)) => {
+                    lines.push('\n');
+                    lines.push_str(&code);
+                }
+                _ => self.blocks.push(Block::Code(code)),
+            }
+        } else if style.eq_ignore_ascii_case("list paragraph")
+            && matches!(last, Some(Block::Item { .. } | Block::Continued { .. }))
+        {
+            // every list level is indented by another half inch
+            let level = u8::try_from((state.left / 720 - 1).max(0)).unwrap_or(u8::MAX);
+            self.blocks.push(Block::Continued { level, text });
+        } else {
+            self.blocks.push(Block::Para(text));
         }
     }
 
-    fn list_is_ordered(&self, ls: Option<i32>, level: usize) -> bool {
+    /// `\levelnfc` of a list level.
+    fn number_format(&self, ls: Option<i32>, level: usize) -> Option<i32> {
         ls.and_then(|ls| self.list_of_ls.get(&ls))
             .and_then(|id| self.lists.get(id))
             .and_then(|levels| levels.nfc.get(level).copied().flatten())
-            .is_some_and(|nfc| nfc != 23 && nfc != 255)
     }
 
-    /// Markdown of one cell paragraph. In a header row, bold that covers the whole cell is the
-    /// header styling (a Markdown header is bold by itself), so it is not written as `**…**`.
-    fn cell_text_of(&self, mut runs: Vec<Run>) -> String {
-        if self.row_header
-            && runs
-                .iter()
-                .filter(|r| !r.text.trim().is_empty())
-                .all(|r| r.bold)
-        {
-            for run in &mut runs {
-                run.bold = false;
-            }
+    /// `(nesting level, marker)` of a list paragraph. `label` is the marker as the writer shows
+    /// it: it has the number that Word gives the item.
+    fn marker(&mut self, state: &State, label: &str) -> (u8, String) {
+        let level = state.ilvl.min(8);
+        let format = self.number_format(state.ls, level);
+        let ordered = format.map_or(is_ordinal(label), |nfc| !matches!(nfc, 23 | 255));
+        if !ordered {
+            return (level as u8, "-".to_string());
         }
-        render_runs(&runs, false).replace('\n', "<br>")
+        let shown = label_number(label);
+        let decimal = format.map_or(shown.is_some(), |nfc| matches!(nfc, 0 | 22));
+        self.result
+            .record_loss(LossKind::ListNumberingStyle, usize::from(!decimal), None);
+        let counters = self.counters.entry(state.ls.unwrap_or(NO_LIST));
+        let counters = counters.or_default();
+        let number = shown.unwrap_or(counters[level] + 1).min(MAX_NUMBER);
+        counters[level] = number;
+        counters[level + 1..].fill(0);
+        (level as u8, format!("{number}."))
+    }
+
+    /// Adds a paragraph to the current table cell. In a header row, bold that covers the whole
+    /// cell is the header styling (a Markdown header is bold by itself), so it is not written as
+    /// `**…**`.
+    fn cell_paragraph(&mut self) {
+        let runs = std::mem::take(&mut self.runs);
+        let label = std::mem::take(&mut self.pn_text);
+        let label = label.trim();
+        let plain = |run: &Run| match &run.inline {
+            Inline::Text(text, fmt) => !fmt.bold && !text.trim().is_empty(),
+            _ => false,
+        };
+        let keep_bold = !self.row_header || runs.iter().any(plain);
+        let text = md::render_inlines(&inlines(runs, keep_bold), Ctx::Cell);
+        if text.is_empty() {
+            return;
+        }
+        if !self.cell_text.is_empty() {
+            self.cell_text.push(' ');
+            self.result
+                .record_loss(LossKind::MultiParagraphCells, 1, None);
+        }
+        if !label.is_empty() {
+            // a cell cannot hold a list, so the marker becomes text
+            let marker = if is_ordinal(label) { label } else { "\u{2022}" };
+            self.cell_text.push_str(&md::escape_text(marker, Ctx::Cell));
+            self.cell_text.push(' ');
+        }
+        self.cell_text.push_str(&text);
     }
 
     fn end_cell(&mut self) {
         self.flush_bytes();
-        let runs = std::mem::take(&mut self.runs);
-        let text = self.cell_text_of(runs);
-        if !text.trim().is_empty() {
-            if !self.cell_text.is_empty() {
-                self.cell_text.push(' ');
-                self.result
-                    .record_loss(LossKind::MultiParagraphCells, 1, None);
-            }
-            self.cell_text.push_str(text.trim());
-        }
+        self.cell_paragraph();
         self.cells.push(std::mem::take(&mut self.cell_text));
+        self.cell_aligns.push(self.cur().align);
     }
 
     fn end_row(&mut self) {
@@ -958,18 +1196,22 @@ impl Reader {
         }
         self.row_header = false;
         let cells = std::mem::take(&mut self.cells);
+        let aligns = std::mem::take(&mut self.cell_aligns);
         if !cells.is_empty() {
             self.rows.push(cells);
+            self.row_aligns.push(aligns);
         }
     }
 
     fn flush_table(&mut self) {
         let mut rows = std::mem::take(&mut self.rows);
+        let aligns = std::mem::take(&mut self.row_aligns);
         if fit_table(&mut rows, &mut self.cells_used) {
             self.result.record_loss(LossKind::CorruptParts, 1, None);
         }
         if !rows.is_empty() {
-            self.blocks.push(Block::Table(rows));
+            let align = md::majority_alignments(&rows, &aligns);
+            self.blocks.push(Block::Table { rows, align });
         }
     }
 
@@ -978,40 +1220,22 @@ impl Reader {
         if self.pending_high.take().is_some() {
             self.emit_char('\u{fffd}');
         }
-        self.stack.truncate(1);
+        // the groups a truncated file leaves open end here
+        self.overflow = 0;
+        while self.stack.len() > 1 {
+            self.close();
+        }
         // Trailing text without a closing \par is a paragraph unless a table row is pending.
         if !self.cells.is_empty() || !self.cell_text.is_empty() {
             self.end_row();
         }
         self.end_paragraph();
         self.flush_table();
-        if self.subsup > 0 {
-            let n = self.subsup;
-            self.result.record_loss(LossKind::SubSuperscript, n, None);
-        }
-        let mut out = String::new();
-        let mut prev_item = false;
-        for block in &self.blocks {
-            let text = match block {
-                Block::Heading(level, t) => format!("{} {t}", "#".repeat(usize::from(*level))),
-                Block::Para(t) => t.clone(),
-                Block::Item {
-                    level,
-                    marker,
-                    text,
-                } => format!("{}{marker} {text}", "    ".repeat(*level)),
-                Block::Table(rows) => render_table(rows),
-                Block::PageBreak => "<!-- pagebreak -->".to_string(),
-            };
-            let is_item = matches!(block, Block::Item { .. });
-            if !out.is_empty() {
-                out.push_str(if is_item && prev_item { "\n" } else { "\n\n" });
-            }
-            out.push_str(&text);
-            prev_item = is_item;
-        }
+        let mut out = md::blocks_to_string(&self.blocks);
         for (i, note) in self.footnotes.iter().enumerate() {
-            out.push_str(&format!("\n\n[^{}]: {}", i + 1, note));
+            let definition = md::footnote_definition(&(i + 1).to_string(), note);
+            out.push_str("\n\n");
+            out.push_str(definition.trim_end());
         }
         if !out.is_empty() {
             out.push('\n');
@@ -1021,24 +1245,70 @@ impl Reader {
     }
 }
 
-/// A line break (`\line`) inside a paragraph is a Markdown hard break: backslash, newline.
-fn hard_breaks(text: &str) -> String {
-    text.replace('\n', "\\\n")
+/// Inline nodes of a paragraph: the runs of one field become one link, tabs become spaces.
+fn inlines(runs: Vec<Run>, keep_bold: bool) -> Vec<Inline> {
+    let mut out: Vec<Inline> = Vec::new();
+    let mut open: Option<Rc<str>> = None;
+    for mut run in runs {
+        if let Inline::Text(text, fmt) = &mut run.inline {
+            fmt.bold &= keep_bold;
+            *text = text.replace('\t', " ");
+        }
+        let same = matches!((&open, &run.link), (Some(a), Some(b)) if Rc::ptr_eq(a, b));
+        match (&run.link, out.last_mut()) {
+            (Some(_), Some(Inline::Link { kids, .. })) if same => kids.push(run.inline),
+            (Some(url), _) => out.push(Inline::Link {
+                url: url.to_string(),
+                kids: vec![run.inline],
+            }),
+            (None, _) => out.push(run.inline),
+        }
+        open = run.link;
+    }
+    out
 }
 
-fn split_task(marker: String, text: &str) -> (String, String) {
-    for (glyph, box_text) in [
-        ('\u{2610}', "[ ] "),
-        ('\u{2611}', "[x] "),
-        ('\u{2612}', "[x] "),
-    ] {
-        if let Some(rest) = text.strip_prefix(glyph) {
-            return (marker, format!("{box_text}{}", rest.trim_start()));
+/// The text of a paragraph that is code from start to end.
+fn code_text(runs: &[Run]) -> Option<String> {
+    let mut code = String::new();
+    for run in runs {
+        match &run.inline {
+            Inline::Text(text, fmt) if fmt.code && run.link.is_none() => code.push_str(text),
+            Inline::Break => code.push('\n'),
+            _ => return None,
         }
     }
-    (marker, text.to_string())
+    (!code.trim().is_empty()).then_some(code)
 }
 
+/// Whether a list label counts (`3.`, `(b)`): a letter alone is a bullet of a symbol font.
+fn is_ordinal(label: &str) -> bool {
+    label.chars().any(char::is_alphanumeric)
+        && (label.chars().count() > 1 || label.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The last number of a list label: 2 for `1.2.`.
+fn label_number(label: &str) -> Option<u32> {
+    let head = label.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let start = head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    head[start..].parse().ok()
+}
+
+/// The text of a list item; a ballot box in front of it or as its label becomes a task marker.
+fn task_text(label: &str, text: &str) -> String {
+    let mark = |s: &str| match s.chars().next() {
+        Some('\u{2610}') => Some("[ ] "),
+        Some('\u{2611}' | '\u{2612}') => Some("[x] "),
+        _ => None,
+    };
+    let (mark, text) = match mark(text) {
+        Some(mark) => (mark, text['\u{2610}'.len_utf8()..].trim_start()),
+        None => (mark(label).unwrap_or(""), text),
+    };
+    format!("{mark}{text}").trim_end().to_string()
+}
+
+/// Levels 7 to 9 become the deepest Markdown heading.
 fn heading_level_from_name(name: &str) -> Option<u8> {
     let lower = name.trim().to_ascii_lowercase();
     if lower == "title" {
@@ -1049,146 +1319,8 @@ fn heading_level_from_name(name: &str) -> Option<u8> {
         .trim()
         .parse::<u8>()
         .ok()
-        .filter(|n| (1..=6).contains(n))
-}
-
-fn parse_hyperlink(instr: &str) -> Option<String> {
-    let rest = instr.trim_start().strip_prefix("HYPERLINK")?;
-    let quoted = rest.split('"').nth(1).map(str::to_string);
-    let anchor = rest.contains("\\l ") || rest.trim_start().starts_with("\\l");
-    match (quoted, anchor) {
-        (Some(q), true) => Some(format!("#{q}")),
-        (Some(q), false) => Some(q),
-        (None, _) => None,
-    }
-}
-
-fn render_table(rows: &[Vec<String>]) -> String {
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let line = |cells: &[String]| -> String {
-        let mut s = String::from("|");
-        for i in 0..cols {
-            s.push(' ');
-            s.push_str(cells.get(i).map_or("", String::as_str));
-            s.push_str(" |");
-        }
-        s
-    };
-    let mut out = vec![line(&rows[0])];
-    out.push(format!("|{}", "---|".repeat(cols)));
-    for row in &rows[1..] {
-        out.push(line(row));
-    }
-    out.join("\n")
-}
-
-/// Renders runs as Markdown inline text.
-fn render_runs(runs: &[Run], heading: bool) -> String {
-    let mut merged: Vec<Run> = Vec::new();
-    for r in runs {
-        match merged.last_mut() {
-            Some(last)
-                if last.bold == r.bold
-                    && last.italic == r.italic
-                    && last.ul == r.ul
-                    && last.strike == r.strike
-                    && last.link == r.link
-                    && last.raw == r.raw =>
-            {
-                last.text.push_str(&r.text);
-            }
-            _ => merged.push(r.clone()),
-        }
-    }
-    let mut out = String::new();
-    let mut i = 0;
-    while i < merged.len() {
-        let run = &merged[i];
-        if let Some(url) = &run.link {
-            let mut j = i;
-            let mut label = String::new();
-            while j < merged.len() && merged[j].link.as_ref() == Some(url) {
-                label.push_str(&render_neighbored(&merged, j, heading, true));
-                j += 1;
-            }
-            out.push('[');
-            out.push_str(&label);
-            out.push_str("](");
-            out.push_str(&url.replace(' ', "%20").replace(')', "%29"));
-            out.push(')');
-            i = j;
-        } else {
-            out.push_str(&render_neighbored(&merged, i, heading, false));
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Renders `runs[at]` with the characters of its neighbours in the same link (or outside any
-/// link) that touch its marks.
-fn render_neighbored(runs: &[Run], at: usize, heading: bool, in_link: bool) -> String {
-    let run = &runs[at];
-    let touching = |neighbor: Option<&Run>, before: bool| {
-        let other = neighbor.filter(|n| n.link == run.link)?;
-        if before {
-            other.text.chars().next_back()
-        } else {
-            other.text.chars().next()
-        }
-    };
-    let before = touching(at.checked_sub(1).map(|p| &runs[p]), true);
-    let after = touching(runs.get(at + 1), false);
-    render_run(run, heading, in_link, before, after)
-}
-
-/// Renders one run; `before` and `after` are the text characters next to it.
-fn render_run(
-    run: &Run,
-    heading: bool,
-    in_link: bool,
-    before: Option<char>,
-    after: Option<char>,
-) -> String {
-    let text = if run.raw {
-        run.text.clone()
-    } else {
-        escape_md(&run.text)
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || run.raw {
-        return text;
-    }
-    let lead = &text[..text.len() - text.trim_start().len()];
-    let trail = &text[text.trim_end().len()..];
-    let mut open = String::new();
-    let mut close = String::new();
-    if run.ul && !in_link {
-        open.push('~');
-        close.insert(0, '~');
-    }
-    if run.strike {
-        open.push_str("~~");
-        close.insert_str(0, "~~");
-    }
-    if run.bold && !heading {
-        open.push_str("**");
-        close.insert_str(0, "**");
-    }
-    if run.italic {
-        open.push('*');
-        close.insert(0, '*');
-    }
-    if open.is_empty() {
-        return text;
-    }
-    let before = if lead.is_empty() { before } else { None };
-    let after = if trail.is_empty() { after } else { None };
-    let (pre, inner, post, marked) = flank(trimmed, false, before, after);
-    if !marked {
-        return text;
-    }
-    format!("{lead}{pre}{open}{inner}{close}{post}{trail}")
+        .filter(|n| (1..=9).contains(n))
+        .map(|n| n.min(6))
 }
 
 /// Imports RTF bytes into Markdown, assets and a loss report.
@@ -1262,7 +1394,7 @@ mod tests {
             ("{\\rtf1\\uc0 \\u-10240}", "\u{fffd}\n"),
             (
                 "{\\rtf1 a*b_c`d[e]f<g>h~i$j|k\\par}",
-                "a\\*b\\_c\\`d\\[e\\]f\\<g\\>h\\~i\\$j\\|k\n",
+                "a\\*b_c\\`d\\[e\\]f\\<g\\>h\\~i\\$j|k\n",
             ),
             ("{\\rtf1 line\\line two\\par}", "line\\\ntwo\n"),
             // optional and non-breaking hyphens, a backslash before a line end, an unknown symbol
@@ -1429,6 +1561,11 @@ mod tests {
     fn headings_by_outline_level_and_style_names() {
         let rtf = "{\\rtf1{\\stylesheet{\\s1 heading 1;}{\\s2 Title;}{\\s3 Normal;}}\\pard\\s1 One\\par\\pard\\s2 T\\par\\pard\\s3 body\\par\\pard\\outlinelevel2 Third\\par\\pard\\outlinelevel9 x\\par}";
         assert_eq!(md(rtf), "# One\n\n# T\n\nbody\n\n### Third\n\nx\n");
+        // an empty paragraph in a heading style is no heading
+        assert_eq!(
+            md("{\\rtf1\\pard\\outlinelevel0\\par One\\par\\pard x\\par}"),
+            "# One\n\nx\n"
+        );
     }
 
     #[test]
@@ -1457,7 +1594,12 @@ mod tests {
         // Header: a fully bold cell loses the markers, a partly bold one keeps them; body rows are untouched.
         assert_eq!(
             md(rtf),
-            "| a | plain **b** part |\n|---|---|\n| **c** | d |\n\nx\n"
+            "| a | plain **b** part |\n| --- | --- |\n| **c** | d |\n\nx\n"
+        );
+        // A line break in the cell is not plain text.
+        assert_eq!(
+            md("{\\rtf1\\trowd\\trhdr\\cellx1000\\pard\\intbl\\b a\\line b\\cell\\row}"),
+            "| a<br>b |\n| --- |\n"
         );
     }
 
@@ -1472,14 +1614,16 @@ mod tests {
             // List item.
             (
                 "{\\rtf1\\pard{\\pntext 1.\\tab}a\\line b\\par}",
-                "1. a\\\nb\n",
+                "1. a\\\n   b\n",
             ),
+            // The number of an item is not its text, and neither is a break in it.
+            ("{\\rtf1\\pard{\\pntext 1.\\line\\tab}a\\par}", "1. a\n"),
             // Heading: a space.
             ("{\\rtf1\\pard\\outlinelevel0 a\\line b\\par}", "# a b\n"),
             // Table cell: <br>.
             (
                 "{\\rtf1\\trowd\\cellx1000\\pard\\intbl a\\line b\\cell\\row}",
-                "| a<br>b |\n|---|\n",
+                "| a<br>b |\n| --- |\n",
             ),
             // Footnote: stays on the note's line.
             (
@@ -1499,7 +1643,7 @@ mod tests {
         assert_eq!(md("{\\rtf1 tail without par}"), "tail without par\n");
         assert_eq!(
             md("{\\rtf1\\trowd\\cellx1000\\pard\\intbl a\\cell b}"),
-            "| a | b |\n|---|---|\n"
+            "| a | b |\n| --- | --- |\n"
         );
     }
 
@@ -1515,7 +1659,7 @@ mod tests {
         let r = import_rtf(rtf.as_bytes()).unwrap();
         assert_eq!(
             r.markdown,
-            "| a | b\\|c |\n|---|---|\n| d e |  |\n\nafter\n"
+            "| a | b\\|c |\n| --- | --- |\n| d e |  |\n\nafter\n"
         );
         let kinds: Vec<LossKind> = r.losses.iter().map(|l| l.kind).collect();
         assert!(kinds.contains(&LossKind::MergedCells));
@@ -1663,13 +1807,14 @@ mod tests {
     fn switched_off_or_parameterless_words_change_nothing() {
         // (rtf, markdown, losses)
         type Case<'a> = (&'a str, &'a str, Vec<(LossKind, usize)>);
-        let table: [Case; 5] = [
+        let table: [Case; 6] = [
             (
                 "{\\rtf1 a{\\v hid\\v0 shown}b\\par}",
                 "ashownb\n",
                 vec![(LossKind::HiddenText, 1)],
             ),
             ("{\\rtf1 a{\\super0 x}{\\sub0 y}b\\par}", "axyb\n", vec![]),
+            ("{\\rtf1 a\\super\\nosupersub b\\par}", "ab\n", vec![]),
             ("{\\rtf1 a\\f b\\par}", "ab\n", vec![]),
             ("{\\rtf1 a\\itap1\\cols1 b\\par}", "ab\n", vec![]),
             ("{\\rtf1 a\\u b\\par}", "ab\n", vec![]),
@@ -1692,8 +1837,6 @@ mod tests {
             ),
             // a row without cells
             ("{\\rtf1\\trowd\\row a\\par}", "a\n"),
-            // a list label without any text
-            ("{\\rtf1\\pard{\\pntext 1.\\tab}\\par x\\par}", "x\n"),
         ];
         for (rtf, expected) in table {
             assert_eq!(md(rtf), expected, "{rtf}");
@@ -1704,22 +1847,295 @@ mod tests {
     fn paragraphs_of_one_table_cell_join_into_a_line() {
         let rtf = "{\\rtf1\\trowd\\cellx1000\\pard\\intbl a\\par\\par b\\par c\\cell\\row\\pard after\\par}";
         let r = import_rtf(rtf.as_bytes()).unwrap();
-        assert_eq!(r.markdown, "| a b c |\n|---|\n\nafter\n");
+        assert_eq!(r.markdown, "| a b c |\n| --- |\n\nafter\n");
         let got: Vec<(LossKind, usize)> = r.losses.iter().map(|l| (l.kind, l.count)).collect();
         assert_eq!(got, [(LossKind::MultiParagraphCells, 2)]);
     }
 
+    fn losses(rtf: &str) -> Vec<(LossKind, usize)> {
+        let result = import_rtf(rtf.as_bytes()).unwrap();
+        let losses = result.sorted_losses();
+        losses.iter().map(|l| (l.kind, l.count)).collect()
+    }
+
     #[test]
-    fn hyperlink_instruction_parsing() {
+    fn text_that_looks_like_markdown_is_escaped() {
         let table = [
-            ("HYPERLINK \"http://a\"", Some("http://a")),
-            ("  HYPERLINK \"http://a\" \\o \"tip\"", Some("http://a")),
-            ("HYPERLINK \\l \"mark\"", Some("#mark")),
-            ("HYPERLINK", None),
-            ("PAGE", None),
+            (
+                "{\\rtf1 a == b &amp; c & d\\par}",
+                "a \\=\\= b \\&amp; c & d\n",
+            ),
+            ("{\\rtf1 > q\\par}", "\\> q\n"),
+            ("{\\rtf1 ---\\par}", "\\---\n"),
+            ("{\\rtf1 a\\line   - b\\par}", "a\\\n\\- b\n"),
+            ("{\\rtf1\\pard\\outlinelevel0 C #\\par}", "# C \\#\n"),
+            (
+                "{\\rtf1\\pard{\\pntext 1.\\tab}# x\\line - y\\par}",
+                "1. \\# x\\\n   \\- y\n",
+            ),
         ];
-        for (instr, expected) in table {
-            assert_eq!(parse_hyperlink(instr).as_deref(), expected, "{instr}");
+        for (rtf, expected) in table {
+            assert_eq!(md(rtf), expected, "{rtf}");
         }
+    }
+
+    #[test]
+    fn special_characters_have_control_words() {
+        assert_eq!(
+            md(
+                "{\\rtf1 a\\emspace b\\enspace c\\qmspace d\\zwbo e\\zwnj f\\zwj g\\ltrmark h\\rtlmark i\\zwnbo j\\par}"
+            ),
+            "a\u{2003}b\u{2002}c\u{2005}d\u{200b}e\u{200c}f\u{200d}g\u{200e}h\u{200f}i\u{2060}j\n"
+        );
+        // as the fallback of `\u` they count as one character
+        assert_eq!(
+            md("{\\rtf1 a\\u8212\\emdash b\\u160\\~c\\par}"),
+            "a\u{2014}b\u{a0}c\n"
+        );
+        // a missing fallback does not swallow the end of the paragraph
+        assert_eq!(md("{\\rtf1 a\\u8364\\par b\\par}"), "a\u{20ac}\n\nb\n");
+    }
+
+    #[test]
+    fn second_bytes_of_east_asian_characters_may_be_plain_ascii() {
+        let table = [
+            // 0x8365 0x8358 0x8367
+            (
+                "{\\rtf1\\ansicpg932 \\'83e\\'83X\\'83\\'67!\\par}",
+                "\u{30c6}\u{30b9}\u{30c8}!\n",
+            ),
+            // 0x835C ends in a backslash
+            ("{\\rtf1\\ansicpg932 \\'83\\\\\\par}", "\u{30bd}\n"),
+            // first bytes lie on both sides of the one-byte katakana
+            ("{\\rtf1\\ansicpg932 \\'e0A\\par}", "\u{6f13}\n"),
+            ("{\\rtf1\\ansicpg932 \\'b1A\\par}", "\u{ff71}A\n"),
+            // a complete character does not take the letter behind it
+            ("{\\rtf1\\ansicpg932 \\'82\\'a0e\\par}", "\u{3042}e\n"),
+            ("{\\rtf1\\ansicpg936 \\'81A\\par}", "\u{4e04}\n"),
+            ("{\\rtf1 \\'83\\{\\par}", "\u{192}{\n"),
+        ];
+        for (rtf, expected) in table {
+            assert_eq!(md(rtf), expected, "{rtf}");
+        }
+    }
+
+    #[test]
+    fn text_without_a_font_uses_the_default_font() {
+        // font 1 is Cyrillic: 0xC6 is U+0416 there and U+00C6 in code page 1252
+        let rtf = "{\\rtf1\\ansicpg1252\\deff1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 B;}}\\'c6\\f0\\'c6\\plain\\'c6\\par}";
+        assert_eq!(md(rtf), "\u{416}\u{c6}\u{416}\n");
+    }
+
+    #[test]
+    fn objects_show_their_result_and_skipped_groups_show_nothing() {
+        let r = import_rtf(
+            b"{\\rtf1 a{\\object\\objemb{\\*\\objdata 0102}{\\result{\\pict\\pngblip 8950}}}b\\par}",
+        )
+        .unwrap();
+        assert_eq!(r.markdown, "a![](assets/image-1.png)b\n");
+        let r = import_rtf(
+            b"{\\rtf1{\\*\\listpicture{\\pict\\pngblip 8950}}{\\header h{\\pict\\pngblip 8950}{\\footnote n}}body\\par}",
+        )
+        .unwrap();
+        assert_eq!(r.markdown, "body\n");
+        assert!(r.assets.is_empty());
+    }
+
+    #[test]
+    fn equations_leave_a_placeholder() {
+        let rtf = "{\\rtf1 a {\\mmath{\\*\\moMath{\\mr x}}} b\\par}";
+        assert_eq!(md(rtf), "a [equation] b\n");
+        assert_eq!(losses(rtf), [(LossKind::UnsupportedEquations, 1)]);
+    }
+
+    #[test]
+    fn binary_data_is_not_read_as_text() {
+        let r = import_rtf(b"{\\rtf1 a{\\pict\\pngblip\\bin4 \x89}{\\}b{\\*\\x\\bin2 }}}c\\par}")
+            .unwrap();
+        assert_eq!(r.markdown, "a![](assets/image-1.png)bc\n");
+        assert_eq!(r.assets[0].bytes, b"\x89}{\\");
+        // a length beyond the end of the file, a negative one and none at all
+        for rtf in ["{\\rtf1 a\\bin99 b}", "{\\rtf1 a\\bin-1 \\bin }"] {
+            assert_eq!(md(rtf), "a\n", "{rtf}");
+        }
+    }
+
+    #[test]
+    fn deleted_text_is_dropped_and_inserted_text_stays() {
+        let rtf = "{\\rtf1 a{\\deleted gone\\line gone}{\\revised new}\\deleted x\\plain b\\par}";
+        assert_eq!(md(rtf), "anewb\n");
+        assert_eq!(losses(rtf), [(LossKind::TrackedChanges, 3)]);
+    }
+
+    #[test]
+    fn strikethrough_wins_over_underline() {
+        // `~~~` at the start of a line would open a code block
+        let rtf = "{\\rtf1 {\\strike\\ul x}\\par}";
+        assert_eq!(md(rtf), "~~x~~\n");
+        assert_eq!(losses(rtf), [(LossKind::Underline, 1)]);
+    }
+
+    #[test]
+    fn an_empty_paragraph_with_a_line_is_a_rule() {
+        let rtf = "{\\rtf1 a\\par\\pard\\brdrb\\brdrs\\par\\pard\\brdrt\\brdrs b\\par\\pard\\par}";
+        assert_eq!(md(rtf), "a\n\n---\n\nb\n");
+    }
+
+    #[test]
+    fn a_section_ends_its_last_paragraph() {
+        let rtf = "{\\rtf1 a\\sect\\sectd b\\par}";
+        assert_eq!(md(rtf), "a\n\nb\n");
+        assert_eq!(losses(rtf), [(LossKind::SectionBreaks, 1)]);
+    }
+
+    #[test]
+    fn items_keep_the_numbers_of_their_labels() {
+        let items = |labels: &[&str]| -> String {
+            let item = |label: &&str| format!("\\pard{{\\pntext {label}\\tab}}x\\par");
+            format!("{{\\rtf1{}}}", labels.iter().map(item).collect::<String>())
+        };
+        let table: [(&[&str], &str); 5] = [
+            (&["5.", "6."], "5. x\n6. x\n"),
+            (&["(3)", "(4)"], "3. x\n4. x\n"),
+            (&["1.2.", "1.3."], "2. x\n3. x\n"),
+            // letters of symbol fonts are bullets
+            (&["o", "\\'d8", "v"], "- x\n- x\n- x\n"),
+            (&["a)", "b)"], "1. x\n2. x\n"),
+        ];
+        for (labels, expected) in table {
+            assert_eq!(md(&items(labels)), expected, "{labels:?}");
+        }
+        assert_eq!(
+            losses(&items(&["a)", "b)"])),
+            [(LossKind::ListNumberingStyle, 2)]
+        );
+        // an item without text keeps its place
+        assert_eq!(
+            md("{\\rtf1\\pard{\\pntext 1.\\tab}\\par\\pard x\\par}"),
+            "1.\n\nx\n"
+        );
+    }
+
+    #[test]
+    fn lists_without_labels_count_by_themselves() {
+        let lists = "{\\*\\listtable{\\list{\\listlevel\\levelnfc0}{\\listlevel\\levelnfc2}\\listid1}}{\\*\\listoverridetable{\\listoverride\\listid1\\ls1}{\\listoverride\\listid1\\ls2}}";
+        // the nested list 2 and the text do not restart list 1
+        let rtf = format!(
+            "{{\\rtf1{lists}\\pard\\ls1 a\\par\\pard\\ls2\\ilvl1 b\\par\\pard\\ls1 c\\par\\pard text\\par\\pard\\ls1 d\\par}}"
+        );
+        assert_eq!(md(&rtf), "1. a\n    1. b\n2. c\n\ntext\n\n3. d\n");
+        // level 2 counts in Roman numerals
+        assert_eq!(losses(&rtf), [(LossKind::ListNumberingStyle, 1)]);
+    }
+
+    #[test]
+    fn a_ballot_box_as_the_label_makes_a_task() {
+        let rtf = "{\\rtf1\\pard{\\pntext\\u9744?\\tab}a\\par\\pard{\\pntext\\u9746?\\tab}b\\par}";
+        assert_eq!(md(rtf), "- [ ] a\n- [x] b\n");
+    }
+
+    #[test]
+    fn list_paragraphs_continue_an_item_and_quotes_join() {
+        let styles = "{\\stylesheet{\\s15 Quote;}{\\s16 List Paragraph;}{\\s7 heading 7;}}";
+        let table = [
+            (
+                "\\pard{\\pntext 1.\\tab}a\\par\\pard\\s16\\li720 b\\par\\pard{\\pntext 2.\\tab}c\\par",
+                "1. a\n\n    b\n2. c\n",
+            ),
+            ("\\pard\\s16\\li720 alone\\par", "alone\n"),
+            (
+                "\\pard\\s15 a\\par\\pard\\s15 # b\\par\\pard c\\par",
+                "> a\n>\n> \\# b\n\nc\n",
+            ),
+            ("\\pard\\s7 deep\\par", "###### deep\n"),
+        ];
+        for (body, expected) in table {
+            let rtf = format!("{{\\rtf1{styles}{body}}}");
+            assert_eq!(md(&rtf), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn nested_cells_and_labels_stay_in_their_cell() {
+        // the text of a nested table belongs to the cell around it
+        assert_eq!(
+            md(
+                "{\\rtf1\\trowd\\cellx1\\cellx2\\pard\\intbl a\\par\\pard\\intbl\\itap2 b\\nestcell c\\nestcell{\\*\\nesttableprops\\trowd\\nestrow}{\\nonesttables\\par}\\pard\\intbl d\\cell e\\cell\\row}"
+            ),
+            "| a b c d | e |\n| --- | --- |\n"
+        );
+        // the label does not turn the next paragraph into an item
+        assert_eq!(
+            md(
+                "{\\rtf1\\trowd\\cellx1\\cellx2\\pard\\intbl{\\pntext 1.\\tab}x\\cell{\\pntext\\'b7\\tab}y\\cell\\row\\pard z\\par}"
+            ),
+            "| 1. x | \u{2022} y |\n| --- | --- |\n\nz\n"
+        );
+    }
+
+    #[test]
+    fn cells_keep_their_alignment_and_paragraphs_report_it() {
+        let rtf = "{\\rtf1\\trowd\\pard\\intbl\\qc a\\cell\\pard\\intbl\\qr b\\cell\\pard\\intbl\\ql c\\cell\\row\\pard\\qc d\\par}";
+        assert_eq!(md(rtf), "| a | b | c |\n| :-: | --: | --- |\n\nd\n");
+        assert_eq!(losses(rtf), [(LossKind::Alignment, 1)]);
+    }
+
+    #[test]
+    fn highlights_come_from_the_color_table() {
+        let rtf = "{\\rtf1{\\colortbl;\\red255\\green255\\blue0\\ctint255;\\red0\\green255\\blue255;}{\\highlight1 y} {\\highlight2 c} {\\highlight0 n}{\\highlight9 x}\\par}";
+        assert_eq!(md(rtf), "==y== =={blue}c== nx\n");
+    }
+
+    #[test]
+    fn monospace_text_is_code() {
+        let rtf = "{\\rtf1{\\fonttbl{\\f0 Arial;}{\\f1 Courier New;}}\\pard a {\\f1 b*c} d\\par\\pard\\f1 x\\tab y\\par\\par z\\line w\\par\\pard\\plain end\\par}";
+        assert_eq!(md(rtf), "a `b*c` d\n\n```\nx\ty\n\nz\nw\n```\n\nend\n");
+    }
+
+    #[test]
+    fn pictures_keep_their_description_and_display_width() {
+        // 3000 twips at half size are 100 pixels
+        let rtf = "{\\rtf1{\\pict{\\*\\picprop{\\sp{\\sn wzDescription}{\\sv A cat}}{\\sp{\\sn wzName}{\\sv n}}}\\pngblip\\picwgoal3000\\picscalex50 89}\\par}";
+        assert_eq!(md(rtf), "![A cat|100](assets/image-1.png)\n");
+    }
+
+    #[test]
+    fn link_targets_are_unescaped_encoded_and_checked() {
+        let link = |target: &str| {
+            format!(
+                "{{\\rtf1 {{\\field{{\\*\\fldinst HYPERLINK \"{target}\"}}{{\\fldrslt t}}}}\\par}}"
+            )
+        };
+        let table = [
+            ("http://x.org/a(b", "[t](<http://x.org/a(b>)\n"),
+            // a field doubles the backslash, and so does RTF
+            ("C:\\\\\\\\a", "[t](C:\\\\a)\n"),
+            ("javascript:alert(1)", "t\n"),
+        ];
+        for (target, expected) in table {
+            assert_eq!(md(&link(target)), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn footnotes_keep_their_paragraphs_and_the_text_around_them() {
+        let table = [
+            (
+                "{\\rtf1 x{\\footnote a\\par 1. b\\par}y\\par}",
+                "x[^1]y\n\n[^1]: a\n\n    1\\. b\n",
+            ),
+            // a note inside a note is part of its text
+            (
+                "{\\rtf1 a{\\footnote b{\\footnote c}d}e\\par}",
+                "a[^1]e\n\n[^1]: bcd\n",
+            ),
+            // the end of a truncated file ends the note
+            ("{\\rtf1 x{\\footnote note", "x[^1]\n\n[^1]: note\n"),
+        ];
+        for (rtf, expected) in table {
+            assert_eq!(md(rtf), expected, "{rtf}");
+        }
+        // the raised reference mark is no lost formatting
+        assert!(losses("{\\rtf1 x{\\super\\chftn}{\\footnote{\\super\\chftn} n}\\par}").is_empty());
     }
 }

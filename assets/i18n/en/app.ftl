@@ -17,6 +17,7 @@ app-error-conversion = The document could not be converted.
 app-error-file = The file could not be read or written.
 app-error-temp-kept = The file could not be replaced. Its new content is kept in { $path }.
 app-error-not-text = This file is not a text file.
+app-error-unreachable = The drive or network location of the file is not available.
 app-error-read-only = This file is read-only.
 app-error-in-use = The file is in use by another program.
 app-error-disk-full = The disk is full.

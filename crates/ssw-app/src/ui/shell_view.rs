@@ -6,6 +6,7 @@
 //! the actions out; `ui::window` feeds the view from the window messages. Tests drive it with a
 //! recording canvas and the fixed-advance text engine.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,18 +21,22 @@ use ssw_core::ops::format::InlineStyle;
 use ssw_core::settings::{Settings, SortBy};
 use ssw_core::stats;
 use ssw_core::text::TextRange;
+use ssw_ui::access::{AccessAction, AccessNode, AccessTree, Role};
 use ssw_ui::canvas::Canvas;
 use ssw_ui::editor::blocks_table::TableControl;
 use ssw_ui::editor::highlight::{Language, detect_language};
 use ssw_ui::editor::{DocumentKind, EditorConfig, EditorEvent, EditorStrings, EditorView};
 use ssw_ui::geometry::{Point, Rect, Size};
-use ssw_ui::input::{Cursor, Event, FocusEvent, PointerButton, PointerEvent, PointerEventKind};
+use ssw_ui::input::{
+    Cursor, Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
+    vk,
+};
 use ssw_ui::services::{Clock, TimerId};
 use ssw_ui::shell::banners::{BannerHost, BannerStrings, HostEvent};
 use ssw_ui::shell::inspector::{Inspector, InspectorEvent, InspectorStrings};
 use ssw_ui::shell::layout::{Backdrop, ChromeHit, Pane, ShellLayout, ShellMode};
 use ssw_ui::shell::sidebar::{
-    SidebarEvent, SidebarOptions, SidebarStrings, SidebarView, SortKey, TreeSource,
+    NodeKey, SidebarEvent, SidebarOptions, SidebarStrings, SidebarView, SortKey, TreeSource,
 };
 use ssw_ui::shell::statusbar::{
     Eol, StatusBar, StatusEvent, StatusInfo, StatusLanguage, StatusStrings,
@@ -41,8 +46,8 @@ use ssw_ui::shell::titlebar::{FormatState, TitleBar, TitleEvent, TitleStrings};
 use ssw_ui::text::TextLayoutEngine;
 use ssw_ui::theme::Theme;
 use ssw_ui::widget::{
-    EventCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests, Widget,
-    WidgetId,
+    AccessCx, EventCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests,
+    Widget, WidgetId,
 };
 use ssw_ui::widgets::tooltip::Tooltip;
 use ssw_ui::widgets::{Control, SharedClipboard};
@@ -61,6 +66,9 @@ pub enum ShellAction {
     Title(TitleEvent),
     /// The sidebar tree.
     Sidebar(SidebarEvent),
+    /// The sidebar entry with this key was dragged out of the window: the drag goes on as one
+    /// that other programs take files from.
+    DragOut(NodeKey),
     /// A banner button.
     Banner(HostEvent),
     /// A status bar segment.
@@ -110,6 +118,14 @@ pub struct TabView {
     pub workspace: Option<PathBuf>,
     /// The folded headings (spec §2.8).
     pub folds: TabFolds,
+}
+
+impl TabView {
+    /// Whether the text cannot be changed here: a read-only file or a help page.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.entry.is_read_only() || self.editor.is_read_only()
+    }
 }
 
 /// What the view is built from.
@@ -196,6 +212,8 @@ pub struct ShellView {
     history: HistoryHost,
     /// A right click the editor ignored; becomes [`ShellAction::EditorContext`].
     editor_context: Option<(u64, Point)>,
+    /// A sidebar entry that left the window; becomes [`ShellAction::DragOut`].
+    drag_out: Option<NodeKey>,
     tabs: Vec<TabView>,
     active: Option<usize>,
     next_key: u64,
@@ -205,6 +223,7 @@ pub struct ShellView {
     editor_strings: EditorStrings,
     editor_setup: Option<EditorSetup>,
     sidebar_options: SidebarOptions,
+    sidebar_font_size: f32,
     focus: FocusManager,
     capture: PointerCapture,
     requests: Requests,
@@ -212,6 +231,8 @@ pub struct ShellView {
     hover: Option<Target>,
     capture_target: Option<Target>,
     refocus_editor: bool,
+    /// The pane whose control takes the keyboard focus once the controls are laid out.
+    pane_focus: Option<Target>,
     /// The one tooltip of the window: its target and text follow the control under the pointer.
     tooltip: Tooltip,
     status_key: Option<StatusKey>,
@@ -325,6 +346,7 @@ impl ShellView {
             overlays: Overlays::new(&localizer, &clipboard, &NoShortcuts),
             history: HistoryHost::new(Rc::clone(&localizer)),
             editor_context: None,
+            drag_out: None,
             tabs: Vec::new(),
             active: None,
             next_key: 1,
@@ -334,6 +356,7 @@ impl ShellView {
             editor_strings: EditorStrings::new(&localizer),
             editor_setup: None,
             sidebar_options: sidebar_options(&settings),
+            sidebar_font_size: settings.appearance.sidebar_font_size,
             focus: FocusManager::new(),
             capture: PointerCapture::new(),
             requests: Requests::new(),
@@ -341,6 +364,7 @@ impl ShellView {
             hover: None,
             capture_target: None,
             refocus_editor: false,
+            pane_focus: None,
             tooltip: Tooltip::new("", Rect::ZERO),
             status_key: None,
             words: None,
@@ -441,23 +465,26 @@ impl ShellView {
         self.root
     }
 
-    /// The accessibility tree of the window: a window node over the title bar, the sidebar, the
-    /// banners, the active editor, the inspector (while shown) and the status bar.
+    /// The accessibility tree of the window: a window node over what is on screen of the title
+    /// bar, the sidebar, the banners, the active editor, the inspector, the history, the
+    /// overlays and the status bar.
     #[must_use]
-    pub fn access_tree(
-        &self,
-        text: &dyn TextLayoutEngine,
-        title: &str,
-    ) -> ssw_ui::access::AccessTree {
-        use ssw_ui::access::{AccessNode, AccessTree, Role};
-        use ssw_ui::widget::AccessCx;
+    pub fn access_tree(&self, text: &dyn TextLayoutEngine, title: &str) -> AccessTree {
         let mut tree = AccessTree::new(self.root);
         let theme = self.theme;
         let cx = AccessCx::new(self.root, &theme, self.layout.scale(), text, &self.focus);
-        let mut children = vec![self.titlebar.id()];
-        self.titlebar
-            .access(&cx.for_widget(self.titlebar.id()), &mut tree);
-        if let Some(sidebar) = &self.sidebar {
+        let rects = self.layout.rects();
+        let mut children = Vec::new();
+        if rects.title_row.is_some() {
+            self.titlebar
+                .access(&cx.for_widget(self.titlebar.id()), &mut tree);
+            children.push(self.titlebar.id());
+        }
+        // The folder search panel covers the tree while it is shown.
+        if let Some(sidebar) = &self.sidebar
+            && rects.sidebar.is_some()
+            && !self.overlays.folder_search_visible()
+        {
             sidebar.access(&cx.for_widget(sidebar.id()), &mut tree);
             children.push(sidebar.id());
         }
@@ -467,20 +494,28 @@ impl ShellView {
             children.push(self.banners.id());
         }
         if let Some(tab) = self.active_tab() {
-            tab.editor
-                .access(&cx.for_widget(tab.editor.id()), &mut tree);
-            children.push(tab.editor.id());
+            let id = tab.editor.id();
+            tab.editor.access(&cx.for_widget(id), &mut tree);
+            // The editor does not know its file: a read-only one takes no text either.
+            if let Some(node) = tree.node(id).filter(|_| tab.is_read_only()) {
+                let mut node = node.clone();
+                node.state.read_only = true;
+                tree.insert(node);
+            }
+            children.push(id);
         }
-        if self.layout.rects().inspector.is_some() {
+        if rects.inspector.is_some() {
             self.inspector
                 .access(&cx.for_widget(self.inspector.id()), &mut tree);
             children.push(self.inspector.id());
         }
         children.extend(self.history.access(&cx, &mut tree));
-        children.extend(self.overlays.export_access(&cx, &mut tree));
-        self.statusbar
-            .access(&cx.for_widget(self.statusbar.id()), &mut tree);
-        children.push(self.statusbar.id());
+        children.extend(self.overlays.shown_access(&cx, &mut tree));
+        if rects.status_bar.is_some() {
+            self.statusbar
+                .access(&cx.for_widget(self.statusbar.id()), &mut tree);
+            children.push(self.statusbar.id());
+        }
         let size = self.layout.size();
         tree.insert(
             AccessNode::new(
@@ -494,34 +529,66 @@ impl ShellView {
         tree
     }
 
-    /// Carries out an access action that assistive technology requested on node `id` (the
-    /// title bar items and the editor); returns what the widgets asked of the shell.
+    /// Carries out an access action that assistive technology requested on node `id` (an item of
+    /// an overlay, the version history, the title bar, the sidebar, the banners, the inspector or
+    /// the status bar, or the editor); returns what the widgets asked of the shell. The keyboard
+    /// follows a focus the action moved.
     pub fn perform_access(
         &mut self,
         id: WidgetId,
-        action: &ssw_ui::access::AccessAction,
+        action: &AccessAction,
         text: &dyn TextLayoutEngine,
     ) -> Vec<ShellAction> {
         let theme = self.theme;
         let scale = self.layout.scale();
-        {
+        let focused = self.focus.focused();
+        let performer = {
             let Self {
                 titlebar,
+                sidebar,
+                banners,
+                inspector,
+                statusbar,
+                overlays,
+                history,
                 tabs,
                 active,
                 focus,
+                focus_target,
                 capture,
                 requests,
                 ..
             } = self;
             let mut cx = EventCx::new(id, &theme, scale, text, focus, capture, requests);
-            if !titlebar.perform_item(&mut cx, id, action)
-                && let Some(tab) = active.and_then(|index| tabs.get_mut(index))
-                && tab.editor.id() == id
+            if overlays.perform_item(&mut cx, id, action) || history.perform(&mut cx, action) {
+                // The overlays and the history take the keys before the panes do.
+                *focus_target
+            } else if titlebar.perform_item(&mut cx, id, action) {
+                Target::Title
+            } else if sidebar
+                .as_mut()
+                .is_some_and(|sidebar| sidebar.perform_item(&mut cx, id, action))
             {
-                tab.editor.perform(&mut cx.for_widget(id), action);
+                Target::Sidebar
+            } else if banners.perform(&mut cx, action) {
+                Target::Banners
+            } else if inspector.perform_item(&mut cx, id, action) {
+                Target::Inspector
+            } else if statusbar.perform_item(&mut cx, id, action) {
+                Target::Status
+            } else {
+                if let Some(tab) = active.and_then(|index| tabs.get_mut(index))
+                    && tab.editor.id() == id
+                {
+                    tab.editor.perform(&mut cx, action);
+                }
+                Target::Editor
             }
+        };
+        if self.focus.focused() != focused {
+            self.focus_target = performer;
         }
+        self.dispatch_focus(text);
         self.collect()
     }
 
@@ -539,17 +606,45 @@ impl ShellView {
         }
     }
 
+    /// Sets the font size of the sidebar (settings changed); its rows follow.
+    pub fn set_sidebar_font_size(&mut self, size: f32) {
+        self.sidebar_font_size = size;
+        if let Some(sidebar) = self.sidebar.as_mut() {
+            sidebar.set_font_size(size);
+        }
+    }
+
     /// Shows the workspace of `source` in the sidebar; `None` removes the sidebar content.
     pub fn set_workspace(&mut self, source: Option<Box<dyn TreeSource>>) {
         self.sidebar = source.map(|source| {
-            SidebarView::new(
+            let mut sidebar = SidebarView::new(
                 SidebarStrings::from_localizer(&self.localizer),
                 source,
                 Rc::clone(&self.clipboard),
                 self.sidebar_options,
-            )
+            );
+            sidebar.set_font_size(self.sidebar_font_size);
+            sidebar
         });
         self.requests.invalidate_all();
+    }
+
+    /// The folder of the tree that files dropped at `point` land in. `None` outside the tree
+    /// and where the user does not see it: a hidden sidebar, or one that shows the folder search.
+    #[must_use]
+    pub fn tree_drop_target(&self, point: Point) -> Option<NodeKey> {
+        self.layout.rects().sidebar?;
+        self.sidebar
+            .as_ref()
+            .filter(|_| !self.overlays.folder_search_visible())?
+            .drop_target_at(point)
+    }
+
+    /// Whether `point` is over the text of the active document, not a banner, another pane or
+    /// the version history.
+    #[must_use]
+    pub fn is_over_text(&self, point: Point) -> bool {
+        self.target_at(point) == Some(Target::Editor) && !self.history.is_open()
     }
 
     /// Whether the status bar and the sidebar toggle states shown on the title bar match the
@@ -572,13 +667,6 @@ impl ShellView {
     pub fn toggle_inspector(&mut self) {
         self.layout.toggle_inspector();
         self.sync_toggles();
-        self.requests.invalidate_all();
-    }
-
-    /// Shows or hides the status bar.
-    pub fn toggle_status_bar(&mut self) {
-        let visible = self.layout.status_bar_visible();
-        self.layout.set_status_bar_visible(!visible);
         self.requests.invalidate_all();
     }
 
@@ -750,10 +838,40 @@ impl ShellView {
 
     /// Appends `moved`, a tab taken out of another window ([`ShellView::close_tab`]), and makes
     /// it the active one. Unlike [`ShellView::add_tab`] the tab keeps the folds and the scroll
-    /// position it has now, not the ones the file was opened with. Returns its key.
+    /// position it has now, not the ones the file was opened with, and what belongs to the tab
+    /// rather than to its document: read-only, word wrap, typewriter and focus mode. Returns its
+    /// key.
     pub fn add_moved_tab(&mut self, moved: TabView) -> u64 {
-        let scroll = moved.editor.scroll_y();
-        self.push_tab(moved.entry, moved.workspace, Some((moved.folds, scroll)))
+        let old = moved.editor;
+        let carried = Some((moved.folds, old.scroll_y()));
+        let key = self.push_tab(moved.entry, moved.workspace, carried);
+        // `push_tab` put the new tab last.
+        let last = self.tabs.len() - 1;
+        let editor = &mut self.tabs[last].editor;
+        let mut config = editor.config().clone();
+        config.wrap = old.config().wrap;
+        editor.set_config(config);
+        editor.set_read_only(old.is_read_only());
+        editor.set_typewriter(old.typewriter());
+        editor.set_focus_mode(old.focus_mode());
+        key
+    }
+
+    /// The position a tab dropped at `point` takes in the tab row; `None` when `point` is not on
+    /// the row or the row is hidden.
+    #[must_use]
+    pub fn tab_drop_index(&self, point: Point) -> Option<usize> {
+        self.layout.rects().title_row?;
+        self.titlebar.tabs().drop_index_at(point)
+    }
+
+    /// Like [`ShellView::add_moved_tab`], but the tab takes position `index`, one that
+    /// [`ShellView::tab_drop_index`] gave.
+    pub fn insert_moved_tab(&mut self, moved: TabView, index: usize) -> u64 {
+        let key = self.add_moved_tab(moved);
+        self.titlebar.tabs_mut().move_to(key, index);
+        self.reorder_tab(self.tabs.len() - 1, index);
+        key
     }
 
     /// Appends a tab showing `entry` with the folds and scroll position `carried` from the
@@ -848,11 +966,19 @@ impl ShellView {
         true
     }
 
-    /// Removes the tab with `key`; the neighbour becomes active. Returns the removed tab.
+    /// Removes the tab with `key`. When it was the active one the neighbour becomes active;
+    /// otherwise the active tab stays. Returns the removed tab.
     pub fn close_tab(&mut self, key: u64) -> Option<TabView> {
         let index = self.tabs.iter().position(|tab| tab.key == key)?;
+        let active_key = self.active_tab().map(|tab| tab.key);
         let removed = self.tabs.remove(index);
         self.titlebar.tabs_mut().remove(key);
+        if let Some(active) = active_key.filter(|&active| active != key) {
+            self.active = self.tabs.iter().position(|tab| tab.key == active);
+            self.titlebar.tabs_mut().set_active_key(active);
+            self.requests.invalidate_all();
+            return Some(removed);
+        }
         self.banners.clear();
         self.status_key = None;
         if self.tabs.is_empty() {
@@ -986,19 +1112,122 @@ impl ShellView {
             pane => pane,
         };
         // No pane stands for the banners, so they never get the focus from here.
-        let (target, id) = match pane {
-            Pane::TitleRow | Pane::CommandRow => (Target::Title, Some(self.titlebar.tabs().id())),
-            Pane::Sidebar => (Target::Sidebar, self.sidebar.as_ref().map(Control::id)),
-            Pane::Editor => (Target::Editor, self.active_tab().map(|tab| tab.editor.id())),
-            Pane::Inspector => (Target::Inspector, Some(self.inspector.id())),
-            Pane::StatusBar => (Target::Status, Some(self.statusbar.id())),
+        self.focus_target = match pane {
+            Pane::TitleRow | Pane::CommandRow => Target::Title,
+            Pane::Sidebar => Target::Sidebar,
+            Pane::Editor => Target::Editor,
+            Pane::Inspector => Target::Inspector,
+            Pane::StatusBar => Target::Status,
         };
-        self.focus_target = target;
-        if let Some(id) = id {
-            self.focus.focus(id);
-        }
+        // The controls of a pane are known to the next layout, which has the text engine.
+        self.refocus_editor = self.focus_target == Target::Editor;
+        self.pane_focus = Some(self.focus_target);
         self.requests.invalidate_all();
         pane
+    }
+
+    /// The controls of the pane `target` the keyboard can reach, in tab order, with their roles.
+    /// None for the editor, which is one control.
+    fn pane_stops(&self, target: Target, text: &dyn TextLayoutEngine) -> Vec<(WidgetId, Role)> {
+        let control: Option<&dyn Control> = match target {
+            Target::Title => Some(&self.titlebar as &dyn Control),
+            Target::Sidebar if self.overlays.folder_search_visible() => {
+                Some(self.overlays.folder_search() as &dyn Control)
+            }
+            Target::Sidebar => self.sidebar.as_ref().map(|sidebar| sidebar as &dyn Control),
+            Target::Inspector => Some(&self.inspector as &dyn Control),
+            Target::Status => Some(&self.statusbar as &dyn Control),
+            Target::Banners | Target::Editor => None,
+        };
+        let theme = self.theme;
+        let cx = AccessCx::new(self.root, &theme, self.layout.scale(), text, &self.focus);
+        let mut tree = AccessTree::new(self.root);
+        if let Some(control) = control {
+            control.access(&cx.for_widget(control.id()), &mut tree);
+        }
+        self.focus
+            .tab_order()
+            .iter()
+            .filter_map(|&id| tree.node(id).map(|node| (id, node.role)))
+            .collect()
+    }
+
+    /// Gives the keyboard focus to the pane F6 or a click asked for, unless something else (a
+    /// tab that opened) took the keyboard since: to its tab strip or tree, else to its first
+    /// control. An open rename box is where the keyboard belongs in the sidebar.
+    fn settle_pane_focus(&mut self, text: &dyn TextLayoutEngine) {
+        let renaming = self
+            .sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.renaming().is_some());
+        let wanted = self.pane_focus.take().filter(|&target| {
+            target == self.focus_target && !(renaming && target == Target::Sidebar)
+        });
+        let stops = wanted.map_or_else(Vec::new, |target| self.pane_stops(target, text));
+        let main = stops
+            .iter()
+            .find(|(_, role)| matches!(role, Role::Tab | Role::Tree))
+            .or(stops.first());
+        if let Some(&(id, _)) = main {
+            self.focus.focus(id);
+        }
+    }
+
+    /// Tab and Shift+Tab move between the controls of the pane that has the keyboard. In the
+    /// editor they are text.
+    fn step_in_pane(&mut self, event: &Event, text: &dyn TextLayoutEngine) {
+        let step_forward = match event {
+            Event::Key(key)
+                if key.is_down
+                    && key.vk == vk::TAB
+                    && matches!(key.mods, Modifiers::NONE | Modifiers::SHIFT) =>
+            {
+                !key.mods.shift()
+            }
+            _ => return,
+        };
+        let stops = self.pane_stops(self.focus_target, text);
+        let focused = self.focus.focused();
+        let current = stops.iter().position(|&(id, _)| Some(id) == focused);
+        if let Some(index) = current {
+            let step = if step_forward { 1 } else { stops.len() - 1 };
+            self.focus.focus(stops[(index + step) % stops.len()].0);
+            self.requests.invalidate_all();
+        }
+    }
+
+    /// Whether another control than the active editor has the keyboard (Quick Open, the find bar,
+    /// the sidebar): what is typed or composed then is not for the document.
+    #[must_use]
+    pub fn keyboard_is_elsewhere(&self) -> bool {
+        let editor = self.active_tab().map(|tab| tab.editor.id());
+        self.focus.focused().is_some() && self.focus.focused() != editor
+    }
+
+    /// Whether a text box has the keyboard (the find bar, Quick Open, a rename).
+    #[must_use]
+    pub fn text_box_has_keyboard(&self) -> bool {
+        self.focus.in_text_box()
+    }
+
+    /// Presses `key` in the text box that has the keyboard and returns what the user asked for;
+    /// `None` when none has it.
+    pub fn text_box_key(
+        &mut self,
+        key: KeyEvent,
+        text: &dyn TextLayoutEngine,
+    ) -> Option<Vec<ShellAction>> {
+        // A panel that opened since the last layout takes the keyboard now, a closed one gives it
+        // back.
+        self.arrange(text);
+        self.text_box_has_keyboard()
+            .then(|| self.event(&Event::Key(key), text))
+    }
+
+    /// The widget that has the keyboard.
+    #[must_use]
+    pub fn focused_widget(&self) -> Option<WidgetId> {
+        self.focus.focused()
     }
 
     /// The pane that has the keyboard focus.
@@ -1026,8 +1255,17 @@ impl ShellView {
 
     // ----- layout and paint ----------------------------------------------------------------
 
+    /// The find bar offers to replace only where the text of the active tab can be changed: not
+    /// under the version history.
+    fn sync_find_bar(&mut self) {
+        let read_only =
+            self.history.is_open() || self.active_tab().is_none_or(TabView::is_read_only);
+        self.overlays.find_mut().set_read_only(read_only);
+    }
+
     fn arrange(&mut self, text: &dyn TextLayoutEngine) {
         let _layout = ssw_win::perf::stage(ssw_win::perf::Stage::Layout);
+        self.sync_find_bar();
         let rects = self.layout.rects();
         let theme = self.theme;
         let scale = self.layout.scale();
@@ -1115,11 +1353,37 @@ impl ShellView {
             self.refocus_editor = true;
             self.focus_target = Target::Editor;
         }
-        if std::mem::take(&mut self.refocus_editor)
-            && let Some(id) = self.active_tab().map(|tab| tab.editor.id())
+        // The version history lies over the editor: while one of its controls has the keyboard,
+        // that pane has it.
+        if self.pane_focus.is_none()
+            && let Some(id) = self.focus.focused()
+            && self.history.owns(id)
         {
-            self.focus.focus(id);
+            self.focus_target = Target::Editor;
         }
+        // A pane that was hidden while it had the keyboard gives it back to the editor.
+        let hidden = match self.focus_target {
+            Target::Title => rects.title_row.is_none(),
+            Target::Sidebar => rects.sidebar.is_none(),
+            Target::Inspector => rects.inspector.is_none(),
+            Target::Status => rects.status_bar.is_none(),
+            Target::Banners | Target::Editor => false,
+        };
+        if hidden {
+            self.refocus_editor = true;
+            self.focus_target = Target::Editor;
+        }
+        // The keyboard that would be in the covered editor belongs to the history.
+        let covered = self.history.is_open()
+            && self.focus_target == Target::Editor
+            && !self.keyboard_is_elsewhere();
+        if std::mem::take(&mut self.refocus_editor) || covered {
+            let editor = self.active_tab().map(|tab| tab.editor.id());
+            if let Some(id) = self.history.focus_id().or(editor) {
+                self.focus.focus(id);
+            }
+        }
+        self.settle_pane_focus(text);
         if let Some(key) = self.pending_rename.take()
             && let Some(sidebar) = self.sidebar.as_mut()
         {
@@ -1277,13 +1541,18 @@ impl ShellView {
         }
     }
 
-    /// Tells the editor when it gained or lost the keyboard focus (the other widgets keep their
-    /// focus visuals from the focus manager).
+    /// Tells the editor when it gained or lost the keyboard focus, and the sidebar when its rename
+    /// box lost it, which ends the rename (the other widgets keep their focus visuals from the
+    /// focus manager).
     fn dispatch_focus(&mut self, text: &dyn TextLayoutEngine) {
         let editor = self.active_tab().map(|tab| tab.editor.id());
+        let rename_box = self.sidebar.as_ref().and_then(SidebarView::rename_box);
         for change in self.focus.take_changes() {
             if change.lost.is_some() && change.lost == editor {
                 self.deliver(Target::Editor, &Event::Focus(FocusEvent::Lost), text);
+            }
+            if change.lost.is_some() && change.lost == rename_box {
+                self.deliver(Target::Sidebar, &Event::Focus(FocusEvent::Lost), text);
             }
             if change.gained.is_some() && change.gained == editor {
                 self.deliver(Target::Editor, &Event::Focus(FocusEvent::Gained), text);
@@ -1301,9 +1570,24 @@ impl ShellView {
                     }
                 }
                 PointerEventKind::Up => self.layout.end_drag(),
+                PointerEventKind::Cancel if self.layout.cancel_drag() => {
+                    self.requests.invalidate_all();
+                }
                 _ => {}
             }
             self.requests.set_cursor(Cursor::SizeWE);
+            return;
+        }
+        let size = self.layout.size();
+        if self.capture_target == Some(Target::Sidebar)
+            && pointer.kind == PointerEventKind::Move
+            && !Rect::new(0.0, 0.0, size.width, size.height).contains(position)
+            && let Some(source) = self.sidebar.as_mut().and_then(SidebarView::take_drag)
+        {
+            self.capture.force_release();
+            self.capture_target = None;
+            self.drag_out = Some(source);
+            self.requests.invalidate_all();
             return;
         }
         if pointer.kind == PointerEventKind::Down
@@ -1329,12 +1613,18 @@ impl ShellView {
         let Some(target) = target else {
             return;
         };
-        // The pill formats the editor's selection: a click on it leaves the keyboard where it is.
-        let on_pill = target == Target::Title && self.titlebar.pill_rect().contains(position);
-        if pointer.kind == PointerEventKind::Down && !on_pill {
+        // The title bar, the banners and the status bar are rows of buttons: a click on one
+        // leaves the keyboard where it is (F6 takes it there).
+        if pointer.kind == PointerEventKind::Down
+            && matches!(target, Target::Sidebar | Target::Editor | Target::Inspector)
+        {
             self.focus_target = target;
         }
         let result = self.deliver(target, event, text);
+        if result.request_focus && matches!(target, Target::Sidebar | Target::Inspector) {
+            self.pane_focus = Some(target);
+            self.settle_pane_focus(text);
+        }
         if target == Target::Editor
             && !result.handled
             && pointer.kind == PointerEventKind::Down
@@ -1357,14 +1647,9 @@ impl ShellView {
         {
             self.requests.set_cursor(Cursor::Arrow);
         }
-        self.track_tooltip(event, text);
-        if self.deliver_overlays(event, text) {
-            self.dispatch_focus(text);
-            let actions = self.collect();
-            self.refresh_status();
-            return actions;
-        }
-        if self.deliver_history(event, text) {
+        let taken = self.deliver_overlays(event, text) || self.deliver_history(event, text);
+        self.track_tooltip(event, taken, text);
+        if taken {
             self.dispatch_focus(text);
             let actions = self.collect();
             self.refresh_status();
@@ -1385,7 +1670,9 @@ impl ShellView {
             }
             Event::Key(_) if clipboard.is_some() => {}
             Event::Key(_) | Event::Text(_) | Event::Ime(_) | Event::Focus(_) => {
-                self.deliver(self.focus_target, event, text);
+                if !self.deliver(self.focus_target, event, text).handled {
+                    self.step_in_pane(event, text);
+                }
             }
             Event::Timer(_) | Event::AnimationFrame(_) => {
                 for target in [
@@ -1408,9 +1695,11 @@ impl ShellView {
         actions
     }
 
-    /// The icon-only control under `point` and its name: what the tooltip shows. Controls in a
-    /// hidden pane are not asked, and nothing shows through an overlay that covers the window.
-    fn tooltip_at(&self, point: Point) -> Option<(Rect, &str)> {
+    /// What the tooltip shows for `point`: the name of the icon-only control there, or the text of
+    /// the footnote whose reference is there. Controls in a hidden pane are not asked, and
+    /// nothing shows through an overlay that covers the window. With `taken` a panel over the
+    /// editor has the pointer.
+    fn tooltip_at(&self, point: Point, taken: bool) -> Option<(Rect, Cow<'_, str>)> {
         if self.overlays.covers_tooltips() {
             return None;
         }
@@ -1432,18 +1721,28 @@ impl ShellView {
                     .status_bar
                     .and_then(|_| self.statusbar.tooltip_at(point))
             })
+            .map(|(rect, name)| (rect, Cow::Borrowed(name)))
+            .or_else(|| {
+                // A drag that passes over a reference is no hover.
+                let hovers = !taken
+                    && self.capture_target.is_none()
+                    && self.target_at(point) == Some(Target::Editor);
+                let tab = self.active_tab().filter(|_| hovers)?;
+                let (rect, note) = tab.editor.footnote_at(point)?;
+                Some((rect, Cow::Owned(note)))
+            })
     }
 
-    /// Points the window's tooltip at the control under the pointer and lets it watch `event`:
+    /// Points the window's tooltip at what is under the pointer and lets it watch `event`:
     /// the tooltip itself times the delay and hides on a press, a key, the wheel or when the
-    /// pointer leaves.
-    fn track_tooltip(&mut self, event: &Event, text: &dyn TextLayoutEngine) {
+    /// pointer leaves. `taken` as for [`ShellView::tooltip_at`].
+    fn track_tooltip(&mut self, event: &Event, taken: bool, text: &dyn TextLayoutEngine) {
         if let Event::Pointer(pointer) = event {
             let (rect, label) = self
-                .tooltip_at(pointer.position)
-                .unwrap_or((Rect::ZERO, ""));
+                .tooltip_at(pointer.position, taken)
+                .unwrap_or((Rect::ZERO, Cow::Borrowed("")));
             if rect != self.tooltip.target() || label != self.tooltip.text() {
-                let label = label.to_owned();
+                let label = label.into_owned();
                 let leave = Event::Pointer(PointerEvent::mouse(
                     PointerEventKind::Leave,
                     None,
@@ -1571,6 +1870,12 @@ impl ShellView {
         &mut self.overlays
     }
 
+    /// Opens the find bar, with the replace row when `replace` and the document can be changed.
+    pub fn open_find(&mut self, replace: bool) {
+        self.sync_find_bar();
+        self.overlays.open_find(replace);
+    }
+
     /// The version history panel of this window.
     #[must_use]
     pub fn history(&self) -> &HistoryHost {
@@ -1611,6 +1916,7 @@ impl ShellView {
         if let Some(sidebar) = self.sidebar.as_mut() {
             actions.extend(sidebar.take_events().into_iter().map(ShellAction::Sidebar));
         }
+        actions.extend(self.drag_out.take().map(ShellAction::DragOut));
         actions.extend(
             self.inspector
                 .take_events()
@@ -1691,9 +1997,11 @@ impl ShellView {
             italic,
             underline,
         });
-        // Formatting writes Markdown: a plain-text or diagram document refuses it (spec §4.1).
-        self.titlebar
-            .set_format_enabled(tab.editor.config().document_kind == DocumentKind::Markdown);
+        // Formatting writes Markdown: a plain-text or diagram document refuses it (spec §4.1),
+        // and so does text under the version history.
+        self.titlebar.set_format_enabled(
+            tab.editor.config().document_kind == DocumentKind::Markdown && !self.history.is_open(),
+        );
         let now = self.clock.now();
         let counted = self.words.filter(|count| count.tab == key.tab);
         let recount = counted.is_none_or(|count| {

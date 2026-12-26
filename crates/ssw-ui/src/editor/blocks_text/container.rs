@@ -4,9 +4,10 @@ use ssw_core::markdown::ast::{Block, CalloutKind};
 use ssw_core::text::TextRange;
 
 use crate::canvas::{Canvas, IconFont};
-use crate::editor::block::{BlockLayout, BlockPaintCx, BlockPress, TaskBox};
+use crate::editor::block::{BlockLayout, BlockPaintCx, BlockPress, TaskBox, composition_in};
 use crate::editor::config::{EditorEvent, EditorStrings, LinkTarget};
-use crate::geometry::{CornerRadii, Point, Rect};
+use crate::editor::display::{Display, raw};
+use crate::geometry::{Color, CornerRadii, Point, Rect};
 use crate::input::{Cursor, Modifiers};
 use crate::text::{FontWeight, StyledRange, TextLayout};
 use crate::theme::CalloutKind as ThemeKind;
@@ -85,33 +86,43 @@ pub(super) fn quote(ctx: &Ctx<'_>, block: &Block) -> Box<dyn BlockLayout> {
 /// is inside.
 struct Header {
     layout: Box<dyn TextLayout>,
-    /// The source offset of the first byte of the layout text.
-    start: usize,
+    /// The displayed source; `None` for the default title, which is not source.
+    source: Option<Display>,
+    /// Where the IME composition is inserted.
+    composition_at: Option<usize>,
     /// The end of the first source line of the callout (title or tag).
     end: usize,
-    /// The layout text is the default title, not source.
-    synthetic: bool,
     origin: Point,
 }
 
 impl Header {
     fn display(&self, offset: usize) -> usize {
-        if self.synthetic {
-            0
-        } else {
-            offset
-                .saturating_sub(self.start)
-                .min(self.layout.text().len())
+        let Some(source) = &self.source else {
+            return 0;
+        };
+        match (&source.composition, self.composition_at) {
+            (Some(composition), Some(at)) if at == offset => composition.caret,
+            _ => source.map.source_to_display(offset),
         }
     }
 
     fn hit(&self, point: Point) -> usize {
-        if self.synthetic {
+        let Some(source) = &self.source else {
             return self.end;
-        }
+        };
         let local = Point::new(point.x - self.origin.x, point.y - self.origin.y);
         let hit = self.layout.hit_test_point(local);
-        (self.start + hit.insertion_offset()).min(self.end)
+        source.map.display_to_source(hit.insertion_offset())
+    }
+
+    fn paint(&self, canvas: &mut dyn Canvas, color: Color) {
+        canvas.draw_text_layout(self.layout.as_ref(), self.origin, color);
+        if let Some(source) = &self.source {
+            canvas.save();
+            canvas.translate(self.origin.x, self.origin.y);
+            source.paint_front(self.layout.as_ref(), canvas, color);
+            canvas.restore();
+        }
     }
 }
 
@@ -174,39 +185,33 @@ pub(super) fn callout(
     let icon_size = body;
     let title_x = content_x + icon_size + 0.5 * body;
     let base = style(cx, &cx.config.text_font, body).with_weight(FontWeight::SEMIBOLD);
-    let (text, start, synthetic, styles) = if revealed {
-        let text = cx
-            .buffer
-            .slice(TextRange::new(block.range.start, header_end))
-            .into_owned();
-        let markup = title.map_or(text.len(), |title| title.start - block.range.start);
-        let styles = vec![StyledRange {
-            range: 0..markup,
-            style: base.clone().with_color(tokens.marker),
-        }];
-        (text, block.range.start, false, styles)
-    } else if let Some(title) = title {
-        (
-            cx.buffer.slice(title).into_owned(),
-            title.start,
-            false,
-            Vec::new(),
-        )
+    let header_width = (cx.width - title_x - pad_x).max(MIN_WIDTH);
+    let shown_source = if revealed {
+        Some(TextRange::new(block.range.start, header_end))
     } else {
-        (
-            ctx.strings.callout_titles[kind_index(kind)].clone(),
-            header_end,
-            true,
-            Vec::new(),
-        )
+        title
     };
-    let layout = cx.text.layout(
-        &text,
-        &base,
-        &styles,
-        &[],
-        (cx.width - title_x - pad_x).max(MIN_WIDTH),
-    );
+    let composition = shown_source.and_then(|range| composition_in(cx, range));
+    let source = shown_source.map(|range| {
+        let mut display = raw(&cx.buffer.slice(range), range, composition);
+        let markup = title.map_or(header_end, |title| title.start);
+        let markup = 0..display.map.source_to_display(markup);
+        if !markup.is_empty() {
+            display.styles.push(StyledRange {
+                range: markup,
+                style: base.clone().with_color(tokens.marker),
+            });
+        }
+        display.color_selection(cx.reveal, tokens, &base);
+        display
+    });
+    let layout = match &source {
+        Some(display) => display.layout(cx.text, &base, header_width),
+        None => {
+            let title = &ctx.strings.callout_titles[kind_index(kind)];
+            cx.text.layout(title, &base, &[], &[], header_width)
+        }
+    };
     let header_height = layout.size().height.max(line);
     let body_top = pad_y + header_height;
     let callout_ctx = Ctx { shown, ..*ctx };
@@ -231,9 +236,9 @@ pub(super) fn callout(
         glyph: glyph(kind),
         header: Header {
             layout,
-            start,
+            source,
+            composition_at: composition.map(|comp| comp.at),
             end: header_end,
-            synthetic,
             origin: Point::new(title_x, pad_y),
         },
         icon: Rect::new(
@@ -286,7 +291,7 @@ impl BlockLayout for CalloutLayout {
             colors.icon,
             self.icon.center(),
         );
-        canvas.draw_text_layout(self.header.layout.as_ref(), self.header.origin, colors.icon);
+        self.header.paint(canvas, colors.icon);
         self.stack.paint(cx, canvas);
     }
 
@@ -314,7 +319,7 @@ impl BlockLayout for CalloutLayout {
         let header = TextRange::new(self.range.start, self.header.end.max(self.range.start));
         if let Some(part) = range.intersection(header) {
             let origin = self.header.origin;
-            if self.header.synthetic {
+            if self.header.source.is_none() {
                 let size = self.header.layout.size();
                 rects.push(Rect::new(origin.x, origin.y, size.width, size.height));
             } else {

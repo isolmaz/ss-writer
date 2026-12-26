@@ -1,15 +1,12 @@
 use std::io;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ssw_io::fs::{
     Attributes, FaultFs, FileMeta, FileSystem, FileTime, FsError, FsFailure, FsOp, RealFs, win32,
 };
-
-mod files_common;
-use files_common::RecycleBinGuard;
 
 fn temp() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -201,6 +198,30 @@ fn real_fs_files_and_metadata() {
     assert!(matches!(fs.delete_file(&moved), Err(FsError::NotFound(_))));
 }
 
+#[test]
+fn every_call_takes_paths_beyond_max_path() {
+    let dir = temp();
+    let fs = RealFs;
+    let deep = dir.path().join("d".repeat(120)).join("e".repeat(120));
+    fs.create_dir_all(&deep).unwrap();
+    let file = deep.join("a.md");
+    fs.write_new(&file, b"old").unwrap();
+    assert_eq!(fs.metadata(&file).unwrap().size, 3);
+    fs.set_attributes(&file, Attributes(Attributes::HIDDEN))
+        .unwrap();
+    let other = deep.join("b.md");
+    fs.write_new(&other, b"replaced").unwrap();
+    fs.replace_file(&file, &other).unwrap();
+    assert!(fs.metadata(&file).unwrap().attrs.is_hidden());
+    fs.copy_file(&file, &other).unwrap();
+    fs.move_replace(&other, &file).unwrap();
+    fs.rename(&file, &other).unwrap();
+    assert_eq!(names(&fs, &deep), ["b.md"]);
+    let device = PathBuf::from(format!("\\\\.\\{}", deep.display()));
+    assert_eq!(names(&fs, &device), ["b.md"], "as a device path");
+    assert_eq!(fs.read(&other).unwrap(), b"replaced");
+}
+
 /// A directory junction (needs no privilege) at `link` pointing at `target`.
 fn junction(link: &Path, target: &Path) {
     let made = Command::new("cmd")
@@ -379,29 +400,6 @@ fn real_fs_attributes_and_write_access() {
     ));
 }
 
-#[test]
-fn real_fs_recycles_files_and_folders() {
-    let dir = temp();
-    let fs = RealFs;
-    let bin = RecycleBinGuard::new();
-    fs.recycle(&[]).unwrap();
-    let file = dir.path().join(bin.name("-recycle.txt"));
-    let folder = dir.path().join(bin.name("-recycle-folder"));
-    fs.write_new(&file, b"bye").unwrap();
-    fs.create_dir(&folder).unwrap();
-    fs.write_new(&folder.join("inner.txt"), b"x").unwrap();
-    fs.recycle(&[file.clone(), folder.clone()]).unwrap();
-    assert!(matches!(fs.metadata(&file), Err(FsError::NotFound(_))));
-    assert!(matches!(fs.metadata(&folder), Err(FsError::NotFound(_))));
-    let missing = dir.path().join(bin.name("-never-existed.txt"));
-    assert!(
-        matches!(fs.recycle(std::slice::from_ref(&missing)), Err(FsError::NotFound(p)) if p == missing)
-    );
-    // Both items really went to the Recycle Bin (not deleted for good); remove them again.
-    assert_eq!(bin.purge(), 2);
-    assert_eq!(bin.purge(), 0, "nothing of this test is left in the bin");
-}
-
 fn run_every_op(fs: &FaultFs, dir: &Path) -> Vec<(FsOp, Result<(), FsError>)> {
     let file = dir.join("f.txt");
     let other = dir.join("g.txt");
@@ -420,7 +418,6 @@ fn run_every_op(fs: &FaultFs, dir: &Path) -> Vec<(FsOp, Result<(), FsError>)> {
         (FsOp::ListDir, fs.list_dir(dir).map(drop)),
         (FsOp::SetAttributes, fs.set_attributes(&file, Attributes(0))),
         (FsOp::IsWritable, fs.is_writable(&file).map(drop)),
-        (FsOp::Recycle, fs.recycle(std::slice::from_ref(&other))),
     ]
 }
 
@@ -442,7 +439,6 @@ fn fault_fs_fails_every_operation_with_the_scripted_code() {
         FsOp::ListDir,
         FsOp::SetAttributes,
         FsOp::IsWritable,
-        FsOp::Recycle,
     ];
     for op in ops {
         let fs = FaultFs::new();

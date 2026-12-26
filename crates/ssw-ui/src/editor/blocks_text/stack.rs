@@ -16,7 +16,7 @@ use crate::geometry::{Point, Rect};
 use crate::input::{Cursor, Modifiers};
 use crate::text::TextLayout;
 
-use super::{Ctx, MIN_WIDTH, style};
+use super::{Ctx, MIN_WIDTH, composed_paragraph, measure_block, style};
 
 /// What a row holds.
 enum Body {
@@ -79,9 +79,15 @@ pub(super) struct Spec<'a> {
     pub show_prefix: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Entry<'a> {
     Child(&'a Block),
-    Blank { line: usize, separator: bool },
+    Blank {
+        line: usize,
+        separator: bool,
+    },
+    /// The paragraph a blank line becomes while an IME composition is on it.
+    Composed(&'a Block),
 }
 
 /// Width of the text including its trailing spaces.
@@ -101,6 +107,7 @@ pub(super) fn build(
 ) -> Stack {
     let cx = ctx.cx;
     let buffer = cx.buffer;
+    let composed = composed_paragraph(cx, TextRange::new(0, buffer.len()));
     let mut entries: Vec<Entry<'_>> = Vec::new();
     let mut next_line = spec.first_gap_line;
     for (index, child) in spec.children.iter().enumerate() {
@@ -120,6 +127,14 @@ pub(super) fn build(
             separator: !spec.children.is_empty() && line == next_line,
         });
     }
+    if let Some(block) = &composed {
+        let composing = buffer.line_of(block.range.start);
+        for entry in &mut entries {
+            if matches!(entry, Entry::Blank { line, .. } if *line == composing) {
+                *entry = Entry::Composed(block);
+            }
+        }
+    }
 
     let body = cx.config.body_size();
     let prefix_style = style(cx, &cx.config.text_font, body);
@@ -127,7 +142,7 @@ pub(super) fn build(
     let mut prefix_width = 0.0f32;
     for entry in entries {
         let range = match &entry {
-            Entry::Child(child) => {
+            Entry::Child(child) | Entry::Composed(child) => {
                 let line_start = buffer.line_range(buffer.line_of(child.range.start)).start;
                 TextRange::new(
                     spec.from.max(line_start).min(child.range.start),
@@ -179,9 +194,13 @@ pub(super) fn build(
             x: spec.x,
         });
         match entry {
-            Entry::Child(child) => {
-                let layout = measure(&child_ctx, child_index, child);
-                child_index += 1;
+            Entry::Child(child) | Entry::Composed(child) => {
+                let layout = if matches!(entry, Entry::Composed(_)) {
+                    measure_block(&child_ctx, child)
+                } else {
+                    child_index += 1;
+                    measure(&child_ctx, child_index - 1, child)
+                };
                 let height = layout.height();
                 rows.push(Row {
                     range: TextRange::new(range.start, child.range.end.max(range.start)),
@@ -263,20 +282,28 @@ impl Stack {
         ))
     }
 
+    /// The rows in the viewport: a list can be thousands of items long.
+    fn shown_rows(&self, cx: &BlockPaintCx<'_>) -> impl Iterator<Item = &Row> {
+        let cx = *cx;
+        self.rows
+            .iter()
+            .filter(move |row| cx.shows(row.top, row.top + row.height))
+    }
+
     /// Lets the children draw what goes under the selection (callout tints, cards).
     pub(super) fn paint_backdrop(&self, cx: &BlockPaintCx<'_>, canvas: &mut dyn Canvas) {
-        for row in &self.rows {
+        for row in self.shown_rows(cx) {
             if let Body::Child(child) = &row.body {
                 canvas.save();
                 canvas.translate(row.x, row.top);
-                child.paint_backdrop(cx, canvas);
+                child.paint_backdrop(&cx.moved_down(row.top), canvas);
                 canvas.restore();
             }
         }
     }
 
     pub(super) fn paint(&self, cx: &BlockPaintCx<'_>, canvas: &mut dyn Canvas) {
-        for row in &self.rows {
+        for row in self.shown_rows(cx) {
             if let Some(prefix) = &row.prefix {
                 canvas.draw_text_layout(
                     prefix.layout.as_ref(),
@@ -287,7 +314,7 @@ impl Stack {
             if let Body::Child(child) = &row.body {
                 canvas.save();
                 canvas.translate(row.x, row.top);
-                child.paint(cx, canvas);
+                child.paint(&cx.moved_down(row.top), canvas);
                 canvas.restore();
             }
         }

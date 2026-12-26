@@ -400,6 +400,19 @@ fn an_emergency_save_replaces_a_corrupt_or_unreadable_manifest() {
 }
 
 #[test]
+fn an_emergency_save_waits_for_a_manifest_another_program_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, fault) = faulty_store_in(dir.path());
+    store.backup(&untitled("earlier", "unanswered"), 1).unwrap();
+    let manifest = store.dir().join(MANIFEST_NAME);
+    fault.fail_for_path(FsOp::Read, &manifest, FsFailure::SharingViolation, 1);
+    store
+        .emergency_save(&[untitled("fresh", "new")], 2)
+        .unwrap();
+    assert_eq!(ids(&store), ["earlier", "fresh"]);
+}
+
+#[test]
 fn an_emergency_save_continues_after_a_failing_document() {
     let dir = tempfile::tempdir().unwrap();
     let (store, fault) = faulty_store_in(dir.path());

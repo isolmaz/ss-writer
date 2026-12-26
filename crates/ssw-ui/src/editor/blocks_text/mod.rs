@@ -34,12 +34,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ssw_core::i18n::Localizer;
-use ssw_core::markdown::ast::{Block, BlockKind, CalloutKind};
+use ssw_core::markdown::ast::{Block, BlockKind, CalloutKind, Markers};
+use ssw_core::text::TextRange;
 
 use crate::geometry::Color;
 use crate::text::TextStyle;
 
 use super::block::{BlockClass, BlockCx, BlockLayout, BlockRegistry, BlockRenderer};
+use super::spell::checked;
 
 /// The English source of the strings of this module (`assets/i18n/en/editor-blocks.ftl`).
 pub const EN_FTL: &str = include_str!("../../../../../assets/i18n/en/editor-blocks.ftl");
@@ -141,6 +143,8 @@ pub fn register_with(registry: &mut BlockRegistry, strings: BlockStrings) {
             }),
         );
     }
+    let lists = list::ListRenderer::new(strings);
+    registry.register_rows(BlockClass::List, Rc::new(lists));
 }
 
 /// The renderer registered for one class.
@@ -151,13 +155,7 @@ struct Renderer {
 
 impl BlockRenderer for Renderer {
     fn measure(&self, cx: &BlockCx<'_>, block: &Block) -> Box<dyn BlockLayout> {
-        let ctx = Ctx {
-            cx,
-            strings: &self.strings,
-            depth: 0,
-            color: cx.theme.tokens.text,
-            shown: false,
-        };
+        let ctx = Ctx::top(cx, &self.strings);
         match self.class {
             BlockClass::ThematicBreak => simple::divider(&ctx, block),
             BlockClass::PageBreak => simple::page_break(&ctx, block),
@@ -182,14 +180,28 @@ struct Ctx<'a> {
     shown: bool,
 }
 
+impl<'a> Ctx<'a> {
+    /// The context of a top-level block.
+    fn top(cx: &'a BlockCx<'a>, strings: &'a BlockStrings) -> Self {
+        Self {
+            cx,
+            strings,
+            depth: 0,
+            color: cx.theme.tokens.text,
+            shown: false,
+        }
+    }
+}
+
 /// Measures `block` inside a container (or at top level for the kinds this module owns):
 /// paragraphs and headings as text, containers recursively, everything else through the
 /// registry.
 fn measure_block(ctx: &Ctx<'_>, block: &Block) -> Box<dyn BlockLayout> {
     match &block.kind {
-        BlockKind::Paragraph => Box::new(text::paragraph(ctx, block)),
+        BlockKind::Paragraph => spell_checked(ctx, block, text::paragraph(ctx, block)),
         BlockKind::Heading { level, .. } => {
-            Box::new(text::heading(ctx, block, (*level).clamp(1, 6)))
+            let heading = text::heading(ctx, block, (*level).clamp(1, 6));
+            spell_checked(ctx, block, heading)
         }
         BlockKind::List { .. } | BlockKind::ListItem { .. } => list::measure(ctx, block),
         BlockKind::BlockQuote => container::quote(ctx, block),
@@ -199,6 +211,32 @@ fn measure_block(ctx: &Ctx<'_>, block: &Block) -> Box<dyn BlockLayout> {
         BlockKind::FootnoteDefinition { label } => container::footnote(ctx, block, label),
         _ => ctx.cx.registry.measure(ctx.cx, block),
     }
+}
+
+/// `layout` of the paragraph or heading `block` with its misspelled words underlined.
+fn spell_checked(ctx: &Ctx<'_>, block: &Block, layout: text::TextBlock) -> Box<dyn BlockLayout> {
+    let layout = Box::new(layout);
+    match ctx.cx.registry.spell() {
+        Some(spell) => {
+            let inlines = block.inlines.as_slice();
+            checked(spell, ctx.cx, layout, std::iter::once(inlines))
+        }
+        None => layout,
+    }
+}
+
+/// The empty paragraph that shows the IME composition when it is inside `blank`, source without
+/// a block (an empty list item, a blank line of a container): the paragraph it becomes.
+fn composed_paragraph(cx: &BlockCx<'_>, blank: TextRange) -> Option<Block> {
+    let at = cx.composition.map(|comp| comp.at)?;
+    blank.touches(at).then(|| Block {
+        range: TextRange::at(at),
+        content: TextRange::at(at),
+        markers: Markers::new(),
+        kind: BlockKind::Paragraph,
+        children: Vec::new(),
+        inlines: Vec::new(),
+    })
 }
 
 /// The style of text in the block context: `family` at `size`, every line as tall as a line of

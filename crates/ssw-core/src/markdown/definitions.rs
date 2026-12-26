@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::text::TextRange;
 
 /// CommonMark label normalization: trim, collapse internal whitespace runs to one space and
-/// Unicode case-fold (`ẞ` and `SS` both fold to `ss`).
+/// Unicode case-fold (`ẞ` and `SS` both fold to `ss`, `ς` and `Σ` to `σ`).
 pub fn normalize_label(label: &str) -> String {
     let mut out = String::with_capacity(label.len());
     let mut pending_space = false;
@@ -23,12 +23,16 @@ pub fn normalize_label(label: &str) -> String {
             out.push(' ');
             pending_space = false;
         }
-        for lower in c.to_lowercase() {
-            if lower == 'ß' {
-                out.push_str("ss");
-            } else {
-                out.push(lower);
-            }
+        // Characters that share an upper case fold together. `ı` is the exception: its upper
+        // case is `I`, but the two are different letters.
+        if c.is_ascii() || c == 'ı' {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.extend(
+                c.to_lowercase()
+                    .flat_map(char::to_uppercase)
+                    .flat_map(char::to_lowercase),
+            );
         }
     }
     out
@@ -123,15 +127,20 @@ impl Definitions {
 
     /// Records that the block at `block` looked up `label` (already normalized).
     pub(crate) fn record_use(&mut self, block: TextRange, kind: LabelKind, label: String) {
-        let duplicate = self
-            .uses
-            .iter()
-            .rev()
-            .take_while(|u| u.block == block)
-            .any(|u| u.kind == kind && u.label == label);
-        if !duplicate {
-            self.uses.push(LabelUse { block, kind, label });
-        }
+        self.uses.push(LabelUse { block, kind, label });
+    }
+
+    /// Drops repeated lookups of the same label by the same block.
+    pub(crate) fn dedup_uses(&mut self) {
+        let first: Vec<bool> = {
+            let mut seen = HashSet::with_capacity(self.uses.len());
+            self.uses
+                .iter()
+                .map(|u| seen.insert((u.block, u.kind, u.label.as_str())))
+                .collect()
+        };
+        let mut first = first.into_iter();
+        self.uses.retain(|_| first.next() == Some(true));
     }
 
     /// Every label lookup, in document order.

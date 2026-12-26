@@ -21,7 +21,7 @@ use crate::widgets::anim::Motion;
 use crate::widgets::button::{Button, ButtonKind};
 use crate::widgets::{
     CONTROL_HEIGHT, Control, FONT_SIZE, ICON_SIZE, Interaction, PointerOutcome, control_state,
-    draw_centered, focus_ring, outcome_result, perform_focus, ui_style,
+    draw_centered, focus_ring, outcome_result, perform_focus, text_on_fill, ui_style,
 };
 
 use super::layout::{COMMAND_ROW_HEIGHT, ChromeHit, ShellLayout, TITLE_ROW_HEIGHT};
@@ -255,12 +255,13 @@ impl Widget for ToolButton {
             .interaction
             .blend(base, tokens.hover_bg, tokens.pressed_bg);
         canvas.fill_rounded_rect(self.bounds, CornerRadii::uniform(radius), fill);
+        let resting = if self.on { tokens.accent } else { tokens.text };
         let color = if !self.enabled {
             tokens.text_disabled
-        } else if self.on {
-            tokens.accent
+        } else if self.on || self.interaction.pressed() || self.interaction.hover_amount() > 0.5 {
+            text_on_fill(cx.theme, resting)
         } else {
-            tokens.text
+            resting
         };
         match self.face {
             Face::Icon(glyph) => canvas.draw_icon(
@@ -371,6 +372,8 @@ pub struct TitleBar {
     underline: ToolButton,
     inspector: ToolButton,
     pill_visible: bool,
+    /// The command row has room for the pill beside the menus.
+    pill_fits: bool,
     caption_width: f32,
     bounds: Rect,
     title_rect: Rect,
@@ -417,6 +420,7 @@ impl TitleBar {
             inspector: ToolButton::icon(INSPECTOR_GLYPH, &strings.inspector_toggle),
             strings,
             pill_visible: true,
+            pill_fits: true,
             caption_width: 0.0,
             bounds: Rect::ZERO,
             title_rect: Rect::ZERO,
@@ -471,9 +475,14 @@ impl TitleBar {
         self.pill_visible = visible;
     }
 
+    /// Whether the user wants the pill; a window too narrow for it leaves it out.
     #[must_use]
     pub fn pill_visible(&self) -> bool {
         self.pill_visible
+    }
+
+    fn shows_pill(&self) -> bool {
+        self.pill_visible && self.pill_fits
     }
 
     /// Enables or disables the pill items: formatting writes Markdown, so only a Markdown
@@ -489,18 +498,20 @@ impl TitleBar {
         self.bold.enabled
     }
 
-    /// The icon-only button under `point` and its name, the text of its tooltip: the pane
-    /// toggles and the pill items.
+    /// The control under `point` and its name, the text of its tooltip: the pane toggles, the
+    /// pill items, the new-tab button and the tabs, whose titles are cut off when they are
+    /// narrow.
     #[must_use]
     pub fn tooltip_at(&self, point: Point) -> Option<(Rect, &str)> {
         let pill = [&self.bold, &self.italic, &self.underline]
             .into_iter()
-            .filter(|_| self.pill_visible);
+            .filter(|_| self.shows_pill());
         [&self.sidebar, &self.inspector]
             .into_iter()
             .chain(pill)
             .find(|button| button.bounds.contains(point))
             .map(|button| (button.bounds, button.name.as_str()))
+            .or_else(|| self.tabs.tooltip_at(point))
     }
 
     /// Shows which panes are open on the two toggles.
@@ -555,7 +566,7 @@ impl TitleBar {
     /// The pill container; empty while the pill is hidden.
     #[must_use]
     pub fn pill_rect(&self) -> Rect {
-        if self.pill_visible {
+        if self.shows_pill() {
             self.pill_rect
         } else {
             Rect::ZERO
@@ -574,7 +585,7 @@ impl TitleBar {
     /// The rectangle of one pill item; empty while the pill is hidden.
     #[must_use]
     pub fn pill_item_rect(&self, toggle: FormatToggle) -> Rect {
-        if !self.pill_visible {
+        if !self.shows_pill() {
             return Rect::ZERO;
         }
         match toggle {
@@ -605,11 +616,12 @@ impl TitleBar {
     }
 
     fn children_mut(&mut self) -> Vec<&mut dyn Control> {
+        let shows_pill = self.shows_pill();
         let mut list: Vec<&mut dyn Control> = vec![&mut self.sidebar, &mut self.tabs];
         for (_, button) in &mut self.menus {
             list.push(button);
         }
-        if self.pill_visible {
+        if shows_pill {
             list.push(&mut self.bold);
             list.push(&mut self.italic);
             list.push(&mut self.underline);
@@ -733,10 +745,11 @@ impl Widget for TitleBar {
             );
             x += width + MENU_GAP;
         }
-        if self.pill_visible {
-            let width = 3.0 * PILL_ITEM.width + 2.0 * PILL_PADDING;
+        let width = 3.0 * PILL_ITEM.width + 2.0 * PILL_PADDING;
+        let pill_x = command.right() - ROW_PADDING - TOOL_SIZE - ROW_PADDING - width;
+        self.pill_fits = pill_x >= x;
+        if self.shows_pill() {
             let height = PILL_ITEM.height + 2.0 * PILL_PADDING;
-            let pill_x = command.right() - ROW_PADDING - TOOL_SIZE - ROW_PADDING - width;
             self.pill_rect = Rect::new(
                 pill_x,
                 command.y + (command.height - height) / 2.0,
@@ -776,7 +789,7 @@ impl Widget for TitleBar {
         for (_, button) in &self.menus {
             button.paint(&cx.for_widget(button.id()), canvas);
         }
-        if self.pill_visible {
+        if self.shows_pill() {
             let radii = CornerRadii::uniform(tokens.metrics.control_radius + PILL_PADDING);
             canvas.fill_rounded_rect(self.pill_rect, radii, tokens.surface);
             canvas.stroke_rounded_rect(
@@ -821,7 +834,7 @@ impl Widget for TitleBar {
             button.access(&cx.for_widget(button.id()), out);
             command_children.push(button.id());
         }
-        if self.pill_visible {
+        if self.shows_pill() {
             let items = [&self.bold, &self.italic, &self.underline];
             for button in items {
                 button.access(&cx.for_widget(button.id), out);
@@ -872,7 +885,7 @@ mod tests {
     use crate::canvas::DrawOp;
     use crate::input::{KeyEvent, Modifiers, PointerButton, PointerEventKind};
     use crate::shell::layout::{CaptionButton, ResizeEdge};
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     const MAIN_FTL: &str = include_str!("../../../../assets/i18n/en/main.ftl");
     const SHELL_FTL: &str = include_str!("../../../../assets/i18n/en/shell.ftl");
@@ -1134,6 +1147,66 @@ mod tests {
         assert_eq!(bar.tooltip_at(Point::new(500.0, 60.0)), None);
         bar.set_pill_visible(false);
         assert_eq!(bar.tooltip_at(at(bold)), None);
+    }
+
+    #[test]
+    fn tabs_name_themselves_for_the_tooltip() {
+        let (_, bar, _) = setup();
+        let tab = bar.tabs().strip().tab_rect(0);
+        assert_eq!(bar.tooltip_at(tab.center()), Some((tab, "todo")));
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_the_pill_leaves_it_out() {
+        let (mut harness, mut bar, _) = setup();
+        // The menus end at 374; the pill would start at 332.
+        harness.arrange(&mut bar, Rect::new(0.0, 0.0, 480.0, 80.0));
+        assert_eq!(bar.pill_rect(), Rect::ZERO);
+        let help = bar.menu_rect(MenuKind::Help);
+        // Only the Help menu answers where the two would overlap.
+        harness.click(&mut bar, Point::new(help.right() - 4.0, help.center().y));
+        assert_eq!(
+            bar.take_events(),
+            vec![TitleEvent::MenuRequested {
+                menu: MenuKind::Help,
+                anchor: Point::new(help.x, help.bottom()),
+            }]
+        );
+        let tree = harness.tree(&bar);
+        assert!(tree.node(bar.pill_id).is_none());
+        assert!(!harness.focus.can_focus(bar.bold.id));
+        // The choice of the user stays, and the pill returns with the room.
+        assert!(bar.pill_visible());
+        harness.arrange(&mut bar, Rect::new(0.0, 0.0, 1000.0, 80.0));
+        assert!(!bar.pill_rect().is_empty());
+    }
+
+    #[test]
+    fn toggles_that_are_on_or_hovered_are_readable_in_high_contrast() {
+        let (mut harness, mut bar, _) = setup();
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        bar.set_panes_open(true, false);
+        let glyph_color = |harness: &mut Harness, bar: &TitleBar, wanted: char| {
+            harness.paint(bar).ops().find_map(|op| match op {
+                DrawOp::Icon { glyph, color, .. } if *glyph == wanted => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            glyph_color(&mut harness, &bar, SIDEBAR_GLYPH),
+            Some(tokens.hover_text)
+        );
+        assert_eq!(
+            glyph_color(&mut harness, &bar, INSPECTOR_GLYPH),
+            Some(tokens.text)
+        );
+        let inspector = bar.inspector_toggle_rect().center();
+        harness.hover(&mut bar, inspector);
+        assert_eq!(
+            glyph_color(&mut harness, &bar, INSPECTOR_GLYPH),
+            Some(tokens.hover_text)
+        );
     }
 
     #[test]

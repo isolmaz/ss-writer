@@ -1,11 +1,11 @@
 //! [MS-DOC] PlfLst (list definitions) + PlfLfo (list instances): bullet vs numbered per level,
 //! and the running counters that number the items of ordered lists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::fib::{Result, slice, u8_at, u16_at, u32_at};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Level {
     pub start_at: i32,
     /// Number format code: 0 arabic, 1 upper roman, 2 lower roman, 3 upper letter,
@@ -18,11 +18,26 @@ struct ListDef {
     levels: Vec<Level>,
 }
 
+/// A list instance (LFO): the list it belongs to and its LFOLVLs.
+#[derive(Debug)]
+struct Lfo {
+    lsid: u32,
+    overrides: Vec<LevelOverride>,
+}
+
+#[derive(Debug)]
+struct LevelOverride {
+    ilvl: u8,
+    /// Number of the first item of this instance.
+    start_at: Option<i32>,
+    level: Option<Level>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Lists {
     lists: HashMap<u32, ListDef>,
-    /// PlfLfo: `lsid` per LFO (`ilfo` is a 1-based index).
-    lfo_lsid: Vec<u32>,
+    /// PlfLfo (`ilfo` is a 1-based index).
+    lfos: Vec<Lfo>,
 }
 
 /// What a paragraph's list properties resolve to.
@@ -40,10 +55,46 @@ pub(super) enum Marker {
     },
 }
 
-/// Per-list, per-level item counters.
+/// Item counters per list (`lsid`) and level: the instances of a list count on from each other.
 #[derive(Debug, Default)]
 pub(super) struct Numbering {
-    counters: HashMap<i16, [Option<i32>; 9]>,
+    counters: HashMap<u32, [Option<i32>; 9]>,
+    /// `(ilfo, level)` of the items so far: the start value of an instance holds for its first.
+    seen: HashSet<(i16, u8)>,
+}
+
+/// Reads the LVL at `*at` and moves `*at` behind it.
+fn read_level(b: &[u8], at: &mut usize) -> Result<Level> {
+    // LVLF (28): iStartAt(4) nfc(1) flags(1) rgbxchNums(9) ixchFollow(1)
+    // dxaIndentSav(4) unused(4) cbGrpprlChpx(1) cbGrpprlPapx(1) ilvlRestartLim(1) grfhic(1)
+    let level = Level {
+        start_at: u32_at(b, *at)? as i32,
+        nfc: u8_at(b, *at + 4)?,
+    };
+    let cb_chpx = usize::from(u8_at(b, *at + 24)?);
+    let cb_papx = usize::from(u8_at(b, *at + 25)?);
+    let text = *at + 28 + cb_papx + cb_chpx;
+    // the level text (xst) is not needed: only bullet vs number matters
+    *at = text + 2 + usize::from(u16_at(b, text)?) * 2;
+    Ok(level)
+}
+
+/// Reads the LFOLVL at `*at` and moves `*at` behind it.
+fn read_override(b: &[u8], at: &mut usize) -> Result<LevelOverride> {
+    let start_at = u32_at(b, *at)? as i32;
+    let flags = u8_at(b, *at + 4)?;
+    *at += 8;
+    let level = if flags & 0x20 != 0 {
+        Some(read_level(b, at)?)
+    } else {
+        None
+    };
+    Ok(LevelOverride {
+        ilvl: flags & 0x0F,
+        // `iStartAt` is undefined when the LFOLVL carries a level of its own
+        start_at: (flags & 0x10 != 0).then(|| level.map_or(start_at, |l| l.start_at)),
+        level,
+    })
 }
 
 impl Lists {
@@ -74,24 +125,10 @@ impl Lists {
                 let n = if simple { 1 } else { 9 };
                 let mut levels = Vec::new();
                 for _ in 0..n {
-                    // LVLF (28): iStartAt(4) nfc(1) flags(1) rgbxchNums(9) ixchFollow(1)
-                    // dxaIndentSav(4) unused(4) cbGrpprlChpx(1) cbGrpprlPapx(1) ilvlRestartLim(1) grfhic(1)
-                    let (Ok(start_at), Ok(nfc), Ok(cb_chpx), Ok(cb_papx)) = (
-                        u32_at(b, o),
-                        u8_at(b, o + 4),
-                        u8_at(b, o + 24),
-                        u8_at(b, o + 25),
-                    ) else {
+                    let Ok(level) = read_level(b, &mut o) else {
                         break 'lists;
                     };
-                    o += 28 + cb_papx as usize + cb_chpx as usize;
-                    let Ok(cch) = u16_at(b, o) else { break 'lists };
-                    // the level text (xst) is not needed: only bullet vs number matters
-                    o += 2 + cch as usize * 2;
-                    levels.push(Level {
-                        start_at: start_at as i32,
-                        nfc,
-                    });
+                    levels.push(level);
                 }
                 out.lists.insert(lsid, ListDef { levels });
             }
@@ -99,25 +136,42 @@ impl Lists {
         if lfo.1 >= 4 {
             let b = slice(table, lfo.0 as usize, lfo.1 as usize)?;
             // `b` holds at least `lfo.1 >= 4` bytes: the count, then one 16-byte LFO per entry
-            // (only the whole ones that are there are read)
+            // (only the whole ones that are there are read), then one LFOData per LFO
             let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-            out.lfo_lsid.extend(
-                b[4..]
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .take(n)
-                    .map(|entry| u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]])),
-            );
+            let entries = b[4..].as_chunks::<16>().0;
+            let entries = &entries[..n.min(entries.len())];
+            let mut o = 4 + 16 * entries.len();
+            for entry in entries {
+                let mut overrides = Vec::new();
+                o += 4; // LFOData: cp, then `clfolvl` LFOLVLs
+                for _ in 0..entry[12] {
+                    let Ok(level) = read_override(b, &mut o) else {
+                        break;
+                    };
+                    overrides.push(level);
+                }
+                out.lfos.push(Lfo {
+                    lsid: u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]),
+                    overrides,
+                });
+            }
         }
         Ok(out)
     }
 
-    /// The level of list instance `ilfo` (1-based, positive) at depth `ilvl`.
-    fn level(&self, ilfo: u16, ilvl: u8) -> Option<&Level> {
-        let def = self.lists.get(self.lfo_lsid.get(usize::from(ilfo) - 1)?)?;
-        def.levels
-            .get((ilvl as usize).min(def.levels.len().saturating_sub(1)))
+    /// List, level and overriding start value of list instance `ilfo` (1-based, positive) at depth
+    /// `ilvl`.
+    fn level(&self, ilfo: u16, ilvl: u8) -> Option<(u32, Level, Option<i32>)> {
+        let lfo = self.lfos.get(usize::from(ilfo) - 1)?;
+        let def = self.lists.get(&lfo.lsid)?;
+        // `parse` keeps a list only with all of its levels, which are one or nine.
+        let level = def.levels[usize::from(ilvl).min(def.levels.len() - 1)];
+        let own = lfo.overrides.iter().find(|o| o.ilvl == ilvl);
+        Some((
+            lfo.lsid,
+            own.and_then(|o| o.level).unwrap_or(level),
+            own.and_then(|o| o.start_at),
+        ))
     }
 
     /// Resolves the list properties `(ilfo, ilvl)` of a paragraph, advancing the counters.
@@ -126,25 +180,31 @@ impl Lists {
         if ilfo <= 0 {
             return Marker::None;
         }
-        let Some(level) = self.level(ilfo.unsigned_abs(), ilvl) else {
+        let Some((lsid, level, start)) = self.level(ilfo.unsigned_abs(), ilvl) else {
             return Marker::Dangling;
         };
         match level.nfc {
             0xFF => Marker::None,
             0x17 => Marker::Bullet,
-            format => Marker::Number {
-                n: numbering.next(ilfo, ilvl.min(8), level.start_at),
-                format,
-            },
+            format => {
+                let ilvl = ilvl.min(8);
+                let start = start.filter(|_| numbering.seen.insert((ilfo, ilvl)));
+                Marker::Number {
+                    n: numbering.next(lsid, ilvl, start, level.start_at),
+                    format,
+                }
+            }
         }
     }
 }
 
 impl Numbering {
-    /// The number of the next item at `lvl` of list instance `ilfo`; deeper levels restart.
-    fn next(&mut self, ilfo: i16, lvl: u8, start_at: i32) -> i32 {
-        let c = self.counters.entry(ilfo).or_insert([None; 9]);
-        let n = c[lvl as usize].map_or(start_at, |n| n.saturating_add(1));
+    /// The number of the next item at `lvl` of list `lsid`: `start` for the first item of an
+    /// instance that has a start value of its own; deeper levels restart.
+    fn next(&mut self, lsid: u32, lvl: u8, start: Option<i32>, start_at: i32) -> i32 {
+        let c = self.counters.entry(lsid).or_insert([None; 9]);
+        let following = c[lvl as usize].map_or(start_at, |n| n.saturating_add(1));
+        let n = start.unwrap_or(following);
         c[lvl as usize] = Some(n);
         for deeper in &mut c[lvl as usize + 1..] {
             *deeper = None;
@@ -233,6 +293,80 @@ pub(super) mod tests {
         assert_eq!(l.marker(4, 0, &mut n), Marker::None);
         // ilvl above 8 is clamped for counting
         assert_eq!(l.marker(2, 12, &mut n), Marker::Number { n: 1, format: 0 });
+    }
+
+    /// An LFOLVL record: `(iStartAt, flags, LVL)`.
+    type Override = (u32, u8, Option<(u32, u8)>);
+
+    /// The PlfLst of one nine-level list (`lsid` 7, all levels arabic from 1) and a PlfLfo whose
+    /// instances all belong to it, each with its overrides.
+    fn instances(lfos: &[&[Override]]) -> Tables {
+        let (mut t, lst, (lfo_at, _)) = tables(&[(7, false, vec![(1, 0); 9])], &[]);
+        t.truncate(lfo_at as usize);
+        t.extend_from_slice(&(lfos.len() as u32).to_le_bytes());
+        for levels in lfos {
+            let mut entry = [0u8; 16];
+            entry[0] = 7;
+            entry[12] = levels.len() as u8;
+            t.extend_from_slice(&entry);
+        }
+        for levels in lfos {
+            t.extend_from_slice(&u32::MAX.to_le_bytes());
+            for (start, flags, level) in *levels {
+                t.extend_from_slice(&start.to_le_bytes());
+                t.extend_from_slice(&u32::from(*flags).to_le_bytes());
+                if let Some((start, nfc)) = level {
+                    let mut lvl = [0u8; 30]; // LVLF and an empty level text
+                    lvl[0..4].copy_from_slice(&start.to_le_bytes());
+                    lvl[4] = *nfc;
+                    t.extend_from_slice(&lvl);
+                }
+            }
+        }
+        let lcb = t.len() as u32 - lfo_at;
+        (t, lst, (lfo_at, lcb))
+    }
+
+    #[test]
+    fn instances_of_a_list_count_on_unless_they_override_the_start() {
+        const START: u8 = 0x10;
+        const FORMAT: u8 = 0x20;
+        let (t, lst, lfo) = instances(&[
+            &[],
+            &[],
+            // restarts at 1 on level 0 and at 4 on level 1
+            &[(1, START, None), (4, START | 1, None)],
+            // its own level: lower-case letters from 3; `iStartAt` beside it is undefined
+            &[(99, START | FORMAT, Some((3, 4)))],
+            // `iStartAt` without `fStartAt` is undefined
+            &[(99, 0, None)],
+        ]);
+        let l = Lists::parse(&t, lst, lfo).unwrap();
+        let mut n = Numbering::default();
+        let steps = [
+            (1, 0, 1, 0),
+            (1, 0, 2, 0),
+            (2, 0, 3, 0),
+            (3, 0, 1, 0),
+            (3, 1, 4, 0),
+            (3, 1, 5, 0),
+            (3, 0, 2, 0),
+            (3, 1, 1, 0),
+            (1, 0, 3, 0),
+            (4, 0, 3, 4),
+            (4, 0, 4, 4),
+            (5, 0, 5, 0),
+        ];
+        for (step, (ilfo, ilvl, number, format)) in steps.into_iter().enumerate() {
+            let want = Marker::Number { n: number, format };
+            assert_eq!(l.marker(ilfo, ilvl, &mut n), want, "step {step}");
+        }
+        // cut-off overrides are dropped, the instances stay
+        for cut in 1..lfo.1 - 4 - 5 * 16 {
+            let l = Lists::parse(&t, lst, (lfo.0, lfo.1 - cut)).unwrap();
+            let first = l.marker(5, 0, &mut Numbering::default());
+            assert_eq!(first, Marker::Number { n: 1, format: 0 });
+        }
     }
 
     #[test]

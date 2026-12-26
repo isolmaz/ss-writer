@@ -8,7 +8,7 @@ use std::time::Duration;
 use editor_common::{Harness, LINE, TOP, close};
 use ssw_core::edit::Selection;
 use ssw_core::text::TextRange;
-use ssw_ui::editor::EditorEvent;
+use ssw_ui::editor::{DocumentKind, EditorEvent};
 use ssw_ui::geometry::Point;
 use ssw_ui::input::{Event, Modifiers, PointerEventKind};
 use ssw_ui::widget::TimerRequest;
@@ -69,6 +69,25 @@ fn dropping_inside_the_dragged_text_changes_nothing() {
     h.pointer(PointerEventKind::Up, inside, 0, Modifiers::NONE);
     assert_eq!(h.text(), "hello world\n");
     assert_eq!(h.selection(), Selection::new(0, 5));
+}
+
+#[test]
+fn a_drag_that_loses_the_pointer_moves_and_selects_nothing_more() {
+    let mut h = selected_hello();
+    let gone = Point::new(-1.0, -1.0);
+    press_on_hello(&mut h);
+    let end = h.first_line_point(11);
+    h.pointer(PointerEventKind::Move, end, 0, Modifiers::NONE);
+    h.pointer(PointerEventKind::Cancel, gone, 0, Modifiers::NONE);
+    h.pointer(PointerEventKind::Up, end, 0, Modifiers::NONE);
+    assert_eq!(h.text(), "hello world\n");
+    assert_eq!(h.selection(), Selection::new(0, 5));
+    // The same for a drag that selects.
+    let start = h.first_line_point(8);
+    h.pointer(PointerEventKind::Down, start, 1, Modifiers::NONE);
+    h.pointer(PointerEventKind::Cancel, gone, 0, Modifiers::NONE);
+    h.pointer(PointerEventKind::Move, end, 0, Modifiers::NONE);
+    assert_eq!(h.selection(), Selection::caret(8));
 }
 
 #[test]
@@ -164,6 +183,47 @@ fn dragging_below_the_viewport_scrolls_in_proportion_to_the_distance() {
     let settled = h.view.scroll_y();
     tick(&mut h, Duration::from_millis(500));
     assert!(close(h.view.scroll_y(), settled));
+}
+
+#[test]
+fn dragging_beyond_a_side_scrolls_unwrapped_lines_sideways() {
+    // The line is 800 DIPs long, 352 of them are shown: it scrolls by up to 448.
+    let mut h = Harness::new(&"x".repeat(100));
+    h.config(|config| {
+        config.document_kind = DocumentKind::PlainText;
+        config.wrap = false;
+    });
+    let start = h.first_line_point(1);
+    let scrolled = |h: &Harness| {
+        let scroll = h.access().patterns.scroll.expect("scroll pattern");
+        scroll.horizontal_percent * 4.48
+    };
+    h.pointer(PointerEventKind::Down, start, 1, Modifiers::NONE);
+    let hold = |h: &mut Harness, x: f32| {
+        let at = Point::new(x, start.y);
+        h.pointer(PointerEventKind::Move, at, 0, Modifiers::NONE);
+    };
+
+    hold(&mut h, 420.0);
+    assert_eq!(h.selection(), Selection::new(1, 47), "to the edge");
+    // 32 DIPs past the inner edge of the zone, 20 DIPs per second for each.
+    tick(&mut h, Duration::from_millis(50));
+    assert!(close(scrolled(&h), 32.0), "{}", scrolled(&h));
+    assert_eq!(h.selection(), Selection::new(1, 51), "what came into view");
+
+    hold(&mut h, 1_000.0);
+    for _ in 0..2 {
+        tick(&mut h, Duration::from_millis(100));
+    }
+    assert!(close(scrolled(&h), 448.0), "{}", scrolled(&h));
+    assert_eq!(h.selection(), Selection::new(1, 100), "the whole line");
+
+    hold(&mut h, -100.0);
+    for _ in 0..3 {
+        tick(&mut h, Duration::from_millis(100));
+    }
+    assert!(close(scrolled(&h), 0.0), "{}", scrolled(&h));
+    assert_eq!(h.selection(), Selection::new(1, 0));
 }
 
 #[test]

@@ -16,6 +16,7 @@
 //! Window callbacks only push [`controller::Request`]s; the owner of the message loop drains
 //! them outside of any window procedure.
 
+mod attachments;
 pub mod banner_flows;
 pub mod clipboard;
 pub mod context_menus;
@@ -23,6 +24,7 @@ pub mod controller;
 pub mod export;
 pub mod files;
 pub mod folds;
+pub mod heading_sync;
 pub mod help;
 pub mod history;
 pub mod host;

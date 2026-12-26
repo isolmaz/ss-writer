@@ -3,6 +3,7 @@
 //! The output is 7-bit ASCII: every non-ASCII character is written as `\uN?` (with `\uc1`).
 //! Fonts: `\f0` Segoe UI (body) and `\f1` Cascadia Mono (code). Colors: 1 link accent, 2–7
 //! highlights (yellow, red, orange, green, blue, purple), 8 code background, 9 muted text.
+//! Styles: `\s15` Quote and `\s16` List Paragraph (the further paragraphs of a list item).
 //! Headings carry `\outlinelevelN`; lists use `\listtable` + `\listoverride` plus the legacy
 //! `\pntext`/`\pn` groups; tables use `\trowd`; links are `HYPERLINK` fields; PNG and JPEG
 //! images are embedded as `\pngblip`/`\jpegblip`. Math and diagrams (no SVG in RTF) appear as
@@ -15,11 +16,11 @@ use ssw_core::markdown::ast::{
     Alignment, Block, BlockKind, HighlightColor, Image, Inline, InlineKind, Table, TableRow,
 };
 use ssw_core::markdown::definitions::normalize_label;
-use ssw_core::markdown::{parse_document, unescape_markdown};
+use ssw_core::markdown::parse_document;
 
 use crate::assets::{AssetProvider, is_external_url};
 use crate::docx::write::item_task;
-use crate::txt::inline_plain;
+use crate::txt;
 
 /// Page width available to tables, in twips (A4/Letter with 1" margins is about 9000).
 const TABLE_WIDTH: usize = 9000;
@@ -35,6 +36,7 @@ pub fn markdown_to_rtf(src: &str, provider: &dyn AssetProvider) -> String {
         "{\\fonttbl{\\f0\\fswiss\\fcharset0 Segoe UI;}{\\f1\\fmodern\\fcharset0 Cascadia Mono;}}\n",
     );
     out.push_str("{\\colortbl;\\red24\\green116\\blue211;\\red255\\green243\\blue163;\\red255\\green201\\blue201;\\red255\\green216\\blue168;\\red195\\green240\\blue200;\\red197\\green221\\blue251;\\red227\\green208\\blue248;\\red243\\green243\\blue243;\\red107\\green107\\blue107;}\n");
+    out.push_str("{\\stylesheet{\\s0 Normal;}{\\s15 Quote;}{\\s16 List Paragraph;}}\n");
     write_list_tables(&mut out, &w.lists);
     out.push_str(&w.body);
     out.push_str("}\n");
@@ -159,6 +161,8 @@ struct Writer<'a> {
     body: String,
     lists: Vec<ListInstance>,
     footnote_defs: HashMap<String, &'a Block>,
+    /// Set while a footnote is written; a reference inside it stays plain text.
+    in_note: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -177,6 +181,7 @@ impl<'a> Writer<'a> {
             body: String::new(),
             lists: Vec::new(),
             footnote_defs,
+            in_note: false,
         }
     }
 
@@ -195,7 +200,7 @@ impl<'a> Writer<'a> {
 
     /// `quote` is the block-quote nesting depth (left indent); `depth` the list nesting.
     fn block(&mut self, b: &'a Block, quote: usize, depth: usize) {
-        let indent = quote * 567;
+        let indent = quote * 567 + depth * 720;
         match &b.kind {
             BlockKind::Heading { level, .. } => {
                 let lv = usize::from((*level).clamp(1, 6));
@@ -207,11 +212,7 @@ impl<'a> Writer<'a> {
                 self.inlines(&b.inlines);
                 self.body.push_str("\\par\n");
             }
-            BlockKind::Paragraph => {
-                self.pard(&format!("\\sa160\\li{indent}"));
-                self.inlines(&b.inlines);
-                self.body.push_str("\\par\n");
-            }
+            BlockKind::Paragraph => self.paragraph(&b.inlines, indent, depth),
             BlockKind::List { ordered, start, .. } => {
                 self.lists.push(ListInstance {
                     ordered: *ordered,
@@ -236,7 +237,7 @@ impl<'a> Writer<'a> {
             }
             BlockKind::Callout { kind, title, .. } => {
                 self.pard(&format!(
-                    "\\sa60\\li{}\\brdrl\\brdrs\\brdrw30\\brsp100\\b",
+                    "\\s15\\sa60\\li{}\\brdrl\\brdrs\\brdrw30\\brsp100\\b",
                     indent + 567
                 ));
                 match title.and_then(|t| t.get(self.src)) {
@@ -262,8 +263,12 @@ impl<'a> Writer<'a> {
                 self.body.push_str("\\par\n");
             }
             BlockKind::HtmlBlock(h) => {
-                let text = h.text(self.src);
-                self.code(text.trim_end_matches('\n'), indent);
+                if b.inlines.is_empty() {
+                    let text = h.text(self.src);
+                    self.code(text.trim_end_matches('\n'), indent);
+                } else {
+                    self.paragraph(&b.inlines, indent, depth);
+                }
             }
             BlockKind::PageBreak => self.body.push_str("\\page\n"),
             // list items are written by `list_item`; the rest is not part of the page
@@ -274,12 +279,19 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn paragraph(&mut self, inlines: &'a [Inline], indent: usize, depth: usize) {
+        let style = if depth > 0 { "\\s16" } else { "" };
+        self.pard(&format!("{style}\\sa160\\li{indent}"));
+        self.inlines(inlines);
+        self.body.push_str("\\par\n");
+    }
+
     /// A child of a quote/callout: paragraphs get the quote indent and a left rule.
     fn quoted(&mut self, b: &'a Block, quote: usize, depth: usize) {
-        if b.kind == BlockKind::Paragraph {
+        if txt::is_paragraph(b) {
             self.pard(&format!(
-                "\\sa120\\li{}\\brdrl\\brdrs\\brdrw30\\brsp100\\cf9",
-                quote * 567
+                "\\s15\\sa120\\li{}\\brdrl\\brdrs\\brdrw30\\brsp100\\cf9",
+                quote * 567 + depth * 720
             ));
             self.inlines(&b.inlines);
             self.body.push_str("\\par\n");
@@ -311,31 +323,33 @@ impl<'a> Writer<'a> {
         depth: usize,
         quote: usize,
     ) {
-        let task = item_task(item);
         let left = 720 * (depth + 1) + quote * 567;
-        let mut first = true;
-        for child in &item.children {
-            if first && child.kind == BlockKind::Paragraph {
-                first = false;
-                self.pard(&format!("\\sa60\\ls{ls}\\ilvl{depth}\\fi-360\\li{left}"));
-                if ordered {
-                    let _ = write!(
-                        self.body,
-                        "{{\\pntext\\f0 {number}.\\tab}}{{\\*\\pn\\pnlvlbody\\pnindent360\\pnstart{number}\\pndec{{\\pntxta.}}}}"
-                    );
-                } else {
-                    self.body.push_str("{\\pntext\\f0\\u8226?\\tab}{\\*\\pn\\pnlvlblt\\pnf0\\pnindent360{\\pntxtb\\u8226?}}");
-                }
-                if let Some(t) = task {
-                    self.body
-                        .push_str(if t.checked { "\\u9745? " } else { "\\u9744? " });
-                }
-                self.inlines(&child.inlines);
-                self.body.push_str("\\par\n");
-            } else {
-                first = false;
-                self.block(child, quote, depth + 1);
-            }
+        // RTF has nine list levels
+        let level = depth.min(8);
+        self.pard(&format!("\\sa60\\ls{ls}\\ilvl{level}\\fi-360\\li{left}"));
+        if ordered {
+            let _ = write!(
+                self.body,
+                "{{\\pntext\\f0 {number}.\\tab}}{{\\*\\pn\\pnlvlbody\\pnindent360\\pnstart{number}\\pndec{{\\pntxta.}}}}"
+            );
+        } else {
+            self.body.push_str("{\\pntext\\f0\\u8226?\\tab}{\\*\\pn\\pnlvlblt\\pnf0\\pnindent360{\\pntxtb\\u8226?}}");
+        }
+        if let Some(t) = item_task(item) {
+            self.body
+                .push_str(if t.checked { "\\u9745? " } else { "\\u9744? " });
+        }
+        // the marker stands alone when the item starts with another block or has no content
+        let lead = item
+            .children
+            .first()
+            .filter(|child| txt::is_paragraph(child));
+        if let Some(paragraph) = lead {
+            self.inlines(&paragraph.inlines);
+        }
+        self.body.push_str("\\par\n");
+        for child in item.children.iter().skip(usize::from(lead.is_some())) {
+            self.block(child, quote, depth + 1);
         }
     }
 
@@ -406,10 +420,12 @@ impl<'a> Writer<'a> {
             InlineKind::Text | InlineKind::RawHtml => {
                 push_text(&mut self.body, n.range.get(src).unwrap_or(""))
             }
-            InlineKind::Escape | InlineKind::InlineMath | InlineKind::WikiLink(_) => {
+            InlineKind::Escape | InlineKind::WikiLink(_) => {
                 push_text(&mut self.body, n.content.get(src).unwrap_or(""));
             }
-            InlineKind::Entity { decoded } => push_text(&mut self.body, decoded),
+            InlineKind::Entity { decoded: text } | InlineKind::InlineMath { text } => {
+                push_text(&mut self.body, text);
+            }
             InlineKind::Emphasis => self.group("\\i", n),
             InlineKind::Strong => self.group("\\b", n),
             InlineKind::Underline => self.group("\\ul", n),
@@ -425,7 +441,9 @@ impl<'a> Writer<'a> {
             }
             InlineKind::Link(l) => {
                 self.body.push_str("{\\field{\\*\\fldinst{HYPERLINK \"");
-                push_text(&mut self.body, &l.dest.replace('"', "%22"));
+                // a field takes the backslash as an escape character
+                let dest = l.dest.replace('\\', "\\\\").replace('"', "%22");
+                push_text(&mut self.body, &dest);
                 self.body.push_str("\"}}{\\fldrslt{\\cf1\\ul ");
                 self.inlines(&n.children);
                 self.body.push_str("}}}");
@@ -438,29 +456,31 @@ impl<'a> Writer<'a> {
     }
 
     fn footnote(&mut self, label: &str) {
+        if self.in_note {
+            push_text(&mut self.body, &format!("[^{label}]"));
+            return;
+        }
         // the parser only produces a `FootnoteRef` for a label that has a definition
         let def = self.footnote_defs[&normalize_label(label)];
-        let mut text = String::new();
-        for child in &def.children {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            inline_plain(&child.inlines, self.src, " ", false, &mut text);
-        }
+        self.in_note = true;
         self.body
             .push_str("{\\super\\chftn}{\\footnote\\pard\\plain\\f0\\fs20 {\\super\\chftn} ");
-        push_text(&mut self.body, &text);
+        for (index, child) in def.children.iter().enumerate() {
+            if index > 0 {
+                self.body.push_str("\\par\\pard\\plain\\f0\\fs20 ");
+            }
+            if txt::is_paragraph(child) {
+                self.inlines(&child.inlines);
+            } else {
+                push_text(&mut self.body, &txt::block_text(child, self.src, false));
+            }
+        }
         self.body.push_str("\\par}");
+        self.in_note = false;
     }
 
     fn image(&mut self, n: &'a Inline, img: &'a Image) {
-        let alt = if n.children.is_empty() {
-            unescape_markdown(img.alt.get(self.src).unwrap_or(""))
-        } else {
-            let mut s = String::new();
-            inline_plain(&n.children, self.src, " ", false, &mut s);
-            s
-        };
+        let alt = txt::alt_text(n, img, self.src);
         let loaded = if is_external_url(&img.dest) {
             None
         } else {
@@ -483,11 +503,22 @@ impl<'a> Writer<'a> {
                         iw,
                         (u64::from(iw) * u64::from(h) / u64::from(w.max(1))) as u32,
                     ),
-                    _ => (w, h),
+                    (None, Some(ih)) => (
+                        (u64::from(ih) * u64::from(w) / u64::from(h.max(1))) as u32,
+                        ih,
+                    ),
+                    (None, None) => (w, h),
                 };
+                self.body.push_str("{\\pict");
+                if !alt.is_empty() {
+                    self.body
+                        .push_str("{\\*\\picprop{\\sp{\\sn wzDescription}{\\sv ");
+                    push_text(&mut self.body, &alt);
+                    self.body.push_str("}}}");
+                }
                 let _ = write!(
                     self.body,
-                    "{{\\pict{blip}\\picw{w}\\pich{h}\\picwgoal{}\\pichgoal{} ",
+                    "{blip}\\picw{w}\\pich{h}\\picwgoal{}\\pichgoal{} ",
                     u64::from(gw) * 15,
                     u64::from(gh) * 15
                 );
@@ -657,7 +688,7 @@ mod tests {
     #[test]
     fn footnotes_use_footnote_destination() {
         let b = body_of("x[^1] y[^q]\n\n[^1]: the *note*\n\n    second");
-        assert!(b.contains("{\\super\\chftn}{\\footnote\\pard\\plain\\f0\\fs20 {\\super\\chftn} the note second\\par}"), "{b}");
+        assert!(b.contains("{\\super\\chftn}{\\footnote\\pard\\plain\\f0\\fs20 {\\super\\chftn} the {\\i note}\\par\\pard\\plain\\f0\\fs20 second\\par}"), "{b}");
         assert!(b.contains("[^q]"));
     }
 
@@ -695,15 +726,70 @@ mod tests {
 
     #[test]
     fn images_embed_png_and_jpeg_with_sizes_and_fall_back_to_alt() {
-        let md = "![a](p.png) ![b|10](p.png) ![c|7x9](p.png) ![j](j.jpg) ![n](noise.jpg) ![g](g.gif) ![x](missing.png) ![w](https://h/x.png)";
+        let md = "![](p.png) ![b|10](p.png) ![c|7x9](p.png) ![j](j.jpg) ![n](noise.jpg) ![g](g.gif) ![x](missing.png) ![w](https://h/x.png)";
         let out = markdown_to_rtf(md, &Pics);
         assert!(out.contains("{\\pict\\pngblip\\picw2\\pich3\\picwgoal30\\pichgoal45 89504e470d0a1a0a0000000d49484452"));
         assert!(out.contains("\\picwgoal150\\pichgoal225 "));
         assert!(out.contains("\\picwgoal105\\pichgoal135 "));
-        assert!(out.contains("{\\pict\\jpegblip\\picw40\\pich20\\picwgoal600\\pichgoal300 "));
+        assert!(out.contains("{\\pict{\\*\\picprop{\\sp{\\sn wzDescription}{\\sv j}}}\\jpegblip\\picw40\\pich20\\picwgoal600\\pichgoal300 "));
         for alt in ["[n]", "[g]", "[x]", "[w]"] {
             assert!(out.contains(alt), "{alt}");
         }
+    }
+
+    #[test]
+    fn pictures_scale_by_their_height_and_keep_their_alt_text() {
+        // p.png has 2x3 pixels: a height of 6 gives a width of 4
+        let out = markdown_to_rtf("<img src=\"p.png\" height=\"6\">\n", &Pics);
+        assert!(out.contains("\\picwgoal60\\pichgoal90 "), "{out}");
+        let rtf = markdown_to_rtf("![a b|10](p.png)\n", &Pics);
+        let back = crate::rtf::import_rtf(rtf.as_bytes()).unwrap();
+        assert_eq!(back.markdown, "![a b|10](assets/image-1.png)\n");
+    }
+
+    #[test]
+    fn items_without_a_leading_paragraph_keep_their_marker() {
+        let b = body_of("-\n- ```\n  c\n  ```\n");
+        assert_eq!(b.matches("{\\pntext").count(), 2, "{b}");
+        assert!(b.contains("\\li720\\cbpat8\\f1\\fs20 c\\par"), "{b}");
+        // RTF has nine list levels
+        let deep: String = (0..10)
+            .map(|level| format!("{}- x\n", "  ".repeat(level)))
+            .collect();
+        let b = body_of(&deep);
+        assert!(b.contains("\\ilvl8\\") && !b.contains("\\ilvl9\\"), "{b}");
+    }
+
+    #[test]
+    fn footnotes_keep_their_code_and_do_not_nest() {
+        let b = body_of("x[^a]\n\n[^a]: see [^a]\n\n    ```\n    code\n    ```\n");
+        assert!(
+            b.contains("see [^a]\\par\\pard\\plain\\f0\\fs20 code\\par}"),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn footnotes_have_the_words_of_a_table_without_its_delimiter_row() {
+        let b = body_of("x[^a]\n\n[^a]: a\n\n    | h |\n    | - |\n    | c |\n");
+        assert!(
+            b.contains(" a\\par\\pard\\plain\\f0\\fs20 h\\line c\\par}"),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn a_lone_picture_stays_in_its_quote_item_and_footnote() {
+        let img = "<img src=\"p.png\" alt=\"a\">";
+        let rtf = markdown_to_rtf(
+            &format!("> {img}\n\n- {img}\n\n    {img}\n\nx[^1]\n\n[^1]: {img}\n"),
+            &Pics,
+        );
+        let back = crate::rtf::import_rtf(rtf.as_bytes()).unwrap();
+        assert_eq!(
+            back.markdown,
+            "> ![a|2](assets/image-1.png)\n\n- ![a|2](assets/image-2.png)\n\n    ![a|2](assets/image-3.png)\n\nx[^1]\n\n[^1]: ![a|2](assets/image-4.png)\n"
+        );
     }
 
     #[test]
@@ -724,6 +810,8 @@ mod tests {
     fn escapes_entities_math_and_wiki_links_are_written_as_text() {
         let b = body_of("a \\* b &amp; c $x$ [[Page]]\n");
         assert!(b.contains("a * b & c x Page"), "{b}");
+        let cell = body_of("| $\\|x\\|$ |\n| - |\n");
+        assert!(cell.contains("|x|"), "{cell}");
     }
 
     #[test]

@@ -129,7 +129,7 @@ description = "Autosave after a pause, atomic writes, retries on sharing violati
 id = "new-untitled"
 title = "New and untitled documents"
 spec = "4.4"
-description = "Create documents inside a workspace with inline rename, or keep unsaved buffers in the session with periodic backup; opening a file replaces an Untitled tab that was never used instead of adding a tab beside it."
+description = "Create documents inside a workspace with inline rename, or keep unsaved buffers in the session with periodic backup; opening a file replaces an Untitled tab that was never used instead of adding a tab beside it. A setting names a Markdown file after its first heading, and the first start opens a welcome document in Documents\\SS Writer."
 
 [[feature]]
 id = "version-history"
@@ -153,7 +153,7 @@ description = "Indents a JSON, XML or HTML file with the indent you choose (2 sp
 id = "workspace-sidebar"
 title = "Workspace sidebar"
 spec = "5"
-description = "A live file tree with sorting and filters, context menu actions, drag and drop, a background index and Recycle Bin deletion."
+description = "A live file tree with sorting and filters, its own font size, context menu actions, drag and drop (inside the tree, from and to Explorer, and into the text as a link), a background index and Recycle Bin deletion."
 
 [[feature]]
 id = "tabs-windows-session"
@@ -207,7 +207,7 @@ description = "A complete default keymap without Ctrl+Alt conflicts, every comma
 id = "windows-integration"
 title = "Windows integration"
 spec = "12"
-description = "File associations, an Open with SS Writer folder verb, a Jump List, an Explorer preview pane, touch and pen input, IME and dictation support and UI Automation for every control."
+description = "File associations, an Open with SS Writer folder verb, a Jump List, an Explorer preview pane, touch and pen input, IME support in the document and in text boxes such as the find bar, dictation, and UI Automation for every control: Narrator and other screen readers can read, select and scroll the document text."
 
 [[feature]]
 id = "default-apps-button"

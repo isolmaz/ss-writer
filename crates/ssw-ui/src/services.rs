@@ -382,6 +382,15 @@ pub trait Dialogs {
     ) -> Result<MessageBoxResult, ServiceError>;
 }
 
+/// What became of an item the user wants to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecycleOutcome {
+    /// It is gone: in the Recycle Bin, or deleted for good because the user agreed to that.
+    Deleted,
+    /// The user declined to delete it for good: it is still there.
+    Declined,
+}
+
 /// Shell integration.
 pub trait Shell {
     /// Opens a URL in the default browser.
@@ -399,11 +408,13 @@ pub trait Shell {
     /// # Errors
     /// Fails when Explorer cannot be launched.
     fn reveal_in_explorer(&mut self, path: &Path) -> Result<(), ServiceError>;
-    /// Moves the item to the Recycle Bin.
+    /// Moves the item to the Recycle Bin. Where that is not possible, the system asks whether to
+    /// delete it for good. The windows of the app get messages while the question is up, so the
+    /// caller holds nothing borrowed that they use.
     ///
     /// # Errors
-    /// Fails when the item cannot be recycled.
-    fn recycle(&mut self, path: &Path) -> Result<(), ServiceError>;
+    /// Fails when the item cannot be deleted.
+    fn recycle(&mut self, path: &Path) -> Result<RecycleOutcome, ServiceError>;
     /// Opens the Windows Settings page where the user picks the default app per file type
     /// (spec §12).
     ///

@@ -71,7 +71,7 @@ use crate::canvas::{CanvasAssets, ImageStore, SceneRenderer};
 use crate::com::{OsResultExt, WinError};
 use crate::dwrite::DWriteEngine;
 use crate::fault::check;
-use crate::wic::{DecodedImage, Wic};
+use crate::wic::{DecodedImage, MAX_IMAGE_SIDE, Wic};
 
 /// Font faces kept before the cache is emptied.
 const MAX_FACES: usize = 128;
@@ -349,10 +349,12 @@ fn decode_image(wic: &Wic, image: &ImageData) -> Option<DecodedImage> {
     if image.mime != MIME_RGBA8 {
         return wic.decode(&image.bytes).ok();
     }
-    // Wide arithmetic: the byte count of any `u32` x `u32` image cannot overflow, so a size no
-    // buffer can match is refused by the comparison.
-    let expected = u128::from(image.width) * u128::from(image.height) * 4;
-    if expected == 0 || image.bytes.len() as u128 != expected {
+    // Direct2D has no bitmap with a longer side; below the limit the byte count cannot overflow.
+    if image.width.max(image.height) > MAX_IMAGE_SIDE {
+        return None;
+    }
+    let expected = image.width as usize * image.height as usize * 4;
+    if expected == 0 || image.bytes.len() != expected {
         return None;
     }
     let mut bgra = Vec::with_capacity(image.bytes.len());
@@ -1186,6 +1188,11 @@ mod tests {
         let huge = ImageData::rgba8(u32::MAX, u32::MAX, vec![0; 4]);
         assert!(decode_image(&wic, &huge).is_none());
         assert!(decode_image(&wic, &ImageData::rgba8(u32::MAX, 1, vec![0; 4])).is_none());
+        // A side no bitmap can have, although every pixel is there.
+        let side = MAX_IMAGE_SIDE + 1;
+        let row = vec![0; side as usize * 4];
+        assert!(decode_image(&wic, &ImageData::rgba8(side, 1, row.clone())).is_none());
+        assert!(decode_image(&wic, &ImageData::rgba8(1, side, row)).is_none());
         let mut text = ImageData::rgba8(1, 1, b"not an image".to_vec());
         text.mime = "image/png".to_owned();
         assert!(decode_image(&wic, &text).is_none());

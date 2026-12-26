@@ -9,11 +9,15 @@ use std::sync::Arc;
 use ssw_core::document::Document;
 use ssw_render::scene::Scene;
 use ssw_ui::canvas::{Canvas, SceneId};
+use ssw_ui::editor::blocks_media::MediaEvent;
 use ssw_ui::editor::object::InlineObjectProvider;
-use ssw_ui::editor::{DocumentKind, EditorView, blocks_media, blocks_table, blocks_text};
+use ssw_ui::editor::{
+    DocumentKind, EditorEvent, EditorView, blocks_media, blocks_table, blocks_text,
+};
 use ssw_ui::geometry::{Color, Point, Rect, Size};
-use ssw_ui::input::{Cursor, Event, FocusEvent, KeyEvent, vk};
-use ssw_ui::services::Timers;
+use ssw_ui::input::{Cursor, Event, FocusEvent, KeyEvent, WheelEvent, vk};
+use ssw_ui::scroll_physics::WheelLines;
+use ssw_ui::services::{ClipboardContent, Timers};
 use ssw_ui::theme::Theme;
 use ssw_ui::widget::{
     EventCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests, Widget,
@@ -41,6 +45,7 @@ pub(crate) struct PreviewContent {
     view: EditorView,
     objects: Rc<PreviewObjects>,
     engine: DWriteEngine,
+    clipboard: Option<SharedClipboard>,
     kind: DocumentKind,
     theme: Theme,
     focus: FocusManager,
@@ -100,7 +105,7 @@ impl PreviewContent {
         let document = Rc::new(RefCell::new(Document::new(text)));
         let mut view = EditorView::new(document, Rc::new(QpcClock::new()));
         view.set_read_only(true);
-        view.set_caret_blink(false);
+        view.set_caret_blink(None);
         blocks_text::register(view.registry_mut());
         blocks_media::register(view.registry_mut());
         // The table commands belong to an editing menu the preview does not have.
@@ -114,6 +119,7 @@ impl PreviewContent {
             view,
             objects,
             engine,
+            clipboard: None,
             kind,
             theme,
             focus: FocusManager::new(),
@@ -129,9 +135,10 @@ impl PreviewContent {
         &self.engine
     }
 
-    /// The clipboard Ctrl+C copies to.
+    /// The clipboard Ctrl+C and the Copy button of code blocks copy to.
     pub(crate) fn set_clipboard(&mut self, clipboard: SharedClipboard) {
-        self.view.set_clipboard(clipboard);
+        self.view.set_clipboard(Rc::clone(&clipboard));
+        self.clipboard = Some(clipboard);
     }
 
     /// Dresses the preview with new colors and font (the host called `IPreviewHandlerVisuals`
@@ -209,8 +216,8 @@ impl PreviewContent {
         self.objects.has_fresh()
     }
 
-    /// Routes `event` to the view and drops the editor events a preview has no use for (links
-    /// are never followed from Explorer).
+    /// Routes `event` to the view, copies the code of a pressed Copy button and drops the editor
+    /// events a preview has no use for (links are never followed from Explorer).
     pub(crate) fn event(&mut self, event: &Event) -> EventResult {
         if let Event::Key(key) = event
             && !is_view_key(key)
@@ -233,8 +240,29 @@ impl PreviewContent {
         if result.request_focus {
             self.focus.focus(id);
         }
-        let _ = self.view.take_events();
+        for event in self.view.take_events() {
+            if let (EditorEvent::Media(MediaEvent::CopyCode { text, .. }), Some(clipboard)) =
+                (event, &self.clipboard)
+            {
+                // A clipboard that refuses leaves the block as it is; the button has no state.
+                let _ = clipboard
+                    .borrow_mut()
+                    .set(ClipboardContent::from_text(text));
+            }
+        }
         result
+    }
+
+    /// Turns the wheel: one notch scrolls what the user set in Windows (`lines`), and with Ctrl
+    /// it zooms one step whatever that setting is.
+    pub(crate) fn wheel(&mut self, mut wheel: WheelEvent, lines: WheelLines) -> EventResult {
+        if !wheel.mods.ctrl() {
+            // The view scrolls three lines per notch.
+            let line = f64::from(self.view.config().line_px());
+            let notch = lines.notch_distance(line, f64::from(self.size.height));
+            wheel.delta.y *= (notch / (3.0 * line)) as f32;
+        }
+        self.event(&Event::Wheel(wheel))
     }
 
     /// The window gained or lost keyboard focus.
@@ -316,7 +344,10 @@ impl PreviewContent {
 #[cfg(test)]
 mod tests {
     use ssw_core::edit::Selection;
-    use ssw_ui::input::{Modifiers, TextInput, WheelEvent};
+    use ssw_ui::input::{
+        Modifiers, PointerButton, PointerEvent, PointerEventKind, PointerType, TextInput,
+    };
+    use ssw_ui::services::{Clipboard, MemoryClipboard};
     use ssw_ui::theme::DEFAULT_ACCENT;
     use ssw_win::com::ComGuard;
 
@@ -462,6 +493,96 @@ mod tests {
         assert!(!c.take_repaint(), "once");
         assert!(c.event(&wheel(5.0)).handled);
         assert_eq!(c.scroll_y(), 0.0, "never above the top");
+    }
+
+    fn wheel_notch(mods: Modifiers) -> WheelEvent {
+        WheelEvent {
+            delta: Point::new(0.0, -1.0),
+            precise: false,
+            position: Point::new(50.0, 50.0),
+            mods,
+        }
+    }
+
+    #[test]
+    fn a_wheel_notch_scrolls_the_lines_or_the_page_the_user_set() {
+        let _com = com();
+        let text: String = (0..200).map(|i| format!("Paragraph {i}\n\n")).collect();
+        let scrolled = |lines| {
+            let mut c = content(&text, DocumentKind::Markdown);
+            assert!(c.wheel(wheel_notch(Modifiers::NONE), lines).handled);
+            (c.scroll_y(), c.view.config().line_px())
+        };
+        for count in [1, 3, 6] {
+            let (offset, line) = scrolled(WheelLines::Lines(count));
+            assert!(
+                (offset - count as f32 * line).abs() < 0.01,
+                "{count} lines of {line}: {offset}"
+            );
+        }
+        // The pane is 200 DIPs tall: a page notch must not jump over text nobody has seen.
+        let (page, line) = scrolled(WheelLines::Page);
+        assert!((100.0..=200.0 - line).contains(&page), "{page}");
+    }
+
+    #[test]
+    fn ctrl_and_the_wheel_zoom_one_step_per_notch_whatever_the_scroll_setting_is() {
+        let _com = com();
+        let zoomed = |lines| {
+            let mut c = content(TEXT, DocumentKind::Markdown);
+            assert!(c.wheel(wheel_notch(Modifiers::CTRL), lines).handled);
+            c.view.zoom_percent()
+        };
+        let one_step = zoomed(WheelLines::DEFAULT);
+        assert!(one_step < 100, "a notch down zooms out: {one_step}");
+        for lines in [WheelLines::Lines(1), WheelLines::Lines(9), WheelLines::Page] {
+            assert_eq!(zoomed(lines), one_step, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_button_of_a_code_block_copies_the_code() {
+        let _com = com();
+        let mut c = content(
+            "intro\n\n```rust\nlet x = 1;\n```\n",
+            DocumentKind::Markdown,
+        );
+        let clipboard = Rc::new(RefCell::new(MemoryClipboard::default()));
+        c.set_clipboard(clipboard.clone());
+        let mouse = |kind, position| {
+            Event::Pointer(PointerEvent {
+                kind,
+                button: (kind != PointerEventKind::Move).then_some(PointerButton::Left),
+                position,
+                pointer_type: PointerType::Mouse,
+                click_count: u8::from(kind == PointerEventKind::Down),
+                mods: Modifiers::NONE,
+            })
+        };
+        // The button is where the pointer becomes a hand. It exists on the block that was
+        // painted under the pointer.
+        let button = (0..200)
+            .step_by(4)
+            .find_map(|y| {
+                let y = y as f32;
+                c.event(&mouse(PointerEventKind::Move, Point::new(200.0, y)));
+                c.render(400, 200, 96).unwrap();
+                (200..400)
+                    .step_by(8)
+                    .map(|x| Point::new(x as f32, y))
+                    .find(|&point| {
+                        c.event(&mouse(PointerEventKind::Move, point));
+                        c.take_cursor() == Some(Cursor::Hand)
+                    })
+            })
+            .expect("the code block has a Copy button");
+        assert_eq!(clipboard.borrow().text().unwrap(), None);
+        c.event(&mouse(PointerEventKind::Down, button));
+        c.event(&mouse(PointerEventKind::Up, button));
+        assert_eq!(
+            clipboard.borrow().text().unwrap().as_deref(),
+            Some("let x = 1;\n")
+        );
     }
 
     #[test]

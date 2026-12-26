@@ -1,8 +1,5 @@
 # SS Writer — English (source locale). One message per command: `cmd-<group>-<name>`.
 
-app-name = SS Writer
-app-tagline = Markdown & Text Editor
-
 # Command groups
 cmd-group-file = File
 cmd-group-tab = Tab

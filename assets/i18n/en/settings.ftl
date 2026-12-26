@@ -8,7 +8,7 @@ settings-scroll = Page scroll bar
 settings-browse = Browse…
 settings-percent = { $value }%
 
-settings-hint-dips = Size in DIPs (1/96 inch).
+settings-hint-dips = Pixels at 100% display scaling.
 settings-hint-percent = Percent.
 settings-hint-wpm = Words per minute.
 settings-hint-mm = Millimeters.
@@ -129,8 +129,8 @@ settings-opt-format-markdown = Markdown with attachments
 settings-opt-format-textbundle = TextBundle
 
 # --- Advanced ----------------------------------------------------------------------------------
-settings-advanced-index-max-files = Largest folder index
-settings-advanced-index-max-files-hint = Most files the workspace index keeps (1000 to 10000000).
+settings-advanced-index-max-files = Workspace index limit
+settings-advanced-index-max-files-hint = The index keeps at most this many files (1000 to 10000000).
 settings-advanced-history-retention = Keep version history for
 settings-advanced-open-logs = Logs
 settings-advanced-open-logs-button = Open logs folder
@@ -166,6 +166,7 @@ settings-shortcut-capture = Press the new shortcut for { $command }. Esc cancels
 settings-shortcut-assigned = { $command }: { $chords }
 settings-shortcut-conflict = { $chord } is also used by { $others }. Neither command runs until one of them is changed.
 settings-shortcut-altgr = { $chord } types a character on your keyboard layout (AltGr), so it cannot be a shortcut. Press another one.
+settings-shortcut-plain = { $chord } is needed for typing or for the menu, so it cannot be a shortcut. Press it with Ctrl or Alt, or press a function key such as F8.
 
 # --- Version history -----------------------------------------------------------------------------
 history-title = Version history

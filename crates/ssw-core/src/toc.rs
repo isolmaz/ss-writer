@@ -20,6 +20,8 @@ pub struct TocEntry {
     pub level: u8,
     /// Plain text of the heading: inline markers removed, whitespace collapsed.
     pub title: String,
+    /// Number of earlier headings with the same title.
+    pub occurrence: usize,
     /// GitHub-style anchor, unique within the document (`-1`, `-2` … appended on collisions).
     pub slug: String,
     /// Source range of the heading block (`#` marker through the closing run, no line break).
@@ -45,6 +47,7 @@ impl Toc {
         let mut toc = Toc::default();
         let mut stack: Vec<usize> = Vec::new();
         let mut occurrences: HashMap<String, usize> = HashMap::new();
+        let mut titles: HashMap<String, usize> = HashMap::new();
         for block in &doc.blocks {
             let BlockKind::Heading { level, .. } = block.kind else {
                 continue;
@@ -63,9 +66,13 @@ impl Toc {
             }
             let title = plain_text(&block.inlines, src);
             let slug = unique_slug(&title, &mut occurrences);
+            let same_title = titles.entry(title.clone()).or_insert(0);
+            let occurrence = *same_title;
+            *same_title += 1;
             toc.entries.push(TocEntry {
                 level,
                 title,
+                occurrence,
                 slug,
                 range: block.range,
                 parent,
@@ -130,11 +137,9 @@ fn push_text(inlines: &[Inline], src: &str, out: &mut String) {
     for inline in inlines {
         match &inline.kind {
             InlineKind::Text => out.push_str(inline.range.get(src).unwrap_or("")),
-            InlineKind::Escape | InlineKind::InlineMath => {
-                out.push_str(inline.content.get(src).unwrap_or(""));
-            }
+            InlineKind::Escape => out.push_str(inline.content.get(src).unwrap_or("")),
             InlineKind::Entity { decoded } => out.push_str(decoded),
-            InlineKind::Code { text } => out.push_str(text),
+            InlineKind::Code { text } | InlineKind::InlineMath { text } => out.push_str(text),
             InlineKind::SoftBreak | InlineKind::HardBreak => out.push(' '),
             InlineKind::Emphasis
             | InlineKind::Strong

@@ -379,6 +379,57 @@ fn assistive_technology_can_press_toolbar_buttons() {
 }
 
 #[test]
+fn assistive_technology_expands_and_collapses_the_dropdowns() {
+    let (mut host, mut toolbar) = toolbar();
+    let bold = node_named(&host.tree(&toolbar), "Bold").id;
+    let heading = node_named(&host.tree(&toolbar), "Heading").id;
+    let mut cx = host.cx(toolbar.id());
+    assert!(!toolbar.perform_child(&mut cx, bold, &AccessAction::Expand));
+    assert!(!toolbar.perform_child(&mut cx, heading, &AccessAction::Collapse));
+    assert!(toolbar.perform_child(&mut cx, heading, &AccessAction::Expand));
+    assert!(toolbar.is_menu_open());
+    assert!(toolbar.perform_child(&mut cx, heading, &AccessAction::Collapse));
+    assert!(!toolbar.is_menu_open());
+    assert_eq!(
+        node_named(&host.tree(&toolbar), "Heading").state.expanded,
+        Some(false)
+    );
+}
+
+#[test]
+fn a_dropdown_near_the_bottom_of_the_window_stays_inside_it() {
+    let (mut host, mut toolbar) = toolbar_at(Rect::new(300.0, 560.0, 100.0, 20.0));
+    click_named(&mut host, &mut toolbar, "More formatting");
+    host.layout(&mut toolbar, WINDOW);
+    let last = node_named(&host.tree(&toolbar), "Insert date").bounds;
+    assert!(last.bottom() <= WINDOW.bottom(), "{last:?}");
+    // A selection as tall as the window leaves no room above or below it.
+    let (_host, tall) = toolbar_at(Rect::new(300.0, 0.0, 100.0, 600.0));
+    assert_eq!(tall.bounds().bottom(), 592.0);
+}
+
+#[test]
+fn a_toolbar_that_hides_with_an_open_dropdown_comes_back_without_it() {
+    let (mut host, mut toolbar) = toolbar();
+    click_named(&mut host, &mut toolbar, "List");
+    assert!(toolbar.is_menu_open());
+    toolbar.hide();
+    toolbar.show(Rect::new(300.0, 200.0, 100.0, 20.0));
+    assert!(!toolbar.is_menu_open());
+}
+
+#[test]
+fn keys_that_change_the_selection_hide_the_toolbar_and_reach_the_editor() {
+    let (mut host, mut toolbar) = toolbar();
+    for key in [vk::DELETE, vk::BACK, vk::RIGHT, vk::PAGE_DOWN] {
+        assert!(!host.key(&mut toolbar, key).handled);
+        assert_eq!(toolbar.take_events(), vec![ToolbarEvent::Hidden]);
+        toolbar.show(Rect::new(300.0, 200.0, 100.0, 20.0));
+        host.layout(&mut toolbar, WINDOW);
+    }
+}
+
+#[test]
 fn keys_and_pointers_the_toolbar_has_no_use_for_pass_through_and_repaint_nothing() {
     let (mut host, mut toolbar) = toolbar();
     host.requests.take_invalidation();
@@ -426,6 +477,20 @@ fn the_link_popup_opens_below_the_link_with_both_fields() {
     // Near the bottom of the window it opens above the link.
     let (_host, low) = link_popup(Rect::new(300.0, 560.0, 60.0, 20.0));
     assert_eq!(low.bounds().y, 426.0);
+}
+
+#[test]
+fn tab_moves_through_the_link_popup_and_stays_in_it() {
+    let (mut host, mut popup) = link_popup(Rect::new(300.0, 100.0, 60.0, 20.0));
+    let tree = host.tree(&popup);
+    let ids = ["Text", "Address", "Remove link", "Apply"].map(|name| node_named(&tree, name).id);
+    for next in [ids[2], ids[3], ids[0], ids[1]] {
+        assert!(host.key(&mut popup, vk::TAB).handled);
+        assert!(host.focus.is_focused(next));
+    }
+    assert!(host.key_with(&mut popup, vk::TAB, Modifiers::SHIFT).handled);
+    assert!(host.focus.is_focused(ids[0]));
+    assert_eq!(popup.text_box().selection(), 0..4);
 }
 
 #[test]
@@ -926,8 +991,24 @@ fn the_wheel_scrolls_a_long_list_of_suggestions() {
     };
     assert!(host.send(&mut list, wheel(-1.0)).handled);
     assert!(list.list().first_visible() > 0);
-    // Wheeling back to the top and past it leaves the editor to scroll.
+    // Past the top the list keeps the wheel: the editor behind it stays where it is.
     assert!(host.send(&mut list, wheel(10.0)).handled);
     assert_eq!(list.list().first_visible(), 0);
-    assert!(!host.send(&mut list, wheel(10.0)).handled);
+    assert!(host.send(&mut list, wheel(10.0)).handled);
+    assert_eq!(list.list().first_visible(), 0);
+}
+
+#[test]
+fn a_low_window_shows_fewer_suggestions_beside_the_caret() {
+    let mut host = Host::new();
+    let mut list = WikilinkCompletion::new(localizer());
+    let files: Vec<RelPath> = (0..12)
+        .map(|n| RelPath::parse(&format!("note-{n:02}.md")).expect("path"))
+        .collect();
+    list.set_files(files, Vec::new());
+    list.open(Rect::new(100.0, 150.0, 2.0, 20.0), "");
+    host.layout(&mut list, Rect::new(0.0, 0.0, 480.0, 320.0));
+    // Six rows fit neither below nor above the caret; four fit below.
+    assert_eq!(list.bounds(), Rect::new(100.0, 176.0, 360.0, 136.0));
+    assert_eq!(list.list().visible(), 0..4);
 }

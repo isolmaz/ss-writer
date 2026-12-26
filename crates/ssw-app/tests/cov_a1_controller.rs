@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use ssw_app::app::{AppCore, ShellHost, run};
 use ssw_app::args::{Args, Launch, LaunchItem};
 use ssw_app::commands::Dispatch;
-use ssw_app::documents::{DocEntry, replace_text};
+use ssw_app::documents::{DocEntry, ExternalState, replace_text};
 use ssw_app::i18n::localizer_for;
-use ssw_app::session::{PlannedDocument, PlannedTab, PlannedWindow, StartupPlan};
+use ssw_app::session::{PlannedDocument, PlannedTab, PlannedWindow, StartupPlan, plan_startup};
 use ssw_app::startup::ProcessEnv;
 use ssw_app::ui::controller::{CloseOutcome, Controller, Request, WindowCell, search_job};
+use ssw_app::ui::menus::menu_id;
 use ssw_app::ui::overlays::OverlayAction;
 use ssw_app::ui::scripted_services::{Answer, DialogKind, ScriptedServices, ShellRecord};
 use ssw_app::ui::shell_view::ShellAction;
@@ -25,8 +26,11 @@ use ssw_app::workers::WindowId;
 use ssw_core::command::CommandId;
 use ssw_core::edit::Selection;
 use ssw_core::i18n::Arg;
+use ssw_core::settings::{NewFileLocation, StartupBehavior};
 use ssw_io::folder_search::SearchOptions;
-use ssw_io::session::{RecentKind, WindowPlacement};
+use ssw_io::session::{
+    RecentKind, Session, SessionTab, SessionWindow, TabDocument, WindowPlacement,
+};
 use ssw_ui::access::Role;
 use ssw_ui::canvas::RecordingCanvas;
 use ssw_ui::editor::blocks_media::MediaEvent;
@@ -43,6 +47,7 @@ use ssw_ui::shell::tabs::{TabMenu, TabsEvent};
 use ssw_ui::shell::titlebar::{FormatToggle, MenuKind, TitleEvent};
 use ssw_ui::text::MonoTextEngine;
 use ssw_ui::widgets::SharedClipboard;
+use ssw_win::com::ComGuard;
 use ssw_win::gfx::Driver;
 use ssw_win::window::current_os_version;
 
@@ -127,6 +132,9 @@ struct Host<B> {
 
 impl<B: FnOnce(&Rig)> ShellHost for Host<B> {
     fn run(&mut self, core: AppCore, _args: &Args) -> i32 {
+        // As on the UI thread of the app. Without it a shell call that asks about a file type
+        // starts and ends COM by itself, which unloads code that still runs on another thread.
+        let _com = ComGuard::apartment_threaded().unwrap();
         let services = ScriptedServices::new();
         let memory = Rc::new(RefCell::new(MemoryClipboard::default()));
         let clipboard: SharedClipboard = memory.clone();
@@ -824,6 +832,7 @@ fn a_startup_plan_restores_tabs_skips_what_is_gone_and_picks_the_active_window()
         let tab = |document: PlannedDocument, workspace: Option<PathBuf>| PlannedTab {
             document,
             workspace,
+            requested: true,
         };
         let plan = StartupPlan {
             windows: vec![
@@ -927,6 +936,7 @@ fn a_startup_plan_names_every_file_it_could_not_open_in_one_box() {
         let tab = |path: &Path| PlannedTab {
             document: PlannedDocument::File(path.to_path_buf()),
             workspace: None,
+            requested: true,
         };
         let plan = StartupPlan {
             windows: vec![
@@ -950,6 +960,123 @@ fn a_startup_plan_names_every_file_it_could_not_open_in_one_box() {
     });
 }
 
+/// Starts from a stored session of one window that shows the files `names` of the work folder,
+/// `active` being the active one, with a launch that names the files `launched`.
+fn restore(rig: &Rig, names: &[&str], active: usize, launched: &[&str]) -> Rc<WindowCell> {
+    let session = Session {
+        windows: vec![SessionWindow {
+            placement: WindowPlacement {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                maximized: false,
+            },
+            tabs: names
+                .iter()
+                .map(|name| SessionTab {
+                    document: TabDocument::File(rig.work.join(name)),
+                    workspace: None,
+                })
+                .collect(),
+            active_tab: Some(active),
+        }],
+        active_window: Some(0),
+    };
+    let launch = Launch {
+        items: launched
+            .iter()
+            .map(|name| LaunchItem::File(rig.work.join(name)))
+            .collect(),
+        new_window: false,
+    };
+    let plan = plan_startup(StartupBehavior::RestoreSession, None, &session, &launch);
+    rig.controller.open_plan(&plan);
+    rig.controller.active_window().unwrap()
+}
+
+/// Whether the recent list has the file `name` of the work folder.
+fn is_recent(rig: &Rig, name: &str) -> bool {
+    let store = &rig.controller.docs().env().store;
+    let items = store.borrow().recent_items(RecentKind::File).unwrap();
+    items.iter().any(|item| item.path.ends_with(name))
+}
+
+#[test]
+fn a_restored_tab_whose_file_is_gone_is_dropped_without_a_message() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        rig.open("d.md");
+        rig.controller.close_tab(&window, active_key(&window));
+        std::fs::remove_file(rig.work.join("d.md")).unwrap();
+        assert!(is_recent(rig, "d.md"));
+        let cell = restore(rig, &["d.md"], 0, &["a.md"]);
+        assert!(rig.messages().is_empty(), "the file asked for opened");
+        assert_eq!(names(&cell), [file("a.md")]);
+        assert!(!is_recent(rig, "d.md"));
+    });
+}
+
+#[test]
+fn the_neighbour_of_an_active_restored_tab_whose_file_is_gone_becomes_active() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let cell = restore(rig, &["a.md", "gone.md", "b.md", "d.md"], 1, &[]);
+        assert_eq!(names(&cell), [file("a.md"), file("b.md"), file("d.md")]);
+        assert_eq!(active_key(&cell), keys(&cell)[1], "the next tab");
+        let cell = restore(rig, &["a.md", "b.md", "gone.md"], 2, &[]);
+        assert_eq!(names(&cell), [file("a.md"), file("b.md")]);
+        assert_eq!(active_key(&cell), keys(&cell)[1], "the last tab");
+        assert!(rig.messages().is_empty());
+    });
+}
+
+#[test]
+fn a_restored_window_without_any_file_left_gets_an_untitled_tab() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let cell = restore(rig, &["gone-1.md", "gone-2.md"], 1, &[]);
+        assert!(rig.messages().is_empty());
+        assert_eq!(names(&cell), [None]);
+        assert!(entry_of(&cell).is_pristine_untitled());
+    });
+}
+
+#[test]
+fn a_restored_file_that_exists_but_cannot_be_read_is_reported() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(rig.work.join("b.md"))
+            .unwrap();
+        rig.ok();
+        let cell = restore(rig, &["a.md", "b.md", "gone.md"], 0, &[]);
+        drop(locked);
+        assert_eq!(
+            rig.messages(),
+            [format!(
+                "The file could not be opened:\n\n{}: {}",
+                rig.work.join("b.md").display(),
+                text_of("app-error-file")
+            )]
+        );
+        assert_eq!(names(&cell), [file("a.md")]);
+    });
+}
+
+#[test]
+fn a_missing_file_the_launch_names_is_reported_also_when_the_session_has_it() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let reported = gone_box(&[rig.work.join("gone.md")]);
+        rig.ok();
+        let cell = restore(rig, &["gone.md", "a.md"], 1, &["GONE.md"]);
+        assert_eq!(rig.messages(), std::slice::from_ref(&reported));
+        assert_eq!(names(&cell), [file("a.md")]);
+        rig.ok();
+        restore(rig, &["a.md"], 0, &["gone.md"]);
+        assert_eq!(rig.messages(), [reported.clone(), reported]);
+    });
+}
+
 #[test]
 fn a_startup_plan_shows_a_file_once_per_window_without_leaking_a_user_of_it() {
     with_rig(NO_AUTOSAVE, |rig| {
@@ -958,6 +1085,7 @@ fn a_startup_plan_shows_a_file_once_per_window_without_leaking_a_user_of_it() {
         let tab = |path: &Path| PlannedTab {
             document: PlannedDocument::File(path.to_path_buf()),
             workspace: None,
+            requested: false,
         };
         let plan = StartupPlan {
             windows: vec![PlannedWindow {
@@ -1285,6 +1413,31 @@ fn documents_autosave_cannot_write_show_the_dot_and_ask_when_closed() {
         assert_eq!(outcome, CloseOutcome::Closed);
         let on_disk = std::fs::read_to_string(rig.work.join("d.md")).unwrap();
         assert_eq!(on_disk, "x\n");
+    });
+}
+
+#[test]
+fn a_read_only_file_is_read_only_to_assistive_technology() {
+    with_rig("{}", |rig| {
+        let window = rig.window();
+        let read_only = || {
+            let engine = MonoTextEngine::default();
+            let mut view = window.view.borrow_mut();
+            view.paint(&mut RecordingCanvas::new(), &engine, false);
+            view.access_tree(&engine, "SS Writer")
+                .nodes()
+                .iter()
+                .find(|node| node.role == Role::Document)
+                .expect("the editor's node")
+                .state
+                .read_only
+        };
+        assert!(!read_only());
+        let path = rig.work.join("a.md");
+        set_readonly(&path, true);
+        rig.open("a.md");
+        assert!(read_only());
+        set_readonly(&path, false);
     });
 }
 
@@ -2743,5 +2896,306 @@ fn saving_a_read_only_file_reports_the_failure() {
         }
         assert_eq!(rig.messages(), [text_of("app-error-read-only")]);
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "# Notes\n");
+    });
+}
+
+// ----- background tabs, workspaces of tabs, new windows ------------------------------------------
+
+#[test]
+fn closing_a_background_tab_keeps_the_active_one() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        rig.open("a.md");
+        rig.open("b.md");
+        let ids = keys(&window);
+        rig.activate(ids[0]);
+        rig.act(ShellAction::Title(TitleEvent::Tabs(
+            TabsEvent::CloseRequested(ids[1]),
+        )));
+        assert_eq!(names(&window), [file("notes.md"), file("b.md")]);
+        assert_eq!(active_key(&window), ids[0]);
+    });
+}
+
+#[test]
+fn cancelling_one_question_stops_closing_the_other_tabs() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        rig.set_text("changed\n");
+        rig.open("a.md");
+        rig.open("b.md");
+        rig.answer(MessageBoxResult::Cancel);
+        assert!(handled(&rig.cmd(CommandId::TabCloseOthers)));
+        assert_eq!(
+            names(&window),
+            [file("notes.md"), file("a.md"), file("b.md")]
+        );
+    });
+}
+
+#[test]
+fn the_menu_of_a_background_tab_acts_on_that_tab_and_leaves_the_active_one() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        rig.open("a.md");
+        let ids = keys(&window);
+        let menu = window.view.borrow().titlebar().tabs().menu_for(ids[0]);
+        let action = ShellAction::Title(TitleEvent::Tabs(TabsEvent::ContextMenu {
+            key: ids[0],
+            at: Point::new(1.0, 2.0),
+            menu,
+        }));
+        let popup = rig.controller.popup_for(window.id, &action).unwrap();
+        let choose = |command| {
+            rig.controller
+                .run_popup_choice(window.id, &popup, menu_id(command));
+        };
+        choose(CommandId::TabCopyPath);
+        let copied = rig.clipboard.borrow().text().unwrap().unwrap();
+        assert!(copied.ends_with("notes.md"), "{copied}");
+        assert_eq!(active_key(&window), ids[1]);
+        choose(CommandId::TabClose);
+        assert_eq!(names(&window), [file("a.md")]);
+    });
+}
+
+#[test]
+fn the_sidebar_shows_the_workspace_of_the_active_tab_and_folders_are_recent() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        let sub = rig.work.join("sub");
+        let root = || window.tree.borrow().as_ref().unwrap().path(0).unwrap();
+        rig.controller.show_workspace(&window, &rig.work);
+        let first = active_key(&window);
+        rig.open("a.md");
+        rig.controller.show_workspace(&window, &sub);
+        assert_eq!(root(), sub);
+        rig.activate(first);
+        assert_eq!(root(), rig.work);
+
+        let docs = rig.controller.docs();
+        let folders: Vec<PathBuf> = docs
+            .env()
+            .store
+            .borrow()
+            .recent_items(RecentKind::Folder)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.path)
+            .collect();
+        assert_eq!(folders, [sub, rig.work.clone()]);
+    });
+}
+
+#[test]
+fn new_file_creates_a_file_in_the_workspace_or_the_default_folder() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        assert!(handled(&rig.cmd(CommandId::FileNew)));
+        assert_eq!(names(&window), [file("notes.md"), None]);
+
+        rig.controller.show_workspace(&window, &rig.work);
+        assert!(handled(&rig.cmd(CommandId::FileNew)));
+        assert!(rig.work.join("Untitled.md").is_file());
+        // The unused untitled tab is replaced, as by every other file that opens.
+        assert_eq!(names(&window), [file("notes.md"), file("Untitled.md")]);
+
+        let sub = rig.work.join("sub");
+        let mut settings = rig.controller.settings().clone();
+        settings.general.new_file_location = NewFileLocation::DefaultFolder;
+        settings.general.default_folder = Some(sub.to_string_lossy().into_owned());
+        rig.controller.install_settings(settings, false);
+        assert!(handled(&rig.cmd(CommandId::FileNew)));
+        assert!(sub.join("Untitled.md").is_file());
+    });
+}
+
+#[test]
+fn new_file_goes_into_the_selected_folder_and_a_folder_that_is_gone_is_told() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        rig.controller.show_workspace(&window, &rig.work);
+        let sub = {
+            let tree = window.tree.borrow();
+            let paths = tree.as_ref().expect("a workspace is shown");
+            (0..10).find(|&key| paths.path(key).is_some_and(|path| path.ends_with("sub")))
+        };
+        let select = |key| {
+            let mut view = window.view.borrow_mut();
+            view.sidebar_mut().unwrap().select_key(key);
+        };
+        select(sub.expect("the folder is listed"));
+        assert!(handled(&rig.cmd(CommandId::FileNew)));
+        assert!(rig.work.join("sub").join("Untitled.md").is_file());
+        assert!(!rig.work.join("Untitled.md").exists());
+
+        let gone = rig.work.join("gone");
+        let mut settings = rig.controller.settings().clone();
+        settings.general.new_file_location = NewFileLocation::DefaultFolder;
+        settings.general.default_folder = Some(gone.to_string_lossy().into_owned());
+        rig.controller.install_settings(settings, false);
+        let open = names(&window);
+        rig.ok();
+        assert!(handled(&rig.cmd(CommandId::FileNew)));
+        assert_eq!(rig.services.dialog_log().len(), 1);
+        assert_eq!(names(&window), open);
+        assert!(!gone.exists());
+    });
+}
+
+#[test]
+fn a_percent_encoded_link_opens_its_file_and_cannot_hide_a_program() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let window = rig.window();
+        std::fs::write(rig.work.join("my file.md"), "x\n").unwrap();
+        std::fs::write(rig.work.join("evil#.exe"), "x").unwrap();
+        let follow = |url: &str| {
+            let target = LinkTarget::Url(url.to_owned());
+            rig.act(ShellAction::Editor(
+                active_key(&window),
+                EditorEvent::LinkActivated(target),
+            ));
+        };
+        follow("evil%23.exe");
+        assert!(rig.services.shell_log().is_empty());
+        follow("my%20file.md");
+        assert_eq!(names(&window), [file("notes.md"), file("my file.md")]);
+    });
+}
+
+#[test]
+fn save_as_offers_a_plain_text_file_its_own_name() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        std::fs::write(rig.work.join("data.json"), "{}\n").unwrap();
+        for (name, offered) in [("data.json", "data.json"), ("c.markdown", "c.md")] {
+            rig.open(name);
+            rig.services.answer(DialogKind::SaveFile, Answer::Cancel);
+            assert!(handled(&rig.cmd(CommandId::FileSaveAs)));
+            assert_eq!(rig.messages().last().unwrap(), offered);
+        }
+    });
+}
+
+#[test]
+fn the_status_bar_command_is_the_setting_and_reaches_every_window() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        assert!(handled(&rig.cmd(CommandId::FileNewWindow)));
+        assert!(handled(&rig.cmd(CommandId::ViewToggleStatusBar)));
+        assert!(!rig.controller.settings().appearance.show_status_bar);
+        for window in rig.controller.windows() {
+            assert!(!window.view.borrow().layout().status_bar_visible());
+        }
+    });
+}
+
+#[test]
+fn the_formatting_pill_command_is_the_setting_and_reaches_every_window() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        assert!(handled(&rig.cmd(CommandId::FileNewWindow)));
+        let before = rig.controller.settings().appearance.show_format_pill;
+        assert!(handled(&rig.cmd(CommandId::ViewToggleFormatPill)));
+        let after = rig.controller.settings().appearance.show_format_pill;
+        assert_eq!(after, !before);
+        for window in rig.controller.windows() {
+            assert_eq!(window.view.borrow().titlebar().pill_visible(), after);
+        }
+    });
+}
+
+#[test]
+fn a_folder_search_finds_the_folder_of_a_single_file_and_ends_where_there_is_none() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        assert!(rig.window().tree.borrow().is_none(), "no workspace yet");
+        assert!(handled(&rig.cmd(CommandId::SearchInFolder)));
+        rig.search("needle", false);
+        rig.settle();
+        assert_eq!(rig.found().len(), 2);
+
+        // An untitled buffer has no folder.
+        let untitled = rig.empty_window();
+        rig.controller.new_untitled(&untitled);
+        assert!(handled(&rig.cmd_in(&untitled, CommandId::SearchInFolder)));
+        rig.controller.handle_action(
+            untitled.id,
+            ShellAction::Overlay(OverlayAction::FolderSearch(FolderSearchRequest {
+                pattern: "needle".to_owned(),
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+            })),
+        );
+        let view = untitled.view.borrow();
+        assert_eq!(
+            view.overlays().folder_search().status_text(),
+            text_of("search-folder-no-results")
+        );
+    });
+}
+
+#[test]
+fn a_new_window_opens_beside_the_active_one() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        let first = rig.window().placement.get();
+        assert!(handled(&rig.cmd(CommandId::FileNewWindow)));
+        let second = rig.controller.windows()[1].placement.get();
+        assert_eq!((second.x, second.y), (first.x + 32, first.y + 32));
+        assert_eq!((second.width, second.height), (first.width, first.height));
+    });
+}
+
+#[test]
+fn a_search_match_that_does_not_open_leaves_the_caret_of_the_open_document() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        rig.controller.show_workspace(&rig.window(), &rig.work);
+        rig.select(Selection::caret(3));
+        rig.ok();
+        rig.act(ShellAction::Overlay(OverlayAction::OpenMatch(
+            FolderSearchHit {
+                path: "gone.md".to_owned(),
+                line: 1,
+                range: 0..1,
+            },
+        )));
+        let caret = rig.entry().document().borrow().primary_selection();
+        assert_eq!(caret, Selection::caret(3));
+    });
+}
+
+#[test]
+fn closing_a_window_remembers_where_its_files_were_left() {
+    with_rig(NO_AUTOSAVE, |rig| {
+        assert!(handled(&rig.cmd(CommandId::FileNewWindow)));
+        let second = Rc::clone(&rig.controller.windows()[1]);
+        rig.controller
+            .open_file(&second, &rig.work.join("a.md"))
+            .unwrap();
+        second
+            .view
+            .borrow_mut()
+            .active_editor_mut()
+            .unwrap()
+            .go_to(Selection::caret(5));
+        rig.controller.close_window(second.id);
+        rig.open("a.md");
+        let caret = rig.entry().document().borrow().primary_selection();
+        assert_eq!(caret, Selection::caret(5));
+    });
+}
+
+#[test]
+fn closing_a_tab_whose_file_just_changed_shows_the_conflict_instead_of_asking() {
+    with_rig("{}", |rig| {
+        let window = rig.window();
+        let path = rig.work.join("notes.md");
+        rig.set_text("mine\n");
+        std::fs::write(&path, "theirs, and more\n").unwrap();
+        let outcome = rig.controller.close_tab(&window, active_key(&window));
+        assert_eq!(outcome, CloseOutcome::Cancelled);
+        assert_eq!(rig.entry().external(), ExternalState::Conflict);
+        assert!(rig.messages().is_empty(), "nothing was asked");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "theirs, and more\n"
+        );
     });
 }

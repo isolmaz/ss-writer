@@ -18,7 +18,7 @@ use super::list::{ListView, ROW_HEIGHT, SelectionMode};
 use super::{
     CONTROL_HEIGHT, CONTROL_PADDING, Control, FONT_SIZE, Interaction, PointerOutcome, TypeAhead,
     control_state, draw_left_centered, focus_ring, glyph, layout_line, outcome_result,
-    paint_overlay, perform_focus,
+    paint_overlay, perform_focus, text_on_fill,
 };
 
 /// Rows the popup shows before it scrolls.
@@ -309,6 +309,33 @@ impl ComboBox {
         }
     }
 
+    /// Carries out `action` on the popup row whose access node has id `item`: selecting it closes
+    /// the popup. Returns whether the popup is open, has the row and the row supports the action.
+    pub fn perform_item(
+        &mut self,
+        cx: &mut EventCx,
+        item: WidgetId,
+        action: &AccessAction,
+    ) -> bool {
+        let Some(list) = self.popup.as_mut() else {
+            return false;
+        };
+        let Some(index) = list.index_of(item) else {
+            return false;
+        };
+        match action {
+            AccessAction::Select | AccessAction::Invoke => {
+                self.commit(cx, index);
+                true
+            }
+            AccessAction::ScrollIntoView => {
+                let id = list.id();
+                list.perform_item(&mut cx.for_widget(id), item, action)
+            }
+            _ => false,
+        }
+    }
+
     fn text_input(&mut self, cx: &mut EventCx, text: &str) -> EventResult {
         if !self.type_ahead.push(cx, text) {
             return EventResult::ignored();
@@ -463,20 +490,25 @@ impl ComboBox {
                 tokens.hairline,
                 1.0,
             );
-            let color = if self.enabled {
-                tokens.text
-            } else {
+            let color = if !self.enabled {
                 tokens.text_disabled
+            } else if self.interaction.pressed() || self.interaction.hover_amount() > 0.5 {
+                text_on_fill(cx.theme, tokens.text)
+            } else {
+                tokens.text
             };
             if let Some(text) = self.selected_text() {
                 let layout = layout_line(cx.text, cx.theme, text, FONT_SIZE);
-                draw_left_centered(
-                    canvas,
-                    layout.as_ref(),
-                    self.bounds.x + CONTROL_PADDING,
-                    self.bounds,
-                    color,
-                );
+                let x = self.bounds.x + CONTROL_PADDING;
+                let end = self.bounds.right() - 2.0 * CONTROL_PADDING - CHEVRON_SIZE;
+                canvas.push_clip_rect(Rect::new(
+                    x,
+                    self.bounds.y,
+                    (end - x).max(0.0),
+                    self.bounds.height,
+                ));
+                draw_left_centered(canvas, layout.as_ref(), x, self.bounds, color);
+                canvas.pop_clip();
             }
             canvas.draw_icon(
                 glyph::CHEVRON_DOWN,
@@ -511,7 +543,7 @@ mod tests {
     use super::*;
     use crate::canvas::DrawOp;
     use crate::input::Modifiers;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     fn fruit() -> Vec<String> {
         ["Apple", "Avocado", "Banana", "Blueberry", "Cherry"]
@@ -995,6 +1027,61 @@ mod tests {
         assert!(harness.node(&combo).state.disabled);
         assert!(!combo.is_enabled());
         assert_eq!(combo.bounds(), bounds);
+    }
+
+    #[test]
+    fn kit_combo_rows_can_be_picked_by_assistive_technology() {
+        let (mut harness, mut combo, _) = setup(Some(2));
+        harness.focus_widget(&mut combo);
+        harness.perform(&mut combo, AccessAction::Expand);
+        let tree = harness.tree(&combo);
+        let list = tree.first_child(combo.id()).expect("popup list").id;
+        let row = tree
+            .children(list)
+            .find(|row| row.name == "Cherry")
+            .expect("row")
+            .id;
+        let mut cx = harness.event_cx(row);
+        assert!(combo.perform_item(&mut cx, row, &AccessAction::ScrollIntoView));
+        assert!(!combo.perform_item(&mut cx, row, &AccessAction::Expand));
+        assert!(!combo.perform_item(&mut cx, WidgetId::allocate(), &AccessAction::Select));
+        assert!(combo.is_open());
+        assert!(combo.perform_item(&mut cx, row, &AccessAction::Select));
+        assert_eq!(combo.take_changed(), Some(4));
+        assert!(!combo.is_open());
+        assert!(!combo.perform_item(&mut cx, row, &AccessAction::Select));
+        assert_eq!(harness.focus.focused(), Some(combo.id()));
+    }
+
+    #[test]
+    fn kit_combo_clips_a_long_value_before_the_chevron() {
+        let mut harness = Harness::new();
+        let mut combo = ComboBox::new("x", vec!["a".repeat(40)], Some(0));
+        harness.arrange(&mut combo, Rect::new(10.0, 10.0, 200.0, 32.0));
+        let canvas = harness.paint(&combo);
+        // 200 minus the padding on both sides, the chevron and the padding before it.
+        let clip = Rect::new(21.0, 10.0, 200.0 - 3.0 * 11.0 - 12.0, 32.0);
+        assert!(
+            canvas
+                .ops()
+                .any(|op| matches!(op, DrawOp::PushClipRect(rect) if *rect == clip))
+        );
+    }
+
+    #[test]
+    fn kit_combo_the_hovered_box_is_readable_in_high_contrast() {
+        let (mut harness, mut combo, bounds) = setup(Some(2));
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        let text_color = |harness: &mut Harness, combo: &ComboBox| {
+            harness.paint(combo).ops().find_map(|op| match op {
+                DrawOp::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+        };
+        assert_eq!(text_color(&mut harness, &combo), Some(tokens.text));
+        harness.hover(&mut combo, bounds.center());
+        assert_eq!(text_color(&mut harness, &combo), Some(tokens.hover_text));
     }
 
     #[test]

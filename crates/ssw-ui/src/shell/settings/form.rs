@@ -3,10 +3,10 @@
 //!
 //! A [`Form`] is laid out in *content coordinates*: the owner passes the rectangle the form
 //! starts at and receives the height it needs, then paints and routes events with the same
-//! coordinates (a scrolling owner translates by its offset, as `ScrollView` does). Row heights
-//! depend only on the static texts, never on a validation error: a text row always reserves the
-//! line under its control where the error appears, so showing or clearing an error never moves
-//! anything.
+//! coordinates (a scrolling owner translates by its offset, as `ScrollView` does). A text row
+//! always reserves the line under its control where a validation error appears, so showing or
+//! clearing an error moves nothing. Only an error too long for the control column wraps and makes
+//! its row taller.
 
 use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::canvas::{Canvas, Dash};
@@ -46,6 +46,8 @@ const ERROR_LINE: f32 = 16.0;
 const ACCESSORY_GAP: f32 = 8.0;
 /// Width reserved for the value shown beside a slider.
 const SLIDER_LABEL_WIDTH: f32 = 56.0;
+/// Space kept below an open drop-down that reaches past the last row.
+const POPUP_MARGIN: f32 = 8.0;
 
 /// The control of a row. The combo box is boxed: it carries its popup list and would make every
 /// other row as large as itself.
@@ -92,6 +94,19 @@ impl Input {
             Input::Button(control) => control.set_enabled(enabled),
         }
     }
+
+    fn with_id(self, id: WidgetId) -> Self {
+        match self {
+            Input::Toggle(control) => Input::Toggle(control.with_id(id)),
+            Input::Choice(control) => Input::Choice(Box::new(control.with_id(id))),
+            Input::Text(control) => Input::Text(control.with_id(id)),
+            Input::Slider { slider, labels } => Input::Slider {
+                slider: slider.with_id(id),
+                labels,
+            },
+            Input::Button(control) => Input::Button(control.with_id(id)),
+        }
+    }
 }
 
 /// What the user did to a row's control.
@@ -123,6 +138,8 @@ pub(crate) struct Row<K> {
     // Geometry in content coordinates, set by `Form::layout`.
     rect: Rect,
     control_rect: Rect,
+    /// Where the validation message goes: under the control, as wide as the control column.
+    error_rect: Rect,
     label_origin: Point,
     hint_origin: Point,
     label_width: f32,
@@ -141,6 +158,7 @@ impl<K> Row<K> {
             error_id: WidgetId::allocate(),
             rect: Rect::ZERO,
             control_rect: Rect::ZERO,
+            error_rect: Rect::ZERO,
             label_origin: Point::ZERO,
             hint_origin: Point::ZERO,
             label_width: 0.0,
@@ -163,30 +181,44 @@ impl<K> Row<K> {
     }
 }
 
-/// The horizontal split of a form `width` wide: the width inside the padding, the control
-/// column and the label column.
-fn columns(width: f32) -> (f32, f32, f32) {
-    let inner_width = (width - 2.0 * PAD).max(0.0);
-    let column_width = CONTROL_WIDTH.min(inner_width / 2.0);
-    let label_width = (inner_width - column_width - COLUMN_GAP).max(0.0);
-    (inner_width, column_width, label_width)
+/// The horizontal split of a form.
+#[derive(Debug, Clone, Copy)]
+struct Columns {
+    /// The width inside the padding.
+    inner: f32,
+    control: f32,
+    label: f32,
 }
 
-/// How tall a row is and how its texts stack. Depends only on the static texts, never on a
-/// validation message.
+impl Columns {
+    /// The columns of a form `width` wide.
+    fn of(width: f32) -> Self {
+        let inner = (width - 2.0 * PAD).max(0.0);
+        let control = CONTROL_WIDTH.min(inner / 2.0);
+        Self {
+            inner,
+            control,
+            label: (inner - control - COLUMN_GAP).max(0.0),
+        }
+    }
+}
+
+/// How tall a row is and how its texts stack.
 #[derive(Debug, Clone, Copy)]
 struct RowMetrics {
     height: f32,
     text_height: f32,
     label_height: f32,
+    /// Height of the validation message, or of the line reserved for it.
+    error_height: f32,
     /// Width the label and hint wrap at.
     text_width: f32,
 }
 
 impl RowMetrics {
-    fn of<K>(cx: &LayoutCx, row: &Row<K>, inner_width: f32, label_width: f32) -> Self {
+    fn of<K>(cx: &LayoutCx, row: &Row<K>, columns: Columns) -> Self {
         let toggle = row.is_toggle();
-        let text_width = if toggle { inner_width } else { label_width };
+        let text_width = if toggle { columns.inner } else { columns.label };
         let label_height = if toggle {
             CONTROL_HEIGHT
         } else {
@@ -196,8 +228,13 @@ impl RowMetrics {
             text_size(cx, hint, HINT_SIZE, text_width).height
         });
         let text_height = label_height + hint_height;
+        let error_height = row.error.as_ref().map_or(ERROR_LINE, |error| {
+            text_size(cx, error, ERROR_SIZE, columns.control)
+                .height
+                .max(ERROR_LINE)
+        });
         let control_block = if row.can_error() {
-            CONTROL_HEIGHT + ERROR_GAP + ERROR_LINE
+            CONTROL_HEIGHT + ERROR_GAP + error_height
         } else {
             CONTROL_HEIGHT
         };
@@ -205,6 +242,7 @@ impl RowMetrics {
             height: (2.0 * ROW_PAD + text_height.max(control_block)).max(ROW_MIN_HEIGHT),
             text_height,
             label_height,
+            error_height,
             text_width,
         }
     }
@@ -217,7 +255,8 @@ pub(crate) struct Form<K> {
     changes: Vec<(K, Change)>,
 }
 
-fn text_size(cx: &LayoutCx, text: &str, size: f32, width: f32) -> Size {
+/// The size of `text` in the UI font of `size` DIPs, wrapped at `width`.
+pub(crate) fn text_size(cx: &LayoutCx, text: &str, size: f32, width: f32) -> Size {
     cx.text
         .layout(text, &ui_style(cx.theme, size), &[], &[], width)
         .size()
@@ -246,11 +285,35 @@ impl<K: Copy + PartialEq> Form<K> {
         }
     }
 
+    /// Gives the controls the ids they have in `old`, the same form before it was rebuilt: the
+    /// keyboard and assistive technology stay on the control they are on.
+    pub(crate) fn keep_ids(mut self, old: &Self) -> Self {
+        self.rows = self
+            .rows
+            .into_iter()
+            .zip(&old.rows)
+            .map(|(mut row, old)| {
+                row.input = row.input.with_id(old.input.control().id());
+                row.accessory = row
+                    .accessory
+                    .zip(old.accessory.as_ref())
+                    .map(|(button, old)| button.with_id(old.id()));
+                row
+            })
+            .collect();
+        self
+    }
+
     /// Arranges every row below `bounds.origin()` over `bounds.width` and returns the height
-    /// the form needs.
+    /// the form needs, an open drop-down included.
     pub(crate) fn layout(&mut self, cx: &mut LayoutCx, bounds: Rect) -> f32 {
         let inner_x = bounds.x + PAD;
-        let (inner_width, column_width, label_width) = columns(bounds.width);
+        let columns = Columns::of(bounds.width);
+        let Columns {
+            inner: inner_width,
+            control: column_width,
+            ..
+        } = columns;
         let column_x = inner_x + inner_width - column_width;
         let mut y = bounds.y;
         let mut total = 0.0;
@@ -261,8 +324,9 @@ impl<K: Copy + PartialEq> Form<K> {
                 height,
                 text_height,
                 label_height,
+                error_height,
                 text_width,
-            } = RowMetrics::of(cx, row, inner_width, label_width);
+            } = RowMetrics::of(cx, row, columns);
             let text_top = y + (height - text_height) / 2.0;
             row.label_origin = Point::new(inner_x, text_top);
             row.hint_origin = Point::new(inner_x, text_top + label_height);
@@ -306,33 +370,39 @@ impl<K: Copy + PartialEq> Form<K> {
                     .control_mut()
                     .arrange(&mut cx.for_widget(id), rect);
                 row.control_rect = rect;
+                row.error_rect = Rect::new(
+                    column_x,
+                    rect.bottom() + ERROR_GAP,
+                    column_width,
+                    error_height,
+                );
             }
             row.rect = Rect::new(bounds.x, y, bounds.width, height);
             y += height;
             total += height;
         }
-        total + PAD
+        let popup = self
+            .open_popup()
+            .map_or(0.0, |popup| popup.bottom() - bounds.y + POPUP_MARGIN);
+        (total + PAD).max(popup)
     }
 
-    /// The height [`layout`](Self::layout) returns for a form `width` wide, without arranging
-    /// anything.
+    /// The height [`layout`](Self::layout) returns for a form `width` wide with its drop-downs
+    /// closed, without arranging anything.
     pub(crate) fn height(&self, cx: &LayoutCx, width: f32) -> f32 {
-        let (inner_width, _, label_width) = columns(width);
+        let columns = Columns::of(width);
         self.rows
             .iter()
-            .map(|row| RowMetrics::of(cx, row, inner_width, label_width).height)
+            .map(|row| RowMetrics::of(cx, row, columns).height)
             .sum::<f32>()
             + PAD
     }
 
-    /// True when `id` is the id of a row's control or of its Browse button.
-    pub(crate) fn owns(&self, id: WidgetId) -> bool {
-        self.rows.iter().any(|row| {
-            row.input.control().id() == id
-                || row
-                    .accessory
-                    .as_ref()
-                    .is_some_and(|button| button.id() == id)
+    /// The ids of the controls and Browse buttons, in tab order.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = WidgetId> {
+        self.rows.iter().flat_map(|row| {
+            let accessory = row.accessory.as_ref().map(|button| button.id());
+            std::iter::once(row.input.control().id()).chain(accessory)
         })
     }
 
@@ -382,10 +452,12 @@ impl<K: Copy + PartialEq> Form<K> {
                     &ui_style(cx.theme, ERROR_SIZE),
                     &[],
                     &[],
-                    f32::INFINITY,
+                    row.error_rect.width,
                 );
-                let x = (row.control_rect.right() - layout.size().width).max(row.rect.x + PAD);
-                let origin = Point::new(x, row.control_rect.bottom() + ERROR_GAP);
+                let origin = Point::new(
+                    row.error_rect.right() - layout.size().width,
+                    row.error_rect.y,
+                );
                 canvas.draw_text_layout(layout.as_ref(), origin, tokens.error);
             }
             if let Input::Slider { slider, labels } = &row.input {
@@ -596,13 +668,7 @@ impl<K: Copy + PartialEq> Form<K> {
                 ids.push(id);
             }
             if let Some(error) = &row.error {
-                let bounds = Rect::new(
-                    row.control_rect.x,
-                    row.control_rect.bottom() + ERROR_GAP,
-                    row.control_rect.width,
-                    ERROR_LINE,
-                )
-                .translate(-offset.x, -offset.y);
+                let bounds = row.error_rect.translate(-offset.x, -offset.y);
                 let mut node = AccessNode::new(row.error_id, Role::Text, error.clone(), bounds);
                 node.state.offscreen = !bounds.intersects(viewport);
                 out.insert(node);
@@ -612,11 +678,18 @@ impl<K: Copy + PartialEq> Form<K> {
         ids
     }
 
-    /// Carries out `a` on the control with id `cx.id` and collects the resulting changes.
+    /// Carries out `a` on the control, or the row of an open drop-down, with id `cx.id` and
+    /// collects the resulting changes.
     pub(crate) fn perform(&mut self, cx: &mut EventCx, a: &AccessAction) -> bool {
         let target = cx.id;
         let mut handled = false;
         for row in &mut self.rows {
+            if let Input::Choice(combo) = &mut row.input
+                && combo.perform_item(&mut cx.for_widget(target), target, a)
+            {
+                handled = true;
+                break;
+            }
             let control: Option<&mut dyn Control> = if row.input.control().id() == target {
                 Some(row.input.control_mut())
             } else {
@@ -728,7 +801,8 @@ impl FormScroll {
                 if bar.handled {
                     return bar;
                 }
-                let captured = cx.capture.owner().is_some_and(|owner| form.owns(owner));
+                let owner = cx.capture.owner();
+                let captured = owner.is_some() && form.ids().any(|id| owner == Some(id));
                 let inside = self.viewport.contains(pointer.position);
                 let leaving = pointer.kind == PointerEventKind::Leave;
                 if !(inside || captured || leaving || form.open_popup().is_some()) {
@@ -786,7 +860,11 @@ impl FormScroll {
         for rect in focus_row.into_iter().chain(popup.filter(|_| reveal_popup)) {
             let top = rect.top() - self.viewport.y;
             let bottom = rect.bottom() - self.viewport.y;
-            if self.bar.model_mut().ensure_visible(top, bottom) {
+            let model = self.bar.model_mut();
+            // A drop-down that just opened can reach past the content of the last layout.
+            let content = model.content().max(bottom + POPUP_MARGIN);
+            model.set_extent(self.viewport.height, content);
+            if model.ensure_visible(top, bottom) {
                 cx.invalidate(self.viewport);
             }
         }
@@ -1036,7 +1114,7 @@ mod tests {
         )])
     }
 
-    fn drawn_texts(harness: &Harness, form: &Form<u8>) -> Vec<String> {
+    fn painted(harness: &Harness, form: &Form<u8>) -> RecordingCanvas {
         let cx = PaintCx::new(
             WidgetId::allocate(),
             &harness.theme,
@@ -1048,6 +1126,11 @@ mod tests {
         );
         let mut canvas = RecordingCanvas::new();
         form.paint(&cx, &mut canvas);
+        canvas
+    }
+
+    fn drawn_texts(harness: &Harness, form: &Form<u8>) -> Vec<String> {
+        let canvas = painted(harness, form);
         canvas.texts().into_iter().map(str::to_owned).collect()
     }
 
@@ -1174,6 +1257,35 @@ mod tests {
         let mut canvas = RecordingCanvas::new();
         form.paint(&cx, &mut canvas);
         assert_eq!(canvas.ops().count(), 0, "no row is in the damaged area");
+    }
+
+    #[test]
+    fn a_message_too_long_for_the_control_column_wraps_and_makes_its_row_taller() {
+        let mut harness = Harness::new();
+        let mut form = every_input_form();
+        laid_out(&mut harness, &mut form);
+        let valid = form.rows[2].rect;
+        form.set_error(3, Some("Too short".to_owned()));
+        laid_out(&mut harness, &mut form);
+        assert_eq!(form.rows[2].rect, valid, "one line is always reserved");
+
+        let message = "A message that is far too long for one line";
+        form.set_error(3, Some(message.to_owned()));
+        laid_out(&mut harness, &mut form);
+        let row = &form.rows[2];
+        assert!(row.rect.height > valid.height);
+        assert!(row.rect.contains_rect(row.error_rect));
+        let canvas = painted(&harness, &form);
+        let drawn = canvas
+            .ops()
+            .find_map(|op| match op {
+                DrawOp::Text {
+                    text, origin, size, ..
+                } if text == message => Some(Rect::from_origin_size(*origin, *size)),
+                _ => None,
+            })
+            .expect("the message is drawn");
+        assert!(row.error_rect.contains_rect(drawn), "{drawn:?}");
     }
 
     fn scrolling_form() -> (Harness, Form<u8>, FormScroll) {

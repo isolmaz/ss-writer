@@ -24,7 +24,7 @@ use ssw_win::taskbar::SystemTaskbars;
 use ssw_win::window::{OsVersion, WM_WAKE, send_message};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_PAINT,
+    IsWindowVisible, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_KEYDOWN, WM_KEYUP, WM_PAINT,
 };
 
 use super::*;
@@ -600,6 +600,34 @@ fn assistive_technology_acts_through_the_queue_and_the_changed_tree_is_published
             Some(toggle.state.toggle)
         );
         assert!(native.sync().is_empty());
+    });
+}
+
+#[test]
+fn a_button_acts_when_the_window_gets_the_release_of_space() {
+    with_rig(|rig| {
+        let cell = open_cell(rig);
+        let native = hidden_window(rig, &cell);
+        {
+            let mut view = cell.view.borrow_mut();
+            view.window_mut().select_section(SettingsSection::Advanced);
+            let _ = view.event(&Event::AnimationFrame(Duration::ZERO), &rig.env.text);
+            let tree = view.access_tree(&rig.env.text);
+            let button = tree
+                .nodes()
+                .iter()
+                .find(|node| node.role == Role::Button && node.name == "Open logs folder")
+                .expect("the button of the Advanced page");
+            let _ = view.perform_access(button.id, &AccessAction::Focus, &rig.env.text);
+        }
+        let space = usize::from(vk::SPACE);
+        let _ = send_message(native.hwnd(), WM_KEYDOWN, space, 0);
+        assert_eq!(rig.controller.take_request(), None, "the key is still down");
+        let _ = send_message(native.hwnd(), WM_KEYUP, space, 0);
+        assert_eq!(
+            rig.controller.take_request(),
+            Some(Request::Settings(SettingsEvent::OpenLogsFolder))
+        );
     });
 }
 

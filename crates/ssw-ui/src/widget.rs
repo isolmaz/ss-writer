@@ -150,6 +150,8 @@ pub struct FocusManager {
     focused: Option<WidgetId>,
     order: Vec<WidgetId>,
     building: Vec<WidgetId>,
+    /// The tab stops that are text boxes.
+    text_boxes: Vec<WidgetId>,
     changes: Vec<FocusChange>,
 }
 
@@ -181,9 +183,22 @@ impl FocusManager {
         self.order.contains(&id)
     }
 
+    /// Whether a text box has the focus.
+    #[must_use]
+    pub fn in_text_box(&self) -> bool {
+        self.focused.is_some_and(|id| self.text_boxes.contains(&id))
+    }
+
     /// Starts collecting a new tab order.
     pub fn begin_tab_order(&mut self) {
         self.building.clear();
+        self.text_boxes.clear();
+    }
+
+    /// [`add_tab_stop`](Self::add_tab_stop) for a text box.
+    pub fn add_text_box(&mut self, id: WidgetId) {
+        self.add_tab_stop(id);
+        self.text_boxes.push(id);
     }
 
     /// Appends `id` to the order being collected; repeated ids keep their first position.
@@ -383,7 +398,7 @@ pub enum TimerRequest {
 }
 
 impl TimerRequest {
-    fn id(&self) -> TimerId {
+    pub(crate) fn id(&self) -> TimerId {
         match *self {
             TimerRequest::Set { id, .. } | TimerRequest::Kill(id) => id,
         }
@@ -538,6 +553,11 @@ impl<'a> LayoutCx<'a> {
     /// Registers this widget as the next tab stop.
     pub fn add_tab_stop(&mut self) {
         self.focus.add_tab_stop(self.id);
+    }
+
+    /// Registers this widget, a text box, as the next tab stop.
+    pub fn add_text_box(&mut self) {
+        self.focus.add_text_box(self.id);
     }
 
     pub fn invalidate(&mut self, rect: Rect) {

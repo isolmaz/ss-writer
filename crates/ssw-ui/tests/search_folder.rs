@@ -502,6 +502,157 @@ fn clicking_the_empty_part_of_the_list_only_moves_focus_to_it() {
     assert!(panel.take_events().is_empty());
 }
 
+/// Shows one file with `matches`.
+fn show_lines(host: &mut Host, panel: &mut FolderSearchPanel, matches: Vec<FolderSearchLine>) {
+    let file = FolderSearchFile {
+        path: "long.md".to_owned(),
+        matches,
+    };
+    panel.set_results(vec![file], FolderSearchSummary::default());
+    host.layout(panel, BOUNDS);
+}
+
+#[test]
+fn a_match_far_into_a_long_line_is_shown_with_the_text_just_before_it() {
+    let (mut host, mut panel) = setup();
+    let words = format!("{}needle after", "word ".repeat(30));
+    let accents = format!("  {}needle", "é".repeat(50));
+    show_lines(
+        &mut host,
+        &mut panel,
+        vec![
+            line(1, &words, &[150..156]),
+            line(2, &accents, &[102..108]),
+            line(3, "  twenty chars before needle", &[22..28]),
+        ],
+    );
+    let rows = panel.list().rows();
+    assert_eq!(rows[1].label, "…word word word word needle after");
+    assert_eq!(rows[2].label, format!("…{}needle", "é".repeat(20)));
+    assert_eq!(rows[3].label, "twenty chars before needle");
+    for row in &rows[1..] {
+        assert_eq!(covered(&row.label, &row.highlights), "needle");
+    }
+    // Assistive technology gets the whole preview, and the match opens at its place in the line.
+    let name = rows[1].name.as_deref().expect("a name");
+    assert_eq!(name, format!("long.md, line 1: {words}"));
+    assert!(panel.activate_row(1));
+    assert_eq!(
+        panel.take_events(),
+        vec![FolderSearchEvent::Open(FolderSearchHit {
+            path: "long.md".to_owned(),
+            line: 1,
+            range: 150..156,
+        })]
+    );
+}
+
+#[test]
+fn a_match_beyond_the_preview_opens_at_its_place_in_the_line() {
+    let (mut host, mut panel) = setup();
+    let beyond = FolderSearchLine {
+        line: 4,
+        column: 9_000,
+        ranges: Vec::new(),
+        preview: "x".repeat(400),
+    };
+    show_lines(&mut host, &mut panel, vec![beyond]);
+    assert!(panel.list().rows()[1].highlights.is_empty());
+    assert!(panel.activate_row(1));
+    assert_eq!(
+        panel.take_events(),
+        vec![FolderSearchEvent::Open(FolderSearchHit {
+            path: "long.md".to_owned(),
+            line: 4,
+            range: 9_000..9_000,
+        })]
+    );
+}
+
+#[test]
+fn an_invalid_expression_cancels_the_search_that_is_running() {
+    let (_host, mut panel) = setup();
+    panel.set_query("a");
+    assert!(panel.submit());
+    panel.take_events();
+    panel.set_options(false, false, true);
+    panel.set_query("(");
+    assert!(!panel.submit());
+    assert!(panel.is_invalid());
+    assert_eq!(panel.take_events(), vec![FolderSearchEvent::Cleared]);
+    // Nothing is running any more.
+    assert!(!panel.submit());
+    assert!(panel.take_events().is_empty());
+}
+
+#[test]
+fn tab_walks_through_the_box_the_options_and_the_results() {
+    let (mut host, mut panel) = setup();
+    show_results(&mut host, &mut panel);
+    let tree = host.tree(&panel);
+    let option = |name: &str| node_named(&tree, name).id;
+    let stops = [
+        panel.input().id(),
+        option("Match case"),
+        option("Whole word"),
+        option("Regular expression"),
+        panel.list().id(),
+    ];
+    for stop in stops.iter().skip(1).chain(&stops[..1]) {
+        assert!(host.key(&mut panel, vk::TAB).handled);
+        assert!(host.focus.is_focused(*stop));
+    }
+    for stop in stops.iter().rev() {
+        assert!(host.key_with(&mut panel, vk::TAB, Modifiers::SHIFT).handled);
+        assert!(host.focus.is_focused(*stop));
+    }
+    // The key is for others while the keyboard is elsewhere, and with Ctrl.
+    let switch = host.key_with(&mut panel, vk::TAB, Modifiers::CTRL);
+    assert!(!switch.handled);
+    host.focus.blur();
+    assert!(!host.key(&mut panel, vk::TAB).handled);
+}
+
+#[test]
+fn assistive_technology_moves_the_keyboard_to_the_results_and_their_rows() {
+    let (mut host, mut panel) = setup();
+    show_results(&mut host, &mut panel);
+    let list = panel.list().id();
+    let mut cx = host.cx(panel.id());
+    assert!(panel.perform_child(&mut cx, list, &AccessAction::Focus));
+    assert!(host.focus.is_focused(list));
+    host.focus_on(panel.input().id());
+    let row = node_named(&host.tree(&panel), "docs/b.md, line 1: hello").clone();
+    assert!(row.state.focusable && !row.state.focused);
+    let mut cx = host.cx(panel.id());
+    assert!(panel.perform_child(&mut cx, row.id, &AccessAction::Focus));
+    assert!(host.focus.is_focused(list));
+    let tree = host.tree(&panel);
+    let row = tree.node(row.id).expect("the row");
+    assert!(row.state.focused && row.state.selected);
+}
+
+#[test]
+fn a_status_wider_than_the_sidebar_wraps_above_the_results() {
+    const NARROW: Rect = Rect::new(0.0, 0.0, 180.0, 500.0);
+    let (mut host, mut panel) = setup();
+    panel.set_results(sample(), FolderSearchSummary { truncated: true });
+    host.layout(&mut panel, NARROW);
+    let status = panel.status_text();
+    let canvas = host.paint(&panel);
+    let drawn = canvas
+        .ops()
+        .find_map(|op| match op {
+            DrawOp::Text {
+                text, origin, size, ..
+            } if *text == status => Some(Rect::from_origin_size(*origin, *size)),
+            _ => None,
+        })
+        .expect("the status is drawn");
+    assert!(NARROW.contains_rect(drawn), "{drawn:?}");
+    assert!(drawn.bottom() <= panel.list().bounds().y);
+}
+
 #[test]
 fn the_panel_itself_takes_no_accessibility_actions() {
     let (mut host, mut panel) = setup();

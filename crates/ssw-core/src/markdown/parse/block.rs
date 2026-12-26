@@ -10,6 +10,11 @@ use crate::text::TextRange;
 use super::scan;
 use super::source::Source;
 
+/// Deepest container (quote, list, list item, footnote) that can still hold a new container.
+/// Deeper markers are paragraph text: every pass over the tree is recursive, so unlimited nesting
+/// lets one line of `>` overflow the stack.
+const MAX_CONTAINER_DEPTH: usize = 100;
+
 #[derive(Clone, Debug)]
 pub(super) struct ListData {
     pub ordered: bool,
@@ -64,6 +69,8 @@ pub(super) struct Node {
     pub kind: NodeKind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// Number of ancestors (0 for the document).
+    pub depth: usize,
     pub open: bool,
     pub start: usize,
     pub line: usize,
@@ -82,6 +89,7 @@ impl Node {
             kind,
             parent,
             children: Vec::new(),
+            depth: 0,
             open: true,
             start,
             line,
@@ -133,8 +141,8 @@ pub(super) struct BlockParser<'a> {
     defs: Definitions,
 }
 
-/// Runs the block pass over `src`.
-pub(super) fn parse_blocks(src: &str) -> BlockTree {
+/// Runs the block pass over `src`; the definitions it finds are added behind those in `defs`.
+pub(super) fn parse_blocks(src: &str, defs: Definitions) -> BlockTree {
     let mut p = BlockParser {
         src,
         bytes: src.as_bytes(),
@@ -153,7 +161,7 @@ pub(super) fn parse_blocks(src: &str) -> BlockTree {
         blank: false,
         partially_consumed_tab: false,
         skip_line: false,
-        defs: Definitions::new(),
+        defs,
     };
     p.run();
     p.collect_footnotes();
@@ -331,7 +339,8 @@ impl<'a> BlockParser<'a> {
             self.finalize(self.tip);
         }
         let id = self.nodes.len();
-        let node = Node::new(kind, Some(self.tip), start, self.line_no);
+        let mut node = Node::new(kind, Some(self.tip), start, self.line_no);
+        node.depth = self.nodes[self.tip].depth + 1;
         self.nodes.push(node);
         self.nodes[self.tip].children.push(id);
         self.tip = id;
@@ -609,8 +618,10 @@ impl<'a> BlockParser<'a> {
         let in_paragraph = matches!(self.kind(container), NodeKind::Paragraph);
         let lazy_paragraph =
             !self.all_closed && !self.blank && matches!(self.kind(self.tip), NodeKind::Paragraph);
+        let in_list = matches!(self.kind(container), NodeKind::List(_));
+        let may_nest = self.nodes[container].depth < MAX_CONTAINER_DEPTH;
         if !self.indented() {
-            if self.start_block_quote() {
+            if may_nest && self.start_block_quote() {
                 return Start::Container;
             }
             if self.start_atx_heading() {
@@ -628,15 +639,14 @@ impl<'a> BlockParser<'a> {
             if self.start_thematic_break() {
                 return Start::Leaf;
             }
-            if !in_paragraph && self.start_footnote() {
+            if !in_paragraph && may_nest && self.start_footnote() {
                 return Start::Container;
             }
             if self.start_math() {
                 return Start::Leaf;
             }
         }
-        if (!self.indented() || matches!(self.kind(container), NodeKind::List(_)))
-            && self.start_list_item(container)
+        if (!self.indented() || in_list) && (may_nest || in_list) && self.start_list_item(container)
         {
             return Start::Container;
         }
@@ -828,7 +838,7 @@ impl<'a> BlockParser<'a> {
         if lower.starts_with(b"<!") && lower.get(2).is_some_and(u8::is_ascii_alphabetic) {
             return Some(4);
         }
-        if lower.starts_with(b"<![cdata[") {
+        if s.starts_with(b"<![CDATA[") {
             return Some(5);
         }
         let name_start = if lower.starts_with(b"</") { 2 } else { 1 };
@@ -1232,6 +1242,8 @@ impl<'a> BlockParser<'a> {
         if !defs.is_empty() {
             let consumed_lines = source.line_starts.partition_point(|&s| s < pos);
             let parent = self.nodes[id].parent.unwrap_or(0);
+            // A paragraph is the last child of its parent until it is finalized.
+            self.nodes[parent].children.pop();
             for (range, markers, def) in defs {
                 let start = range.start;
                 self.defs.define_link(LinkDefinition {
@@ -1246,19 +1258,14 @@ impl<'a> BlockParser<'a> {
                 node.lines.push(VerbatimLine { range, pad: 0 });
                 let def_id = self.nodes.len();
                 self.nodes.push(node);
-                let at = self.nodes[parent]
-                    .children
-                    .iter()
-                    .position(|&c| c == id)
-                    .unwrap_or(0);
-                self.nodes[parent].children.insert(at, def_id);
+                self.nodes[parent].children.push(def_id);
             }
             self.nodes[id].lines.drain(..consumed_lines);
             if self.nodes[id].lines.is_empty() {
-                self.nodes[parent].children.retain(|&c| c != id);
                 self.nodes[id].removed = true;
                 return;
             }
+            self.nodes[parent].children.push(id);
         }
         // A paragraph is only ever finalized with a line: it starts with one, a table takes at
         // most the lines before its delimiter row and leaves one, and the block above returns
@@ -1405,7 +1412,7 @@ const BLOCK_TAGS: &[&str] = &[
 
 // -------------------------------------------------------------------- tables
 
-/// One row of a table split at unescaped pipes.
+/// One row of a table split at the pipes without a backslash directly before them.
 pub(super) struct SplitRow {
     /// Unescaped pipe ranges.
     pub pipes: Vec<TextRange>,
@@ -1413,23 +1420,15 @@ pub(super) struct SplitRow {
     pub cells: Vec<(TextRange, TextRange)>,
 }
 
-/// Splits one table row (text starting at document offset `base`).
+/// Splits one table row (text starting at document offset `base`). In GFM one backslash escapes a
+/// pipe whatever is before it: `\\|` stays inside the cell too.
 pub(super) fn split_row(text: &str, base: usize) -> SplitRow {
     let b = text.as_bytes();
     let trimmed_end = text.trim_end_matches([' ', '\t']).len();
     let lead = text.len() - text.trim_start_matches([' ', '\t']).len();
-    let mut pipes = Vec::new();
-    let mut i = lead;
-    while i < trimmed_end {
-        match b[i] {
-            b'\\' if i + 1 < trimmed_end => i += 2,
-            b'|' => {
-                pipes.push(i);
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
+    let pipes: Vec<usize> = (lead..trimmed_end)
+        .filter(|&i| b[i] == b'|' && !b[..i].ends_with(b"\\"))
+        .collect();
     let mut cells = Vec::new();
     let mut cell_start = lead;
     let mut bounds: Vec<(usize, usize)> = Vec::new();
@@ -1473,7 +1472,8 @@ fn parse_delimiter_row(text: &str) -> Option<Vec<Alignment>> {
         let c = &text[content.start..content.end];
         let left = c.starts_with(':');
         let right = c.ends_with(':') && c.len() > 1;
-        let dashes = c.trim_start_matches(':').trim_end_matches(':');
+        let dashes = c.strip_prefix(':').unwrap_or(c);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
         if dashes.is_empty() || !dashes.bytes().all(|d| d == b'-') {
             return None;
         }

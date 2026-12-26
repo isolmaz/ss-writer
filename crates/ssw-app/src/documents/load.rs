@@ -164,6 +164,10 @@ pub enum LoadError {
     /// A file of no known text type whose content looks binary.
     #[error("{} is not a text file", .0.display())]
     NotText(PathBuf),
+    /// The drive or network share of the file is not there (unplugged, disconnected): the file
+    /// was not found, but nothing says that it was deleted.
+    #[error("the drive or share of {} is not available", .0.display())]
+    Unreachable(PathBuf),
 }
 
 /// Names tried, in order, for the text file of a `.textbundle` folder.
@@ -290,7 +294,9 @@ fn bundle_text_file(fs: &dyn FileSystem, dir: &Path) -> Result<String, FsError> 
 ///
 /// # Errors
 /// [`LoadError`] when the file cannot be read, is refused by an importer, is a broken
-/// bundle, or is a binary file of no known text type ([`LoadError::NotText`]).
+/// bundle, or is a binary file of no known text type ([`LoadError::NotText`]). A file that does
+/// not exist is [`FsError::NotFound`] only when its drive or share is there, else
+/// [`LoadError::Unreachable`].
 pub fn load_file(fs: &dyn FileSystem, path: &Path, tld: Option<&str>) -> Result<Loaded, LoadError> {
     load_file_as(fs, path, tld, None)
 }
@@ -307,14 +313,43 @@ pub fn load_file_as(
     tld: Option<&str>,
     forced: Option<TextEncoding>,
 ) -> Result<Loaded, LoadError> {
+    read_and_decode(fs, path, tld, forced).map_err(|error| match error {
+        LoadError::Fs(FsError::NotFound(missing)) if !volume_answers(fs, path) => {
+            LoadError::Unreachable(missing)
+        }
+        other => other,
+    })
+}
+
+/// Whether the drive or network share that holds `path` is there. Windows reports a file on an
+/// unplugged drive with the same `ERROR_PATH_NOT_FOUND` as a file in a deleted folder; only the
+/// root tells them apart. A root the user may not list is there all the same.
+fn volume_answers(fs: &dyn FileSystem, path: &Path) -> bool {
+    let root = path.ancestors().last().unwrap_or(path);
+    matches!(fs.metadata(root), Ok(_) | Err(FsError::AccessDenied(_)))
+}
+
+/// [`load_file_as`] before a missing file is told from a missing volume.
+fn read_and_decode(
+    fs: &dyn FileSystem,
+    path: &Path,
+    tld: Option<&str>,
+    forced: Option<TextEncoding>,
+) -> Result<Loaded, LoadError> {
     let meta = fs.metadata(path)?;
     let access = write_access(fs, path).unwrap_or(WriteAccess::Writable);
     let extension = extension_of(path);
     if meta.is_dir() {
-        let bundle = textbundle::read_dir(path)?;
         let text_file = bundle_text_file(fs, path)?;
+        let file = path.join(&text_file);
+        // Taken before the text is read: a change in between counts as one. Its failure is looked
+        // at last: a folder without a text is a broken bundle, not a missing file.
+        let stamp = fs
+            .metadata(&file)
+            .and_then(|meta| Ok(SaveStamp::from_read(&meta, &fs.read(&file)?)));
+        let bundle = textbundle::read_dir(path)?;
         return Ok(Loaded {
-            stamp: SaveStamp::from_read(&meta, bundle.text.as_bytes()),
+            stamp: stamp?,
             text: bundle.text,
             format: TextFormat::default(),
             source: Source::TextBundle { text_file },
@@ -394,10 +429,11 @@ pub fn load_file_as(
 }
 
 /// The path with the Win32 extended-length prefix removed (`\\?\C:\x` → `C:\x`,
-/// `\\?\UNC\server\share` → `\\server\share`), so display and watcher paths agree.
+/// `\\?\UNC\server\share` → `\\server\share`), so display and watcher paths agree. A path that
+/// is not valid Unicode stays as it is: as text it would name another file.
 #[must_use]
 pub fn strip_extended_prefix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
+    let text = path.to_str().unwrap_or_default();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
@@ -454,6 +490,7 @@ mod tests {
             LoadError::Import(error) => format!("import: {error:?}"),
             LoadError::Bundle(error) => format!("bundle: {error:?}"),
             LoadError::NotText(path) => format!("not text: {}", path.display()),
+            LoadError::Unreachable(path) => format!("unreachable: {}", path.display()),
         }
     }
 
@@ -596,6 +633,36 @@ mod tests {
         assert_eq!(
             describe(&error),
             format!("file system: {:?}", FsError::NotFound(missing))
+        );
+    }
+
+    #[test]
+    fn a_file_on_a_volume_that_is_gone_is_unreachable_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope.md");
+        let root = missing.ancestors().last().unwrap();
+        let path_not_found = FsFailure::Code(ssw_io::fs::win32::PATH_NOT_FOUND);
+        let load = |root_failure: FsFailure| {
+            let fault = FaultFs::new();
+            fault.fail_for_path(FsOp::Metadata, root, root_failure, 1);
+            describe(&load_file(&fault, &missing, None).unwrap_err())
+        };
+        let unreachable = format!("unreachable: {}", missing.display());
+        // An unplugged drive and an offline share.
+        assert_eq!(load(path_not_found), unreachable);
+        let offline = FsFailure::Code(ssw_io::fs::win32::BAD_NETPATH);
+        assert_eq!(load(offline), unreachable);
+        // A share whose root the user may not list answers: the file really is gone.
+        assert_eq!(
+            load(FsFailure::AccessDenied),
+            format!("file system: {:?}", FsError::NotFound(missing.clone()))
+        );
+        assert_eq!(
+            LoadError::Unreachable(missing.clone()).to_string(),
+            format!(
+                "the drive or share of {} is not available",
+                missing.display()
+            )
         );
     }
 
@@ -895,6 +962,13 @@ mod tests {
         assert_eq!(
             describe(&error),
             format!("file system: {:?}", FsError::AccessDenied(bundle.clone()))
+        );
+        fault.fail(FsOp::Read, FsFailure::SharingViolation, 1);
+        let error = load_file(&fault, &bundle, None).unwrap_err();
+        let text_file = bundle.join("text.markdown");
+        assert_eq!(
+            describe(&error),
+            format!("file system: {:?}", FsError::SharingViolation(text_file))
         );
         assert_eq!(load_file(&fault, &bundle, None).unwrap().text, "# B\n");
     }

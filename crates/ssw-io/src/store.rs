@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
 };
+use ssw_core::links::ordinal_upper;
 use thiserror::Error;
 
 /// Unix time in seconds.
@@ -19,10 +20,13 @@ pub type UnixSeconds = i64;
 
 /// The settings of every connection: wait up to five seconds for a lock held by another
 /// connection, write-ahead logging (readers never block the writer) with the relaxed `NORMAL`
-/// sync mode that is safe with it, and enforced foreign keys.
+/// sync mode that is safe with it, and enforced foreign keys. SQLite starts the log file over
+/// once its content is in the database, but never shortens it by itself: one big transaction
+/// would leave a file as big as the database behind for good.
 const CONNECTION_PRAGMAS: &str = "
     PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
+    PRAGMA journal_size_limit = 4194304;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
 ";
@@ -149,7 +153,67 @@ pub const MIGRATIONS: &[&str] = &[
     "
     CREATE INDEX history_snapshots_by_hash ON history_snapshots(hash);
     ",
+    // 6: other keys for paths (see `rekey`). The index is built again by the next run: files
+    // that shared a key are missing in it. Tables are dropped with those that refer to them
+    // first, which frees their pages without deleting row by row.
+    "
+    DROP TABLE IF EXISTS index_links;
+    DROP TABLE IF EXISTS index_headings;
+    DROP TABLE IF EXISTS index_files;
+    DROP TABLE IF EXISTS index_roots;
+    CREATE TABLE index_roots (
+        id INTEGER PRIMARY KEY,
+        key TEXT NOT NULL UNIQUE,
+        path TEXT NOT NULL,
+        indexed_at INTEGER NOT NULL
+    );
+    CREATE TABLE index_files (
+        id INTEGER PRIMARY KEY,
+        root_id INTEGER NOT NULL REFERENCES index_roots(id) ON DELETE CASCADE,
+        rel TEXT NOT NULL,
+        rel_key TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        markdown INTEGER NOT NULL,
+        placeholder INTEGER NOT NULL,
+        UNIQUE (root_id, rel_key)
+    );
+    CREATE TABLE index_headings (
+        file_id INTEGER NOT NULL REFERENCES index_files(id) ON DELETE CASCADE,
+        ord INTEGER NOT NULL,
+        level INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        pos INTEGER NOT NULL,
+        PRIMARY KEY (file_id, ord)
+    );
+    CREATE TABLE index_links (
+        file_id INTEGER NOT NULL REFERENCES index_files(id) ON DELETE CASCADE,
+        ord INTEGER NOT NULL,
+        wiki INTEGER NOT NULL,
+        target TEXT NOT NULL,
+        target_key TEXT NOT NULL,
+        leaf_key TEXT NOT NULL,
+        heading TEXT,
+        range_start INTEGER NOT NULL,
+        range_end INTEGER NOT NULL,
+        PRIMARY KEY (file_id, ord)
+    );
+    CREATE INDEX index_links_by_leaf ON index_links(leaf_key);
+    ",
 ];
+
+/// Position in [`MIGRATIONS`] of the one that [`rekey`] completes.
+const REKEY_MIGRATION: usize = 5;
+
+/// The tables whose `key` is the [`key_of`] of their `path`.
+const KEYED_TABLES: [&str; 3] = ["recent_items", "file_view_state", "history_snapshots"];
+
+/// Moves the values stored under a key that ends in the path key ?2 (the language of a file) to
+/// the path key ?1.
+const REKEY_VALUES: &str = "
+    UPDATE kv SET key = substr(key, 1, length(key) - length(?2)) || ?1
+    WHERE substr(key, -length(?2)) = ?2
+";
 
 /// The schema version produced by the newest migration.
 #[must_use]
@@ -383,12 +447,40 @@ fn migrate(conn: &mut Connection, version: i64) -> Result<(), StoreError> {
 }
 
 /// Run migration number `index` and record the schema version it produces, atomically.
-fn apply_migration(conn: &mut Connection, index: usize, sql: &str) -> rusqlite::Result<()> {
-    conn.transaction().and_then(|tx| {
+fn apply_migration(conn: &mut Connection, index: usize, sql: &str) -> Result<(), StoreError> {
+    conn.transaction().map_err(StoreError::from).and_then(|tx| {
         tx.execute_batch(sql)
-            .and_then(|()| tx.pragma_update(None, "user_version", index as i64 + 1))
-            .and_then(|()| tx.commit())
+            .map_err(StoreError::from)
+            .and_then(|()| match index {
+                REKEY_MIGRATION => rekey(&tx),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                tx.pragma_update(None, "user_version", index as i64 + 1)
+                    .and_then(|()| tx.commit())
+                    .map_err(StoreError::from)
+            })
     })
+}
+
+/// Give every row the key [`key_of`] computes from its path. Schemas before version 6 have the
+/// Unicode uppercase of the path as the key, which is the same for `ısı.md` and `isi.md`: the
+/// snapshots of such files share one history, and their paths tell them apart. A value of `kv`
+/// has no path of its own and follows the first path that had its key.
+fn rekey(conn: &Connection) -> Result<(), StoreError> {
+    for table in KEYED_TABLES {
+        let rows: Vec<(String, String)> =
+            query_rows(conn, &format!("SELECT DISTINCT key, path FROM {table}"), [])?;
+        let update = format!("UPDATE {table} SET key = ?1 WHERE key = ?2 AND path = ?3");
+        for (old, path) in rows {
+            let key = key_of(&path);
+            if key != old {
+                conn.execute(&update, [&key, &old, &path])
+                    .and_then(|_| conn.execute(REKEY_VALUES, [&key, &old]))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `path` with `suffix` appended to the whole file name.
@@ -433,9 +525,12 @@ pub(crate) fn path_text(path: &Path) -> Result<&str, StoreError> {
         .ok_or_else(|| StoreError::NonUnicodePath(path.to_path_buf()))
 }
 
-/// The case-insensitive lookup key of a path text (Windows paths ignore case and accept `/`).
+/// The case-insensitive lookup key of a path text (Windows paths ignore case and accept `/`):
+/// two texts have the same one exactly when Windows takes them for the same path.
 pub(crate) fn key_of(text: &str) -> String {
-    text.replace('/', "\\").to_uppercase()
+    text.chars()
+        .map(|c| if c == '/' { '\\' } else { ordinal_upper(c) })
+        .collect()
 }
 
 /// The case-insensitive lookup key of `path`.

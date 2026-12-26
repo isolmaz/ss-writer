@@ -11,7 +11,7 @@
 //! can route them to the right importer.
 
 mod fib;
-mod fields;
+pub(crate) mod fields;
 mod lists;
 pub(crate) mod md;
 mod pictures;
@@ -34,10 +34,13 @@ use fields::FieldKind;
 use lists::{Lists, Marker, Numbering};
 use md::{Align, Block, Ctx, Fmt, Inline};
 use pictures::Picture;
-use pieces::{Pieces, SKIP};
+use pieces::Pieces;
 use props::{Chp, FkpSource, Kind, Pap, Run, toggle};
 use styles::Stylesheet;
 use tables::{TableLoss, Tables};
+
+/// Fields nested deeper than this are read as plain text (Word itself stops at 20 levels).
+const MAX_FIELD_DEPTH: usize = 32;
 
 /// The Markdown column alignment of a paragraph justification (`jc`): 0 left, 1 center, 2 right;
 /// justified text and the other values have none.
@@ -61,7 +64,7 @@ pub fn import(bytes: &[u8], assets_dir: &str) -> Result<ImportResult, ImportErro
 
     let (clx_fc, clx_lcb) = fib.pair(IDX_CLX);
     let pieces = Pieces::parse(&streams.table, clx_fc, clx_lcb)?;
-    let (text, truncated) = pieces.read_text(&streams.word, fib.text_codepage())?;
+    let (text, truncated) = pieces.read_text(&streams.word)?;
     counts.corrupt += truncated as usize;
 
     let (stsh_fc, stsh_lcb) = fib.pair(IDX_STSHF);
@@ -140,6 +143,8 @@ pub fn import(bytes: &[u8], assets_dir: &str) -> Result<ImportResult, ImportErro
         res: &mut res,
         counts,
         fields: Vec::new(),
+        fields_beyond: 0,
+        pictures: HashMap::new(),
         numbering: Numbering::default(),
         tables: Tables::default(),
         table_loss: TableLoss::default(),
@@ -192,7 +197,7 @@ fn visible_paragraphs(text: &[u16], a: u32, b: u32) -> usize {
     }
     text[a..b]
         .split(|&c| c == 0x0D)
-        .filter(|p| p.iter().any(|&c| c > 0x20 && c != 0xA0 && c != SKIP))
+        .filter(|p| p.iter().any(|&c| c > 0x20 && c != 0xA0))
         .count()
 }
 
@@ -303,6 +308,10 @@ struct Conv<'a> {
     res: &'a mut ImportResult,
     counts: Counts,
     fields: Vec<FieldCtx>,
+    /// Open fields beyond [`MAX_FIELD_DEPTH`].
+    fields_beyond: usize,
+    /// Markdown of the pictures extracted so far by their location in the data stream.
+    pictures: HashMap<u32, String>,
     numbering: Numbering,
     tables: Tables,
     table_loss: TableLoss,
@@ -318,12 +327,15 @@ impl Conv<'_> {
         self.d.text.get(cp as usize).copied().unwrap_or(0x0D)
     }
 
-    /// Does the character at `cp` end a paragraph or cell? A page break ends one only when the
-    /// PAPX run ends right after it.
+    /// Does the character at `cp` end a paragraph or cell? A page break does unless the paragraph
+    /// mark follows it; when the PAPX run ends right after it, that mark is of the next paragraph.
     fn is_term(&self, cp: u32) -> bool {
         match self.ch(cp) {
             0x0D | 0x07 => true,
-            0x0C => props::find(&self.d.paps, cp).is_some_and(|r| r.cp1 == cp + 1),
+            0x0C => {
+                self.ch(cp + 1) != 0x0D
+                    || props::find(&self.d.paps, cp).is_some_and(|r| r.cp1 == cp + 1)
+            }
             _ => false,
         }
     }
@@ -411,14 +423,7 @@ impl Conv<'_> {
                 match c {
                     0x13 => {
                         flush(&mut inl, &mut pending, fmt);
-                        self.fields.push(FieldCtx {
-                            instr: Vec::new(),
-                            in_result: false,
-                            link: None,
-                            suppress: false,
-                            start: 0,
-                            serial: self.serial,
-                        });
+                        self.field_begin();
                     }
                     0x14 => {
                         flush(&mut inl, &mut pending, fmt);
@@ -428,9 +433,10 @@ impl Conv<'_> {
                         flush(&mut inl, &mut pending, fmt);
                         self.field_end(&mut inl);
                     }
-                    // inside a field instruction (any ancestor): collect, never render
+                    // inside a field instruction (any ancestor): collect, never render; the result
+                    // of a field inside an instruction is a part of that instruction
                     _ if self.fields.iter().any(|f| !f.in_result) => {
-                        let open = self.fields.iter_mut().find(|f| !f.in_result);
+                        let open = self.fields.iter_mut().rfind(|f| !f.in_result);
                         open.expect("the guard found an open instruction")
                             .instr
                             .push(c);
@@ -447,8 +453,27 @@ impl Conv<'_> {
         inl
     }
 
+    /// `0x13`: a field starts with its instruction.
+    fn field_begin(&mut self) {
+        if self.fields.len() == MAX_FIELD_DEPTH {
+            self.fields_beyond += 1;
+            return;
+        }
+        self.fields.push(FieldCtx {
+            instr: Vec::new(),
+            in_result: false,
+            link: None,
+            suppress: false,
+            start: 0,
+            serial: self.serial,
+        });
+    }
+
     /// `0x14`: the instruction is complete; classify the innermost open field.
     fn field_separator(&mut self, inline_len: usize) {
+        if self.fields_beyond > 0 {
+            return;
+        }
         let serial = self.serial;
         let Some(i) = self.fields.iter().rposition(|f| !f.in_result) else {
             return;
@@ -476,6 +501,10 @@ impl Conv<'_> {
 
     /// `0x15`: close the innermost field; a hyperlink wraps the inline nodes of its result.
     fn field_end(&mut self, inl: &mut Vec<Inline>) {
+        if self.fields_beyond > 0 {
+            self.fields_beyond -= 1;
+            return;
+        }
         let Some(f) = self.fields.pop() else { return };
         let Some(url) = f
             .link
@@ -489,6 +518,15 @@ impl Conv<'_> {
         }
     }
 
+    /// Markdown of the note reference at `cp`.
+    fn note_ref(&self, cp: u32) -> Option<String> {
+        if self.sub != Sub::Main {
+            return None;
+        }
+        let footnote = self.d.ftn_ref.get(&cp).map(|n| format!("[^{n}]"));
+        footnote.or_else(|| self.d.edn_ref.get(&cp).map(|n| format!("[^e{n}]")))
+    }
+
     /// One ordinary character (not hidden, not inside an instruction).
     fn character(
         &mut self,
@@ -498,6 +536,11 @@ impl Conv<'_> {
         inl: &mut Vec<Inline>,
         pending: &mut Vec<u16>,
     ) {
+        // The mark of a note is 0x02 when it is numbered automatically, else its own text.
+        if let Some(mark) = self.note_ref(cp) {
+            flush(inl, pending, eff.fmt);
+            inl.push(Inline::Raw(mark));
+        }
         match (c, eff.symbol) {
             (0x01, _) => {
                 flush(inl, pending, eff.fmt);
@@ -505,16 +548,6 @@ impl Conv<'_> {
                     && let Some(raw) = self.picture(eff)
                 {
                     inl.push(Inline::Raw(raw));
-                }
-            }
-            (0x02, _) => {
-                flush(inl, pending, eff.fmt);
-                if self.sub == Sub::Main {
-                    if let Some(n) = self.d.ftn_ref.get(&cp) {
-                        inl.push(Inline::Raw(format!("[^{n}]")));
-                    } else if let Some(n) = self.d.edn_ref.get(&cp) {
-                        inl.push(Inline::Raw(format!("[^e{n}]")));
-                    }
                 }
             }
             (0x08, _) => self.counts.floating += 1,
@@ -532,9 +565,9 @@ impl Conv<'_> {
                 self.counts.symbols += 1;
                 pending.push(fields::symbol_to_unicode(ch));
             }
-            // annotation / field-data marks, cell marks, paragraph marks, optional hyphen and
+            // note, annotation and field-data marks, cell marks, paragraph marks, optional hyphen and
             // every other control character carry no text
-            (c, _) if c < 0x20 || c == SKIP => {}
+            (c, _) if c < 0x20 => {}
             (0xF0B7 | 0xF0A7 | 0xF0D8 | 0xF076 | 0xF0FC, _) => {
                 self.counts.symbols += 1;
                 pending.push(fields::symbol_to_unicode(c));
@@ -564,6 +597,9 @@ impl Conv<'_> {
             return Some("*[embedded object]*".into());
         }
         let loc = e.pic_loc?;
+        if let Some(markdown) = self.pictures.get(&loc) {
+            return Some(markdown.clone());
+        }
         match pictures::extract(&self.d.data, loc) {
             Picture::Image { ext, bytes } => {
                 self.images += 1;
@@ -577,11 +613,9 @@ impl Conv<'_> {
                     relative_path: path.clone(),
                     bytes,
                 });
-                Some(format!(
-                    "![image-{}]({})",
-                    self.images,
-                    fields::clean_url(&path)
-                ))
+                let markdown = format!("![image-{}]({})", self.images, fields::clean_url(&path));
+                self.pictures.insert(loc, markdown.clone());
+                Some(markdown)
             }
             Picture::Vector => {
                 self.counts.vector_images += 1;
@@ -599,6 +633,7 @@ impl Conv<'_> {
     fn render_range(&mut self, cp0: u32, cp1: u32, sub: Sub) -> Vec<Block> {
         self.sub = sub;
         self.fields.clear();
+        self.fields_beyond = 0;
         let mut blocks = Vec::new();
         let mut start = cp0;
         while start < cp1 {
@@ -678,12 +713,12 @@ impl Conv<'_> {
                 {
                     t = inner.to_string();
                 }
-                blocks.push(Block::Heading(level.clamp(1, 6), t));
+                blocks.push(Block::Heading(level.clamp(1, 6), md::escape_heading(&t)));
             } else if let Some((level, marker)) = marker {
                 blocks.push(Block::Item {
                     level,
                     marker,
-                    text,
+                    text: md::escape_block_starts(&text),
                 });
             } else {
                 blocks.push(Block::Para(text));
@@ -716,6 +751,7 @@ impl Conv<'_> {
             Marker::Number { n, format } => {
                 // Markdown only has arabic numbering
                 self.counts.list_formats += usize::from(format != 0);
+                let n = u32::try_from(n).unwrap_or(0).min(md::MAX_NUMBER);
                 Some((lvl, format!("{n}.")))
             }
         }
@@ -797,7 +833,6 @@ mod tests {
             "range is clamped to the text"
         );
         assert_eq!(visible_paragraphs(&text, 9, 3), 0, "inverted range");
-        assert_eq!(visible_paragraphs(&[SKIP, 0x0D], 0, 2), 0);
     }
 
     #[test]
@@ -1026,6 +1061,8 @@ mod tests {
             res: &mut res,
             counts: Counts::default(),
             fields: Vec::new(),
+            fields_beyond: 0,
+            pictures: HashMap::new(),
             numbering: Numbering::default(),
             tables: Tables::default(),
             table_loss: TableLoss::default(),
@@ -1168,6 +1205,56 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_used_twice_is_extracted_once() {
+        let pic = [sprm(CFSPEC, &[1]), sprm(CPICLOCATION, &[0; 4])].concat();
+        let res = convert(
+            "\u{1}\u{1}\r",
+            vec![],
+            vec![run(0, 2, pic)],
+            Lists::default(),
+            picture_record(0xF01E, 0x6E0, &[0x89, b'P', b'N', b'G']),
+            "",
+        );
+        let image = "![image-1](image-1.png)";
+        assert_eq!(res.markdown, format!("{image}{image}"));
+        assert_eq!(res.assets.len(), 1);
+    }
+
+    #[test]
+    fn a_field_inside_an_instruction_is_a_part_of_it() {
+        let text = "\u{13} HYPERLINK \"\u{13} MERGEFIELD url \u{14}http://x.org\u{15}\" \u{14}link\u{15}\r";
+        assert_eq!(convert_plain(text, vec![]).markdown, "[link](http://x.org)");
+    }
+
+    #[test]
+    fn fields_that_never_end_stay_cheap() {
+        // every character looks at the open fields, whose number the file decides
+        let n = 200_000;
+        let text = format!("{}{}\r", "\u{13}\u{14}".repeat(n), "x".repeat(n));
+        assert_eq!(convert_plain(&text, vec![]).markdown, "x".repeat(n));
+        // the ends of the fields beyond the limit belong to them
+        let depth = MAX_FIELD_DEPTH + 2;
+        let text = format!(
+            "\u{13} TOC \u{14}{}x{}y\u{15}z\r",
+            "\u{13}".repeat(depth),
+            "\u{15}".repeat(depth)
+        );
+        assert_eq!(convert_plain(&text, vec![]).markdown, "z");
+    }
+
+    #[test]
+    fn text_of_items_and_headings_starts_no_block_of_its_own() {
+        let (t, lst, lfo) = lists::tests::tables(&[(10, false, vec![(1, 0x17); 9])], &[10]);
+        let lists = Lists::parse(&t, lst, lfo).unwrap();
+        let paps = vec![
+            run(0, 6, sprm(PILFO, &1u16.to_le_bytes())),
+            run(6, 10, sprm(0x2640, &[0])), // sprmPOutLvl
+        ];
+        let res = convert("# a\u{b}-\rC #\r", paps, vec![], lists, vec![], "");
+        assert_eq!(res.markdown, "- \\# a\\\n  \\-\n\n# C \\#");
+    }
+
+    #[test]
     fn internal_links_and_suppressed_fields_keep_or_drop_their_result() {
         let text = "\u{13} HYPERLINK \\l \"bm\" \u{14}jump\u{15}\r\
                     x\u{13} PAGEREF _Toc1 \u{14}12\u{15}y\r";
@@ -1218,7 +1305,7 @@ mod tests {
             ("a\tb\r", "a b"),
             ("a\u{5}b\r", "ab"),
             ("a\u{2}b\r", "ab"),
-            ("a\u{c}b\r", "ab\n\n<!-- pagebreak -->"),
+            ("a\u{c}b\r", "a\n\n<!-- pagebreak -->\n\nb"),
             // a break before any content, or right after another break, adds nothing
             ("\u{c}\r", ""),
             ("a\u{c}\r\u{c}\r", "a\n\n<!-- pagebreak -->"),
@@ -1259,6 +1346,15 @@ mod tests {
             edn_ref: HashMap::from([(3, 2)]),
         };
         assert_eq!(convert_story(&doc, "", Sub::Main).markdown, "a[^1]b[^e2]cd");
+        // a custom mark is ordinary text that starts at the reference
+        let custom = Doc {
+            ftn_ref: HashMap::from([(2, 1)]),
+            edn_ref: HashMap::new(),
+            ..doc
+        };
+        let converted = convert_story(&custom, "", Sub::Main);
+        assert_eq!(converted.markdown, "a[^1]bcd");
+        let doc = custom;
         // inside a note itself the marks are dropped
         for sub in [Sub::Footnote, Sub::Endnote] {
             assert_eq!(convert_story(&doc, "", sub).markdown, "abcd");

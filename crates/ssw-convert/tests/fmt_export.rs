@@ -165,7 +165,7 @@ fn html_export_gives_headings_unique_readable_ids() {
     let md = "# Intro\n\n## Intro\n\n### Ünïcode Ñame!\n\n# 日本語 見出し\n\n## Hello *World* & `code`\n\n#";
     assert_eq!(
         body_of(md),
-        "<h1 id=\"intro\">Intro</h1>\n<h2 id=\"intro-1\">Intro</h2>\n<h3 id=\"ünïcode-ñame\">Ünïcode Ñame!</h3>\n<h1 id=\"日本語-見出し\">日本語 見出し</h1>\n<h2 id=\"hello-world-code\">Hello <em>World</em> &amp; <code>code</code></h2>\n<h1 id=\"section\"></h1>\n"
+        "<h1 id=\"intro\">Intro</h1>\n<h2 id=\"intro-1\">Intro</h2>\n<h3 id=\"ünïcode-ñame\">Ünïcode Ñame!</h3>\n<h1 id=\"日本語-見出し\">日本語 見出し</h1>\n<h2 id=\"hello-world--code\">Hello <em>World</em> &amp; <code>code</code></h2>\n<h1 id=\"section\"></h1>\n"
     );
 }
 
@@ -518,6 +518,13 @@ fn epub_package_lists_every_file_and_spines_the_chapters() {
             .map(|(_, m)| m.as_str())
     };
     assert_eq!(media("chapter_1.xhtml"), Some("application/xhtml+xml"));
+    // Only the first chapter has a formula and a diagram.
+    let with_svg: Vec<&str> = opf
+        .iter()
+        .filter(|e| e.attr("properties") == Some("svg"))
+        .filter_map(|e| e.attr("href"))
+        .collect();
+    assert_eq!(with_svg, ["chapter_1.xhtml"]);
     assert_eq!(media("stylesheet.css"), Some("text/css"));
     assert_eq!(media("images/image-1.png"), Some("image/png"));
     assert_eq!(media("toc.ncx"), Some("application/x-dtbncx+xml"));
@@ -634,13 +641,9 @@ fn epub_chapter_content_follows_the_markdown() {
         .filter(|e| e.name == "img")
         .map(|e| (e.attr("src").unwrap(), e.attr("alt").unwrap()))
         .collect();
-    assert_eq!(
-        imgs,
-        [
-            ("images/image-1.png", "logo"),
-            ("https://example.org/e.png", "ext")
-        ]
-    );
+    assert_eq!(imgs, [("images/image-1.png", "logo")]);
+    // A picture on the web cannot be part of the book.
+    assert!(one.contains("<a href=\"https://example.org/e.png\">ext</a>"));
     assert!(one.contains("<br />\n"));
     assert!(one.contains("<span class=\"math inline\"><svg xmlns=\"http://www.w3.org/2000/svg\" data-display=\"false\"><title>x^2</title></svg></span>"));
     assert!(one.contains("<div class=\"mermaid-diagram\"><svg"));

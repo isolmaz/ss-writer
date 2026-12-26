@@ -120,6 +120,19 @@ fn code_block_shows_only_the_code_until_the_caret_enters() {
 }
 
 #[test]
+fn down_and_up_cross_the_padding_of_a_code_block() {
+    let mut h = harness(&format!("{CODE}\nend\n"), plain());
+    let below = h.text().find("\nend").expect("the blank line");
+    h.set_caret(20);
+    h.press(vk::DOWN);
+    assert!((22..=25).contains(&h.selection().head), "the closing fence");
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(below), "below the block");
+    h.press(vk::UP);
+    assert!((3..=25).contains(&h.selection().head), "in the block again");
+}
+
+#[test]
 fn clicking_a_code_line_places_the_caret_in_the_source() {
     let mut h = harness(CODE, plain());
     let code_box = fills(&h.paint(), h.theme.tokens.code_bg)[0];
@@ -495,7 +508,7 @@ fn unwrapped_plain_text_scrolls_horizontally_and_keeps_the_caret_visible() {
     // Wrapped (the default), the same line breaks over several rows and the view stays put.
     let mut wrapped = Harness::new(&long);
     wrapped.config(|config| config.document_kind = DocumentKind::PlainText);
-    wrapped.press(vk::END);
+    wrapped.set_caret(100);
     wrapped.arrange();
     let end = wrapped.view.caret_rect().expect("visible");
     assert!(
@@ -627,6 +640,34 @@ fn attachment_chip_clicks_pick_the_nearest_edge_and_ctrl_click_opens_the_file() 
 }
 
 #[test]
+fn a_long_file_name_ends_before_the_type_pill() {
+    let name = format!("{}.pdf", "long-".repeat(30));
+    let h = chip_harness(&format!("a\n\n[x]({name})\n"), Rc::new(AnyFile), false);
+    let canvas = h.paint();
+    let mut clips = Vec::new();
+    let mut clip_of_name = None;
+    let mut pill = None;
+    for op in canvas.ops() {
+        match op {
+            DrawOp::PushClipRect(rect) => clips.push(*rect),
+            DrawOp::PopClip => {
+                clips.pop();
+            }
+            DrawOp::Text { text, .. } if *text == name => clip_of_name = clips.last().copied(),
+            DrawOp::FillRoundedRect { rect, color, .. } if *color == h.theme.tokens.hover_bg => {
+                pill = Some(*rect);
+            }
+            _ => {}
+        }
+    }
+    let (clip, pill) = (clip_of_name.unwrap(), pill.unwrap());
+    assert!(
+        clip.width > 0.0 && clip.right() < pill.x,
+        "{clip:?} {pill:?}"
+    );
+}
+
+#[test]
 fn a_revealed_attachment_shows_its_source_below_the_chip() {
     let end = CHIP.trim_end().len();
     let mut h = chip_harness(CHIP, Rc::new(Files), false);
@@ -753,6 +794,7 @@ fn media_renderers_show_a_block_of_another_kind_as_its_source() {
         strings: &strings,
         text: &engine,
         hovered: false,
+        visible: (0.0, f32::INFINITY),
     };
     for layout in &layouts {
         let mut canvas = RecordingCanvas::new();

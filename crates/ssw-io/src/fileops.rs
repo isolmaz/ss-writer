@@ -1,9 +1,9 @@
 //! File operations behind the sidebar context menu (spec §5): rename with Windows name
-//! validation, duplicate, new file/folder, Recycle Bin delete, copy/move with conflict naming.
+//! validation, duplicate, new file/folder, copy/move with conflict naming.
 
 use std::path::{Path, PathBuf};
 
-use crate::fs::{FileSystem, FsError, win32};
+use crate::fs::{FileMeta, FileSystem, FsError, win32};
 use crate::watch::path_key;
 
 /// Longest file name Windows accepts, in UTF-16 units.
@@ -43,9 +43,10 @@ pub enum FileOpError {
     Fs(#[from] FsError),
 }
 
-const RESERVED: [&str; 22] = [
+const RESERVED: [&str; 28] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// Validates a single file or folder name (no path separators) against Windows rules.
@@ -224,45 +225,51 @@ pub fn new_untitled_folder(
 /// # Errors
 /// The first failing OS call.
 pub fn copy_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsError> {
+    copy_entries(fs, from, to, &mut Vec::new())
+}
+
+/// [`copy_tree`] that lists in `seen` what `from` holds, a folder before its content, with the
+/// metadata each item had right before it was copied.
+fn copy_entries(
+    fs: &dyn FileSystem,
+    from: &Path,
+    to: &Path,
+    seen: &mut Vec<(PathBuf, FileMeta)>,
+) -> Result<(), FsError> {
     fs.create_dir(to)?;
     for entry in fs.list_dir(from)? {
         let source = from.join(&entry.name);
         let target = to.join(&entry.name);
-        if !entry.meta.is_dir() {
+        // The listing can lag behind the size and time of a file, and since it was made another
+        // program can have put a link in the place of a folder.
+        let meta = fs.metadata(&source).unwrap_or(entry.meta);
+        seen.push((source.clone(), meta));
+        if !meta.is_dir() {
             fs.copy_file(&source, &target)?;
-        } else if !entry.meta.link {
-            copy_tree(fs, &source, &target)?;
+        } else if !meta.link {
+            copy_entries(fs, &source, &target, seen)?;
         }
     }
     Ok(())
 }
 
-/// Recursively deletes the folder `path` permanently. A folder link (symbolic link or
-/// junction), `path` itself or inside it, is removed as the link it is, never through to what it
-/// points to.
-///
-/// # Errors
-/// The first failing OS call.
-pub fn remove_tree(fs: &dyn FileSystem, path: &Path) -> Result<(), FsError> {
-    if !fs.metadata(path)?.link {
-        remove_children(fs, path)?;
-    }
-    fs.remove_dir(path)
-}
-
-fn remove_children(fs: &dyn FileSystem, path: &Path) -> Result<(), FsError> {
-    for entry in fs.list_dir(path)? {
-        let child = path.join(&entry.name);
-        if !entry.meta.is_dir() {
-            fs.delete_file(&child)?;
-            continue;
+/// Moves the folder `from` to the new folder `to` on another volume: copies it and deletes what
+/// was copied. A folder link in it is removed as the link it is, never through to what it points
+/// to. An item another program added or changed meanwhile stays, and with it its folder.
+fn move_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsError> {
+    let mut seen = Vec::new();
+    copy_entries(fs, from, to, &mut seen)?;
+    for (path, copied) in seen.iter().rev() {
+        if copied.is_dir() {
+            fs.remove_dir(path)?;
+        } else if fs
+            .metadata(path)
+            .is_ok_and(|now| (now.size, now.modified) == (copied.size, copied.modified))
+        {
+            fs.delete_file(path)?;
         }
-        if !entry.meta.link {
-            remove_children(fs, &child)?;
-        }
-        fs.remove_dir(&child)?;
     }
-    Ok(())
+    fs.remove_dir(from)
 }
 
 /// Whether `candidate` is `folder` or below it (case-insensitive like NTFS).
@@ -323,7 +330,10 @@ pub fn copy_into(
 /// to.
 ///
 /// # Errors
-/// [`FileOpError::IntoSelf`] when a folder would be moved into itself, OS failures.
+/// [`FileOpError::IntoSelf`] when a folder would be moved into itself, OS failures;
+/// [`FsError::DirectoryNotEmpty`] when another program added or changed something in a folder
+/// while it was copied to another volume (the copy is complete, and what was added or changed is
+/// still in `source`).
 pub fn move_into(
     fs: &dyn FileSystem,
     source: &Path,
@@ -334,7 +344,7 @@ pub fn move_into(
     if is_dir && is_inside(source, dest_dir) {
         return Err(FileOpError::IntoSelf(source.to_path_buf()));
     }
-    if parent_of(source) == dest_dir {
+    if path_key(parent_of(source)) == path_key(dest_dir) {
         return Ok(source.to_path_buf());
     }
     let (stem, ext) = split_name(source, is_dir);
@@ -342,18 +352,9 @@ pub fn move_into(
     match fs.rename(source, &target) {
         Ok(()) => {}
         Err(FsError::Os { code, .. }) if code == win32::NOT_SAME_DEVICE && !meta.link => {
-            copy_tree(fs, source, &target)?;
-            remove_tree(fs, source)?;
+            move_tree(fs, source, &target)?;
         }
         Err(error) => return Err(error.into()),
     }
     Ok(target)
-}
-
-/// Moves items to the Recycle Bin (undo-able in Explorer).
-///
-/// # Errors
-/// [`FsError::NotFound`] for missing items, [`FsError::AccessDenied`] when the shell aborts.
-pub fn recycle(fs: &dyn FileSystem, paths: &[PathBuf]) -> Result<(), FsError> {
-    fs.recycle(paths)
 }

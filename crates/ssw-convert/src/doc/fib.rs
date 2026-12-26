@@ -72,8 +72,6 @@ pub(super) const IDX_PLF_LFO: usize = 74;
 
 #[derive(Debug, Clone)]
 pub(super) struct Fib {
-    pub lid: u16,
-    pub lid_fe: u16,
     flags: u16,
     pub ccp_text: u32,
     pub ccp_ftn: u32,
@@ -100,14 +98,10 @@ impl Fib {
             WIDENT_WORD2 => return Err(ImportError::UnsupportedVersion("Word 2.0".into())),
             other => return corrupt(format!("not a Word document (wIdent {other:#06x})")),
         }
-        let lid = u16_at(w, 6)?;
         let flags = u16_at(w, 10)?;
         // FibBase is 32 bytes; FibRgW97 follows (csw 16-bit words).
         let csw = u16_at(w, 32)? as usize;
-        let rgw = 34;
-        // lidFE is the last (14th) word of FibRgW97.
-        let lid_fe = if csw >= 14 { u16_at(w, rgw + 26)? } else { 0 };
-        let rgw_end = rgw + csw * 2;
+        let rgw_end = 34 + csw * 2;
         let cslw = u16_at(w, rgw_end)? as usize;
         if cslw < 11 {
             return corrupt(format!("FibRgLw97 too short (cslw={cslw})"));
@@ -132,8 +126,6 @@ impl Fib {
             }
         }
         Ok(Fib {
-            lid,
-            lid_fe,
             flags,
             ccp_text,
             ccp_ftn,
@@ -152,60 +144,13 @@ impl Fib {
     pub fn table1(&self) -> bool {
         self.flags & 0x0200 != 0
     }
-    pub fn far_east(&self) -> bool {
-        self.flags & 0x4000 != 0
-    }
     pub fn obfuscated(&self) -> bool {
         self.flags & 0x8000 != 0
-    }
-
-    /// Windows code page of the 8-bit ("compressed") text pieces: `lidFE` for East-Asian
-    /// documents, the document language otherwise.
-    pub fn text_codepage(&self) -> u16 {
-        codepage_for_lid(if self.far_east() && self.lid_fe != 0 {
-            self.lid_fe
-        } else {
-            self.lid
-        })
     }
 
     /// (fc, lcb) of `FibRgFcLcb97` entry `idx`; (0, 0) when the FIB is too short to have it.
     pub fn pair(&self, idx: usize) -> (u32, u32) {
         self.pairs.get(idx).copied().unwrap_or((0, 0))
-    }
-}
-
-/// Maps a Windows LCID to the ANSI code page Word uses for its 8-bit text.
-pub(super) fn codepage_for_lid(lid: u16) -> u16 {
-    match lid & 0x03FF {
-        0x04 => match lid {
-            0x0804 | 0x1004 => 936,
-            _ => 950,
-        },
-        0x11 => 932,
-        0x12 => 949,
-        0x1E => 874,
-        0x2A => 1258,
-        0x08 => 1253,
-        0x0D => 1255,
-        0x01 | 0x20 | 0x29 | 0x59 | 0x60 | 0x63 | 0x8C => 1256,
-        0x25..=0x27 => 1257,
-        0x1F | 0x2C => match lid {
-            // Azeri (Cyrillic) is 0x082C.
-            0x082C => 1251,
-            _ => 1254,
-        },
-        0x1A => match lid {
-            0x081A | 0x0C1A | 0x1C1A | 0x201A | 0x1A1A | 0x241A | 0x281A | 0x301A => 1251,
-            _ => 1250,
-        },
-        0x02 | 0x19 | 0x22 | 0x23 | 0x28 | 0x2F | 0x3F | 0x40 | 0x44 | 0x50 | 0x85 => 1251,
-        0x43 => match lid {
-            0x0843 => 1251,
-            _ => 1254,
-        },
-        0x05 | 0x0E | 0x15 | 0x18 | 0x1B | 0x1C | 0x24 | 0x7C => 1250,
-        _ => 1252,
     }
 }
 
@@ -339,11 +284,7 @@ pub(super) mod tests {
         w[6..8].copy_from_slice(&0x0419u16.to_le_bytes());
         w[10..12].copy_from_slice(&flags.to_le_bytes());
         w.extend_from_slice(&csw.to_le_bytes());
-        let mut rgw = vec![0u8; csw as usize * 2];
-        if csw >= 14 {
-            rgw[26..28].copy_from_slice(&0x0411u16.to_le_bytes());
-        }
-        w.extend_from_slice(&rgw);
+        w.resize(w.len() + csw as usize * 2, 0);
         w.extend_from_slice(&cslw.to_le_bytes());
         let mut lw = vec![0u8; cslw as usize * 4];
         for (i, v) in [
@@ -387,7 +328,6 @@ pub(super) mod tests {
     fn parse_reads_counts_flags_and_pairs() {
         let w = fib_bytes(0xA5EC, 0x00C1, 0x4200, 14, 22, &[(1, 2), (3, 4)]);
         let f = Fib::parse(&w).unwrap();
-        assert_eq!((f.lid, f.lid_fe), (0x0419, 0x0411));
         assert_eq!(
             (
                 f.ccp_text,
@@ -400,20 +340,16 @@ pub(super) mod tests {
             ),
             (100, 5, 6, 7, 10, 8, 9)
         );
-        assert!(f.table1() && f.far_east() && !f.encrypted() && !f.obfuscated());
+        assert!(f.table1() && !f.encrypted() && !f.obfuscated());
         assert_eq!(f.pair(1), (3, 4));
         assert_eq!(f.pair(9), (0, 0));
-        // far-east document: the code page follows lidFE (Japanese)
-        assert_eq!(f.text_codepage(), 932);
     }
 
     #[test]
-    fn parse_flags_and_codepage_follow_lid() {
+    fn parse_reads_the_encryption_flags_behind_a_short_fib_rg_w() {
         let w = fib_bytes(0xA5EC, 0x0101, 0x8100, 12, 22, &[]);
         let f = Fib::parse(&w).unwrap();
-        assert!(f.encrypted() && f.obfuscated() && !f.far_east());
-        assert_eq!(f.lid_fe, 0);
-        assert_eq!(f.text_codepage(), 1251);
+        assert!(f.encrypted() && f.obfuscated() && !f.table1());
     }
 
     #[test]
@@ -455,39 +391,6 @@ pub(super) mod tests {
         for cut in 0..w.len() {
             // never panics on any truncation
             let _ = Fib::parse(&w[..cut]);
-        }
-    }
-
-    #[test]
-    fn codepages_by_lid() {
-        let cases: [(u16, u16); 24] = [
-            (0x0409, 1252),
-            (0x0407, 1252),
-            (0x0419, 1251),
-            (0x0422, 1251),
-            (0x0405, 1250),
-            (0x0415, 1250),
-            (0x041A, 1250),
-            (0x0C1A, 1251),
-            (0x0408, 1253),
-            (0x041F, 1254),
-            (0x042C, 1254),
-            (0x082C, 1251),
-            (0x040D, 1255),
-            (0x0401, 1256),
-            (0x0429, 1256),
-            (0x0425, 1257),
-            (0x042A, 1258),
-            (0x041E, 874),
-            (0x0411, 932),
-            (0x0412, 949),
-            (0x0804, 936),
-            (0x0404, 950),
-            (0x0843, 1251),
-            (0x0443, 1254),
-        ];
-        for (lid, cp) in cases {
-            assert_eq!(codepage_for_lid(lid), cp, "lid {lid:#06x}");
         }
     }
 

@@ -14,6 +14,14 @@ files-links-failed = { $files ->
    *[other] { $files } files could not be updated. Their links still point to the old location.
 }
 
+# One box for the files and folders of a drop from Explorer that did not reach the folder of the
+# tree: a heading, then a line per item.
+files-drop-failed = { $count ->
+    [one] The item could not be copied or moved:
+   *[other] { $count } items could not be copied or moved:
+}
+files-drop-failed-item = { $path }: { $reason }
+
 # Ctrl+click on a wikilink whose note does not exist.
 files-wikilink-title = Create note
 files-wikilink-create = There is no note called { $name } in this workspace. Create it?

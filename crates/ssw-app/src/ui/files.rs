@@ -17,13 +17,17 @@
 //!   work reach the windows.
 //! * **Placeholders.** A OneDrive placeholder downloads while it is read, so opening one runs on
 //!   a worker with indeterminate taskbar progress ([`Controller::begin_hydration`]).
+//! * **Drag and drop** (spec §5). Entries dropped inside the tree and files from Explorer dropped
+//!   on it move or are copied the same way; an entry that leaves the window goes on as a system
+//!   drag that offers its file for copying ([`Controller::set_drag_out`]). Dropped on a window of
+//!   the app, it is treated as if it had stayed inside.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ssw_core::edit::{Edit, Selection};
 use ssw_core::i18n::Arg;
@@ -39,16 +43,22 @@ use ssw_io::recovery::now_millis;
 use ssw_io::save::save_atomic;
 use ssw_io::store::Store;
 use ssw_io::watch::{FsEvent, FsEventKind, path_key};
+use ssw_ui::geometry::Point;
 use ssw_ui::services::{MessageBoxButtons, MessageBoxIcon, MessageBoxOptions, MessageBoxResult};
 use ssw_ui::shell::sidebar::NodeKey;
+use ssw_win::com::WinError;
+use ssw_win::dragdrop::{
+    AllowedEffects, DragButton, DragContent, DragLoop, Effect, OleDragLoop, start_drag,
+};
 use ssw_win::taskbar::Progress;
 
-use super::controller::{Controller, Request, WindowCell};
+use super::context_menus::EntryError;
+use super::controller::{Controller, Request, WindowCell, shows_file};
 use super::inspector::toc_of;
 use super::overlays::list_workspace_files;
 use crate::documents::{
-    DocEntry, DocError, DocMode, FolderWatches, LoadError, Source, canonical_path, load_file,
-    replace_text, strip_extended_prefix,
+    DocEntry, DocError, DocMode, FolderWatches, LoadError, Source, canonical_path, is_within,
+    load_file, replace_text, strip_extended_prefix,
 };
 use crate::workers::{JobKey, JobKind, JobSpec, Waker, WindowId};
 
@@ -95,13 +105,6 @@ fn same(a: &RelPath, b: &RelPath) -> bool {
     links::eq_ordinal_ignore_case(a.as_str(), b.as_str())
 }
 
-/// Whether `path` is `folder` or below it.
-fn is_within(folder: &Path, path: &Path) -> bool {
-    let folder = path_key(folder);
-    let path = path_key(path);
-    path == folder || path.starts_with(&format!("{folder}\\"))
-}
-
 /// Whether `target`, which may not exist yet, ends up inside `root` once every link on the way
 /// (junctions, symbolic links) is resolved: the nearest existing ancestor is canonicalized.
 fn confined(root: &Path, target: &Path) -> bool {
@@ -118,7 +121,7 @@ fn confined(root: &Path, target: &Path) -> bool {
 }
 
 /// The workspace root of the folder tree `cell` shows.
-fn workspace_root(cell: &WindowCell) -> Option<PathBuf> {
+pub(super) fn workspace_root(cell: &WindowCell) -> Option<PathBuf> {
     Controller::tree_path(cell, 0)
 }
 
@@ -193,64 +196,43 @@ fn apply_edits(text: &str, edits: &[Edit]) -> String {
     out
 }
 
-/// The new texts of the documents that link to moved files. Every move comes with the
-/// documents that may link to its file; `files` is the workspace file list before any of the
-/// moves and `read` gives the current text of a document (`None`: it cannot be read, it stays
-/// as it is). The moves apply one after the other, so a document linking to several of them
-/// gets all its links changed. A moved document is never changed itself: its relative links
-/// are judged against a location it no longer has.
-pub fn link_updates(
+/// The new texts of the documents that link to moved files. All `moves` happen at once; `files`
+/// is the workspace file list before them. `sources` are the documents that may link to a moved
+/// file, each looked at once however often it is named, and `read` gives the current text of a
+/// document (`None`: it cannot be read, it stays as it is). A moved document is never changed
+/// itself: its relative links are judged against a location it no longer has.
+pub fn link_updates<'a>(
     files: &[RelPath],
-    moves: &[(Move, Vec<RelPath>)],
+    moves: &[Move],
+    sources: impl IntoIterator<Item = &'a RelPath>,
     read: &mut dyn FnMut(&RelPath) -> Option<String>,
 ) -> Vec<LinkUpdate> {
-    let mut known = files.to_vec();
-    let mut work: Vec<LinkUpdate> = Vec::new();
-    let mut unreadable: Vec<RelPath> = Vec::new();
-    for (step, sources) in moves {
-        for source in sources {
-            let moved = moves
-                .iter()
-                .any(|(other, _)| same(&other.from, source) || same(&other.to, source));
-            if moved || unreadable.iter().any(|path| same(path, source)) {
-                continue;
-            }
-            let index = match work.iter().position(|item| same(&item.path, source)) {
-                Some(index) => index,
-                None => match read(source) {
-                    Some(text) => {
-                        work.push(LinkUpdate {
-                            path: source.clone(),
-                            original: text.clone(),
-                            text,
-                            links: 0,
-                        });
-                        work.len() - 1
-                    }
-                    None => {
-                        unreadable.push(source.clone());
-                        continue;
-                    }
-                },
-            };
-            let item = &mut work[index];
-            let document = parse_document(&item.text);
-            let edits = links::rename_edits(
-                &item.text, &document, &item.path, &known, &step.from, &step.to,
-            );
-            if !edits.is_empty() {
-                item.text = apply_edits(&item.text, &edits);
-                item.links += edits.len();
-            }
+    let at_once = links::Moves::new(files, moves.iter().map(|step| (&step.from, &step.to)));
+    let key = |path: &RelPath| links::ordinal_key(path.as_str());
+    let mut settled: HashSet<String> = moves
+        .iter()
+        .flat_map(|step| [key(&step.from), key(&step.to)])
+        .collect();
+    let mut updates = Vec::new();
+    for source in sources {
+        if !settled.insert(key(source)) {
+            continue;
         }
-        for file in &mut known {
-            if same(file, &step.from) {
-                file.clone_from(&step.to);
-            }
+        let Some(original) = read(source) else {
+            continue;
+        };
+        let document = parse_document(&original);
+        let edits = links::rename_edits(&original, &document, source, &at_once);
+        if !edits.is_empty() {
+            updates.push(LinkUpdate {
+                path: source.clone(),
+                text: apply_edits(&original, &edits),
+                original,
+                links: edits.len(),
+            });
         }
     }
-    work.retain(|item| item.links > 0);
-    work
+    updates
 }
 
 /// What the index knew about a file before it moved (see [`Controller::plan_link_updates`]).
@@ -262,8 +244,8 @@ pub struct LinkPlan {
     /// The moved entry (a file or a folder).
     old: RelPath,
     folder: bool,
-    /// For every file that moves: the documents the index says link to it.
-    sources: Vec<(RelPath, Vec<RelPath>)>,
+    /// The documents the index says link to a file that moves; one can be named repeatedly.
+    sources: Vec<RelPath>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -315,6 +297,47 @@ struct CompletionKey {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Drags out of the app
+// ---------------------------------------------------------------------------------------------
+
+/// Offers files to other programs until they are dropped or the drag is cancelled.
+pub type DragOut = Box<dyn FnMut(&DragContent) -> Result<Effect, WinError>>;
+
+/// The [`DragOut`] of the app: the system drag.
+pub(super) fn system_drag_out(content: &DragContent) -> Result<Effect, WinError> {
+    offer_copies(&mut OleDragLoop, content)
+}
+
+/// Drags `content` through `drag_loop`. Only copies are allowed, so no program removes the files
+/// of the workspace.
+pub(super) fn offer_copies<L: DragLoop>(
+    drag_loop: &mut L,
+    content: &DragContent,
+) -> Result<Effect, WinError> {
+    let copies = AllowedEffects {
+        copy: true,
+        ..AllowedEffects::default()
+    };
+    start_drag(drag_loop, content, copies, DragButton::Left)
+}
+
+/// The sidebar entry a system drag carries.
+#[derive(Debug, Clone)]
+struct DraggedOut {
+    /// The window it was dragged out of.
+    window: WindowId,
+    path: PathBuf,
+}
+
+impl WindowCell {
+    /// The folder of the sidebar tree that files dropped at `point` (window DIPs) go to.
+    pub(super) fn tree_folder_at(&self, point: Point) -> Option<PathBuf> {
+        let key = self.view.try_borrow().ok()?.tree_drop_target(point)?;
+        Controller::tree_path(self, key)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // State of the controller
 // ---------------------------------------------------------------------------------------------
 
@@ -341,6 +364,8 @@ fn open_failed_later(outbox: &RefCell<Vec<Deferred>>, path: PathBuf, error: impl
 /// The index upkeep of one workspace root.
 #[derive(Debug, Default)]
 struct RootQueue {
+    /// The first run of this session was asked for.
+    known: bool,
     /// A job is writing to the index.
     running: bool,
     /// The whole workspace must be walked again.
@@ -368,6 +393,33 @@ pub struct FilesState {
     /// Files being read on a worker (lower-cased paths).
     hydrating: Rc<RefCell<HashSet<String>>>,
     outbox: Rc<RefCell<Vec<Deferred>>>,
+    /// The workspace roots whose index holds every file (lower-cased paths): the first run of
+    /// this session is through. Before that it may hold only a part of them.
+    indexed: Rc<RefCell<HashSet<String>>>,
+    /// Set when the application leaves: a running walk of a workspace stops at its next file.
+    stop_index: Arc<AtomicBool>,
+    /// The sidebar entry of the system drag in progress. The pointer carries one drag at a time,
+    /// so files dropped on a window meanwhile are this entry.
+    dragged_out: RefCell<Option<DraggedOut>>,
+}
+
+/// A file or folder that moved, and what linked to it before.
+struct Moved {
+    plan: Option<LinkPlan>,
+    to: PathBuf,
+}
+
+/// The mark that a file is being read on a worker. It goes with the job's callback, so a job
+/// that is cancelled with its window does not leave the file marked.
+struct Hydrating {
+    files: Rc<RefCell<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for Hydrating {
+    fn drop(&mut self) {
+        self.files.borrow_mut().remove(&self.key);
+    }
 }
 
 impl FilesState {
@@ -386,10 +438,10 @@ impl Controller {
     // ----- link updates -------------------------------------------------------------------
 
     /// Looks up, before `old` is renamed or moved, which documents link to it (or, for a
-    /// folder, to the files in it). `None` when `old` is not inside the workspace of `cell` or
-    /// the index cannot be read.
-    pub fn plan_link_updates(&self, cell: &WindowCell, old: &Path) -> Option<LinkPlan> {
-        let root = Self::tree_path(cell, 0)?;
+    /// folder, to the files in it). `None` when `old` is not inside the workspace `root` or the
+    /// index cannot be read.
+    pub fn plan_link_updates(&self, root: Option<&Path>, old: &Path) -> Option<LinkPlan> {
+        let root = root?.to_path_buf();
         let old_rel = relative_to(&root, old)?;
         let docs = self.docs();
         let folder = docs.env().fs.metadata(old).is_ok_and(|meta| meta.is_dir());
@@ -402,20 +454,12 @@ impl Controller {
             .collect();
         let sources = moves_for(&files, &old_rel, &old_rel, folder)
             .into_iter()
-            .map(|moved| {
-                let mut linking: Vec<RelPath> = Vec::new();
-                let sites = store
+            .flat_map(|moved| {
+                store
                     .index_links_to(&root, &absolute(&root, &moved.from))
-                    .unwrap_or_default();
-                for site in sites {
-                    if let Some(rel) = relative_to(&root, &site.source)
-                        && !linking.contains(&rel)
-                    {
-                        linking.push(rel);
-                    }
-                }
-                (moved.from, linking)
+                    .unwrap_or_default()
             })
+            .filter_map(|site| relative_to(&root, &site.source))
             .collect();
         Some(LinkPlan {
             root,
@@ -437,25 +481,9 @@ impl Controller {
             return;
         };
         let open = self.open_markdown_under(&plan.root);
-        let moves: Vec<(Move, Vec<RelPath>)> =
-            moves_for(&plan.files, &plan.old, &new_rel, plan.folder)
-                .into_iter()
-                .map(|step| {
-                    let mut sources = plan
-                        .sources
-                        .iter()
-                        .find(|(from, _)| same(from, &step.from))
-                        .map(|(_, linking)| linking.clone())
-                        .unwrap_or_default();
-                    for path in &open {
-                        if !sources.iter().any(|known| same(known, path)) {
-                            sources.push(path.clone());
-                        }
-                    }
-                    (step, sources)
-                })
-                .collect();
-        let updates = link_updates(&plan.files, &moves, &mut |rel| {
+        let moves = moves_for(&plan.files, &plan.old, &new_rel, plan.folder);
+        let sources = plan.sources.iter().chain(&open);
+        let updates = link_updates(&plan.files, &moves, sources, &mut |rel| {
             self.source_text(&plan.root, rel)
         });
         if updates.is_empty() {
@@ -572,28 +600,186 @@ impl Controller {
         ) else {
             return;
         };
+        for (_, error) in self.put_into_folder(cell, &[from], &folder, copy) {
+            self.report_file_op(error);
+        }
+    }
+
+    /// `files` were dropped on the folder `folder` of the tree of window `id` from outside: they
+    /// are copied into it or, unless `copy`, move there. The ones that cannot are named together
+    /// in one box.
+    pub(super) fn files_into_folder(
+        &self,
+        id: WindowId,
+        folder: &Path,
+        files: &[PathBuf],
+        copy: bool,
+    ) {
+        let Some(cell) = self.window(id) else {
+            return;
+        };
+        let failures = self.put_into_folder(&cell, files, folder, copy);
+        if !failures.is_empty() {
+            let i18n = self.i18n();
+            let mut message = i18n.format(
+                "files-drop-failed",
+                &[("count", Arg::Int(count(failures.len())))],
+            );
+            message.push('\n');
+            for (path, error) in &failures {
+                message.push('\n');
+                message.push_str(&i18n.format(
+                    "files-drop-failed-item",
+                    &[
+                        ("path", Arg::Str(&path.to_string_lossy())),
+                        ("reason", Arg::Str(&self.file_op_message(error))),
+                    ],
+                ));
+            }
+            self.show_error(message);
+        }
+        self.refresh(&cell);
+    }
+
+    /// Copies or moves `files` into `folder` and returns the ones that failed. Open documents
+    /// follow a file that moves, and so do the links to it, on request. A folder that is gone
+    /// takes nothing.
+    fn put_into_folder(
+        &self,
+        cell: &WindowCell,
+        files: &[PathBuf],
+        folder: &Path,
+        copy: bool,
+    ) -> Vec<(PathBuf, EntryError)> {
         let fs = self.docs().env().fs.clone();
-        if !fs.metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
-            return;
+        if !fs.metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+            return Vec::new();
         }
-        if copy {
-            match fileops::copy_into(fs.as_ref(), &from, &folder) {
-                Ok(_) => self.refresh_sidebars(),
-                Err(error) => self.report_file_op(&error),
+        let mut moved = Vec::new();
+        let mut failures = Vec::new();
+        for file in files {
+            let done = if copy {
+                fileops::copy_into(fs.as_ref(), file, folder)
+                    .map(|_| None)
+                    .map_err(EntryError::from)
+            } else {
+                self.move_into_folder(cell, file, folder)
+            };
+            match done {
+                Ok(step) => moved.extend(step),
+                Err(error) => failures.push((file.clone(), error)),
             }
-            return;
         }
-        let old_canonical = canonical_path(&from);
-        let plan = self.plan_link_updates(cell, &from);
-        match fileops::move_into(fs.as_ref(), &from, &folder) {
-            // Dropped on the folder it is in.
-            Ok(new) if new == from => {}
-            Ok(new) => {
-                self.rebind_open_documents(&old_canonical, &canonical_path(&new));
-                self.refresh_sidebars();
-                self.offer_link_updates(plan, &new);
+        self.refresh_sidebars();
+        for step in moved {
+            self.offer_link_updates(step.plan, &step.to);
+        }
+        failures
+    }
+
+    /// Moves `file` into `folder`, unless another open document holds the path it gets there;
+    /// `None` when it is there already.
+    fn move_into_folder(
+        &self,
+        cell: &WindowCell,
+        file: &Path,
+        folder: &Path,
+    ) -> Result<Option<Moved>, EntryError> {
+        let target = folder.join(file.file_name().unwrap_or_default());
+        if let Some(held) = self.docs().held_target(file, &target) {
+            return Err(EntryError::Held(held));
+        }
+        let old_canonical = canonical_path(file);
+        // What links to the file has to be looked up while the index still knows the old name.
+        let plan = self.plan_link_updates(workspace_root(cell).as_deref(), file);
+        let to = fileops::move_into(self.docs().env().fs.as_ref(), file, folder)?;
+        if to == file {
+            return Ok(None);
+        }
+        self.rebind_open_documents(&old_canonical, &canonical_path(&to));
+        Ok(Some(Moved { plan, to }))
+    }
+
+    /// Files were dropped on the window `id` at `at` (window DIPs), outside of its tree: they
+    /// open there. A sidebar entry that had left its window is linked instead, as if it had
+    /// stayed inside (spec §5).
+    pub(super) fn queue_dropped_files(&self, id: WindowId, at: Point, files: Vec<PathBuf>) {
+        let entry = self.files.dragged_out.borrow().clone();
+        self.push(match entry {
+            Some(entry) => Request::LinkEntry(id, entry.path, at),
+            None => Request::OpenFiles(id, files),
+        });
+    }
+
+    /// What the app does with the entry of the system drag in progress when it is dropped on the
+    /// folder `folder` of a tree, by the rules of a drag inside the tree: it moves, or is copied
+    /// when `copy` (Ctrl held). A move into the folder it is in changes nothing, and a folder
+    /// never goes into itself. `None` while no entry is dragged.
+    pub(super) fn dragged_entry_effect(&self, folder: &Path, copy: bool) -> Option<Effect> {
+        let dragged = self.files.dragged_out.borrow();
+        let entry = &dragged.as_ref()?.path;
+        let stays = !copy && entry.parent().map(path_key) == Some(path_key(folder));
+        Some(if stays || is_within(entry, folder) {
+            Effect::None
+        } else if copy {
+            Effect::Copy
+        } else {
+            Effect::Move
+        })
+    }
+
+    /// `files` were dropped on the folder `folder` of the tree of `cell`: they are copied into it
+    /// or, unless `copy`, move there. A sidebar entry can come from a window with another
+    /// workspace; the links to it are looked up in the one that holds it.
+    pub(super) fn queue_into_folder(
+        &self,
+        cell: &WindowCell,
+        folder: PathBuf,
+        files: Vec<PathBuf>,
+        copy: bool,
+    ) {
+        let entry = self.files.dragged_out.borrow().clone();
+        let (window, files) = match entry {
+            Some(entry) => {
+                let root = workspace_root(cell);
+                let here = root.is_some_and(|root| is_within(&root, &entry.path));
+                let window = if here { cell.id } else { entry.window };
+                (window, vec![entry.path])
             }
-            Err(error) => self.report_file_op(&error),
+            None => (cell.id, files),
+        };
+        self.push(Request::FilesIntoFolder {
+            window,
+            folder,
+            files,
+            copy,
+        });
+    }
+
+    /// Replaces the system drag that carries sidebar entries out of the app.
+    pub fn set_drag_out(&self, drag_out: DragOut) {
+        *self.drag_out.borrow_mut() = drag_out;
+    }
+
+    /// The sidebar entry `source` left the window `cell` while it was dragged: other programs
+    /// can take a copy of its file (spec §5). Returns when it was dropped or the drag cancelled.
+    pub(super) fn drag_entry_out(&self, cell: &WindowCell, source: NodeKey) {
+        let Some(path) = Self::tree_path(cell, source) else {
+            return;
+        };
+        let content = DragContent {
+            files: vec![path.clone()],
+            ..DragContent::default()
+        };
+        *self.files.dragged_out.borrow_mut() = Some(DraggedOut {
+            window: cell.id,
+            path,
+        });
+        let outcome = (self.drag_out.borrow_mut())(&content);
+        *self.files.dragged_out.borrow_mut() = None;
+        if let Err(error) = outcome {
+            self.logger
+                .log(Level::Warn, "drag", &format!("cannot drag a file: {error}"));
         }
     }
 
@@ -615,8 +801,15 @@ impl Controller {
         let files = self.workspace_files(&root);
         match links::resolve_wikilink(&files, name) {
             Some(found) => {
-                self.open_path(cell, &absolute(&root, found), false);
-                if let Some(heading) = heading {
+                let path = absolute(&root, found);
+                self.open_path(cell, &path, false);
+                // A note that did not open leaves another document active.
+                let shown = cell
+                    .view
+                    .borrow()
+                    .active_tab()
+                    .is_some_and(|tab| shows_file(tab, &path));
+                if let (Some(heading), true) = (heading, shown) {
                     Self::go_to_heading(cell, heading);
                 }
             }
@@ -639,21 +832,16 @@ impl Controller {
             })
     }
 
-    /// Every file of the workspace `root`: from the index, or (not indexed yet) by walking the
-    /// folder.
-    fn workspace_files(&self, root: &Path) -> Vec<RelPath> {
-        let indexed: Vec<RelPath> = self
-            .docs()
-            .env()
-            .store
-            .borrow()
-            .index_files(root)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|file| RelPath::parse(&file.rel).ok())
-            .collect();
-        if !indexed.is_empty() {
-            return indexed;
+    /// Every file of the workspace `root`: from the index, or by walking the folder while it is
+    /// not indexed yet or the index cannot be read.
+    pub(super) fn workspace_files(&self, root: &Path) -> Vec<RelPath> {
+        if self.files.indexed.borrow().contains(&path_key(root))
+            && let Ok(files) = self.docs().env().store.borrow().index_files(root)
+        {
+            return files
+                .iter()
+                .filter_map(|file| RelPath::parse(&file.rel).ok())
+                .collect();
         }
         let show_hidden = self.settings().sidebar.show_hidden_items;
         list_workspace_files(root, show_hidden)
@@ -740,16 +928,15 @@ impl Controller {
                 .filter(|event| is_within(root, &event.path))
                 .collect();
             self.enqueue_index_changes(root, &mine);
+            self.update_index(root);
             let showing = windows.iter().filter(|cell| {
                 workspace_root(cell).is_some_and(|shown| path_key(&shown) == path_key(root))
             });
             for cell in showing {
-                self.ensure_index(cell.id, root);
                 if !mine.is_empty() {
                     Self::show_changes(cell, &mine);
                 }
             }
-            self.flush_index(root);
         }
         for cell in &windows {
             self.feed_completion(cell);
@@ -794,6 +981,14 @@ impl Controller {
         });
         let mut watched = self.files.watched.borrow_mut();
         if watched.as_slice() != roots {
+            // Nothing told the index what happened in a folder while no window showed it.
+            for root in roots.iter().filter(|root| !watched.contains(root)) {
+                let key = path_key(root);
+                if self.files.indexed.borrow_mut().remove(&key) {
+                    let mut queues = self.files.index.borrow_mut();
+                    queues.roots.entry(key).or_default().full = true;
+                }
+            }
             let now = self.core().borrow().docs.env().clock.monotonic();
             for (folder, error) in watches.sync(roots, now) {
                 self.core().borrow().logger.log(
@@ -855,15 +1050,50 @@ impl Controller {
         }
     }
 
-    /// Starts the job that brings the index of `root` up to date unless one is running (it
-    /// then runs on the next pump after the running one finished).
-    fn flush_index(&self, root: &Path) {
+    /// What the workspace index covers, as the settings say (spec §5, §10).
+    pub(super) fn index_options(&self) -> IndexOptions {
+        let settings = self.settings();
+        IndexOptions {
+            show_hidden: settings.sidebar.show_hidden_items,
+            max_files: usize::try_from(settings.advanced.index_max_files).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The flag that ends the index runs early (see [`Controller::stop_indexing`]).
+    pub(super) fn index_stop(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.files.stop_index)
+    }
+
+    /// The application leaves: index runs end at their next file, so that quitting does not wait
+    /// for a large workspace. The next start indexes it again.
+    pub fn stop_indexing(&self) {
+        self.files.stop_index.store(true, Ordering::Relaxed);
+    }
+
+    /// Has every workspace indexed again: the settings changed what the index covers, so none
+    /// answers for its folder until then.
+    pub(super) fn index_again(&self) {
+        self.files.indexed.borrow_mut().clear();
+        for queue in self.files.index.borrow_mut().roots.values_mut() {
+            queue.full = true;
+        }
+    }
+
+    /// Starts the job that brings the index of `root` up to date: the whole workspace the first
+    /// time in this session, then what changed. One job at a time writes to the index of a root,
+    /// so the last one started has the last word: what comes up while it runs waits for the
+    /// first call after it. The job belongs to no window: closing the one that started it must
+    /// not end it for the others.
+    pub(super) fn update_index(&self, root: &Path) {
+        // The core is at work: the next turn starts the job.
+        let Ok(core) = self.core().try_borrow() else {
+            return;
+        };
         let key = path_key(root);
         let (full, changes) = {
             let mut queues = self.files.index.borrow_mut();
-            let Some(queue) = queues.roots.get_mut(&key) else {
-                return;
-            };
+            let queue = queues.roots.entry(key.clone()).or_default();
+            queue.full |= !std::mem::replace(&mut queue.known, true);
             if queue.running || (!queue.full && queue.changes.is_empty()) {
                 return;
             }
@@ -873,9 +1103,11 @@ impl Controller {
                 std::mem::take(&mut queue.changes),
             )
         };
-        let core = self.core().borrow();
         let database = core.paths.state_db();
         let job_root = root.to_path_buf();
+        let open = self.files.watched.borrow().clone();
+        let options = self.index_options();
+        let cancel = self.index_stop();
         let spec = JobSpec {
             kind: JobKind::Index,
             window: None,
@@ -883,27 +1115,28 @@ impl Controller {
             generation: 0,
         };
         let queues = Rc::clone(&self.files.index);
+        let indexed = Rc::clone(&self.files.indexed);
         let epoch = Rc::clone(&self.index_epoch);
-        let done_key = key.clone();
         // The job has no window, so the pool refuses it only while it shuts down (the process
         // is leaving): there is no later turn that could use the queue.
         let _ = core.workers.submit(
             spec,
             move |_cancel| {
-                let cancel = AtomicBool::new(false);
                 let fs = RealFs;
                 // OneDrive placeholders are listed, never read (spec §4.3).
                 let placeholder =
                     |path: &Path| fs.metadata(path).is_ok_and(|meta| meta.is_placeholder());
-                let options = IndexOptions::default();
                 let Ok(mut store) = Store::open(&database) else {
                     return false;
                 };
                 if full {
+                    ssw_win::perf::mark_latest(crate::perf::INDEX_STARTED);
                     let now = i64::try_from(now_millis() / 1000).unwrap_or(i64::MAX);
-                    store
-                        .index_workspace(&job_root, &options, &placeholder, &cancel, now)
-                        .is_ok()
+                    let walked = store.index_keep(&open, now).and_then(|()| {
+                        store.index_workspace(&job_root, &options, &placeholder, &cancel, now)
+                    });
+                    ssw_win::perf::mark_latest(crate::perf::INDEX_FINISHED);
+                    walked.is_ok()
                 } else {
                     store
                         .index_apply_changes(&job_root, &changes, &options, &placeholder)
@@ -912,14 +1145,15 @@ impl Controller {
             },
             move |result| {
                 // The queue of the root exists since the job was queued and is never removed.
-                queues
-                    .borrow_mut()
-                    .roots
-                    .entry(done_key)
-                    .or_default()
-                    .running = false;
+                let mut queues = queues.borrow_mut();
+                let queue = queues.roots.entry(key.clone()).or_default();
+                queue.running = false;
                 if matches!(result, Ok(true)) {
                     epoch.set(epoch.get() + 1);
+                    // The settings or ignore rules that changed meanwhile need another walk.
+                    if full && !queue.full {
+                        indexed.borrow_mut().insert(key);
+                    }
                 }
             },
         );
@@ -994,15 +1228,17 @@ impl Controller {
             // Already downloading: the tab appears when that finishes.
             return true;
         }
+        let mark = Hydrating {
+            files: Rc::clone(&self.files.hydrating),
+            key,
+        };
         let fs = Arc::clone(&env.fs);
         let tld = env.tld.clone();
         let job_path = path.to_path_buf();
         let done_path = path.to_path_buf();
         let docs = Rc::clone(self.docs());
         let target = Rc::clone(cell);
-        let hydrating = Rc::clone(&self.files.hydrating);
         let outbox = Rc::clone(&self.files.outbox);
-        let done_key = key.clone();
         let window = cell.id;
         let spec = JobSpec {
             kind: JobKind::Io,
@@ -1014,7 +1250,7 @@ impl Controller {
             spec,
             move |_cancel| load_file(fs.as_ref(), &job_path, tld.as_deref()),
             move |outcome| {
-                hydrating.borrow_mut().remove(&done_key);
+                drop(mark);
                 outbox
                     .borrow_mut()
                     .push(Deferred::Progress(window, Progress::None));
@@ -1041,7 +1277,6 @@ impl Controller {
             },
         );
         if submitted.is_err() {
-            self.files.hydrating.borrow_mut().remove(&key);
             return false;
         }
         self.push(Request::TaskbarProgress(window, Progress::Indeterminate));

@@ -7,18 +7,22 @@
 //!
 //! MiTeX's parser recovers silently from unbalanced input, so [`render_math`] checks braces,
 //! `\left`/`\right` and `\begin`/`\end` itself and reports the problem as a [`MathError`].
-//! Commands that need the not-yet-ported xarrow package (`\xrightarrow`, …) are errors too.
+//! Commands that need the not-yet-ported xarrow package (`\xrightarrow`, …) are errors too, and
+//! so is everything that would put Typst code of the author's into the document (`\iftypst`,
+//! `\includegraphics`, a length that is no length). The macros of a formula are expanded here,
+//! within limits (`macros`).
+
+mod macros;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::thread;
 
 use thiserror::Error;
-use typst::utils::Scalar;
 use typst_layout::{Page, PagedDocument};
-use typst_render::RenderOptions;
 use typst_svg::SvgOptions;
 
-use crate::export::{RasterFormat, encode};
+use crate::export::{RasterFormat, encode, render_options};
 use crate::fonts::TEXT_FAMILY;
 use crate::frame_to_scene::{BASELINE_MARKER, frame_to_scene};
 use crate::scene::{Color, Scene};
@@ -30,6 +34,17 @@ const MAX_CACHE_ENTRIES: usize = 512;
 
 /// Largest accepted font size in points.
 const MAX_FONT_SIZE_PT: f32 = 1000.0;
+
+/// Longest formula that is converted, in bytes, with its macros expanded.
+const MAX_FORMULA_BYTES: usize = 20_000;
+
+/// Address space for the stack of the thread that runs MiTeX. Its parser and converter call
+/// themselves for every nested group and for every `^`, `_` or `\displaystyle` in a row, so
+/// [`MAX_FORMULA_BYTES`] allows thousands of levels. Only the part in use takes memory.
+const MITEX_STACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Commands that copy their text into the Typst source as code.
+const TYPST_CODE_COMMANDS: [&str; 2] = ["iftypst", "includegraphics"];
 
 /// Commands of the vendored MiTeX specification that are built on the xarrow package.
 const UNSUPPORTED_COMMANDS: [&str; 19] = [
@@ -280,7 +295,7 @@ pub struct MathPng {
     /// The PNG file.
     pub png: Vec<u8>,
     /// Width to display it at, in CSS pixels (96 per inch); the PNG has more pixels than that
-    /// ([`PNG_PIXELS_PER_PT`] per point).
+    /// ([`PNG_PIXELS_PER_PT`] per point, fewer when it would be too large to hold).
     pub width_px: u32,
     /// Height to display it at, in CSS pixels.
     pub height_px: u32,
@@ -291,16 +306,12 @@ pub const PNG_PIXELS_PER_PT: f32 = 4.0;
 
 /// The page rendered as a PNG and its display size in CSS pixels.
 fn png_of(page: &Page) -> MathPng {
-    let options = RenderOptions {
-        pixel_per_pt: Scalar::new(f64::from(PNG_PIXELS_PER_PT)),
-        render_bleed: false,
-    };
+    let options = render_options(page, f64::from(PNG_PIXELS_PER_PT));
     let pixmap = typst_render::render(page, &options);
     // CSS pixels are 1/96 inch, points 1/72 inch; dividing a multiple of 96 exactly keeps whole
     // sizes whole.
-    let css = |pixels: u32| {
-        (f64::from(pixels) * 96.0 / 72.0 / f64::from(PNG_PIXELS_PER_PT)).ceil() as u32
-    };
+    let css =
+        |pixels: u32| (f64::from(pixels) * 96.0 / 72.0 / options.pixel_per_pt.get()).ceil() as u32;
     MathPng {
         png: encode(
             RasterFormat::Png,
@@ -315,8 +326,11 @@ fn png_of(page: &Page) -> MathPng {
 
 /// Typst expression (without the leading `#`) for a formula.
 fn typst_expression(latex: &str, display: bool) -> Result<String, MathError> {
-    validate(latex)?;
-    let converted = mitex::convert_math(latex, None).map_err(MathError::new)?;
+    check_length(latex)?;
+    let latex = macros::expand(latex)?;
+    check_length(&latex)?;
+    validate(&latex)?;
+    let converted = convert(&latex)?;
     // `eval` in math mode returns an inline equation. A block equation (display style) is a
     // `$ … $` expression: the spaces after the opening and before the closing `$` make it one.
     Ok(if display {
@@ -330,6 +344,30 @@ fn typst_expression(latex: &str, display: bool) -> Result<String, MathError> {
             string_literal(&converted)
         )
     })
+}
+
+fn check_length(latex: &str) -> Result<(), MathError> {
+    if latex.len() > MAX_FORMULA_BYTES {
+        return Err(MathError::new(format!(
+            "the formula is longer than {MAX_FORMULA_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Converts LaTeX to Typst math with MiTeX, on a thread with a stack for deep nesting. MiTeX
+/// panics on some invalid input; that is an error of the formula like any other.
+fn convert(latex: &str) -> Result<String, MathError> {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name("mitex".to_owned())
+            .stack_size(MITEX_STACK_BYTES)
+            .spawn_scoped(scope, || mitex::convert_math(latex, None))
+            .ok()
+            .and_then(|worker| worker.join().ok())
+    })
+    .unwrap_or_else(|| Err("the formula cannot be converted".to_owned()))
+    .map_err(MathError::new)
 }
 
 /// The Typst document whose single page is the formula. Inline formulas start with an invisible
@@ -415,6 +453,15 @@ fn validate(latex: &str) -> Result<(), MathError> {
                             }
                         }
                     }
+                    // MiTeX's specification evaluates these arguments as Typst code.
+                    "hspace" | "vspace" | "raisebox" if !starts_with_length(&latex[i..]) => {
+                        return Err(MathError::new(format!(
+                            "\\{name} needs a length in braces (pt, mm, cm, in or em)"
+                        )));
+                    }
+                    _ if TYPST_CODE_COMMANDS.contains(&name) => {
+                        return Err(MathError::new(format!("unsupported command: \\{name}")));
+                    }
                     _ if UNSUPPORTED_COMMANDS.contains(&name) => {
                         return Err(MathError::new(format!(
                             "unsupported command: \\{name} (extensible arrows are not available)"
@@ -432,7 +479,7 @@ fn validate(latex: &str) -> Result<(), MathError> {
             }
             // A comment runs to the end of the line.
             b'%' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
                     i += 1;
                 }
                 continue;
@@ -453,6 +500,22 @@ fn validate(latex: &str) -> Result<(), MathError> {
         )));
     }
     Ok(())
+}
+
+/// Whether `rest` starts with a `{length}` argument: a number and a unit that Typst has too.
+fn starts_with_length(rest: &str) -> bool {
+    let argument = rest
+        .trim_start()
+        .strip_prefix('{')
+        .and_then(|body| body.split_once('}'));
+    argument.is_some_and(|(length, _)| {
+        ["pt", "mm", "cm", "in", "em"].iter().any(|unit| {
+            length.trim().strip_suffix(unit).is_some_and(|number| {
+                let digits = number.trim_end().trim_start_matches('-');
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            })
+        })
+    })
 }
 
 /// The `{name}` that follows `\begin` / `\end` at byte offset `from`, and the offset after it.
@@ -482,6 +545,7 @@ mod tests {
             r"\leftarrow \rightarrow",
             r"é + \alpha",
             "\\begin {aligned} a &= b \\end{aligned}",
+            r"a\hspace{1cm}b\hspace { -.5 em }c\vspace{2pt}\raisebox{1.5mm}{x}",
         ];
         for latex in ok {
             assert_eq!(validate(latex), Ok(()), "{latex}");
@@ -509,6 +573,22 @@ mod tests {
             (r"\begin{pmatrix", "\\begin needs an environment name"),
             (r"A \xrightarrow{f} B", "unsupported command: \\xrightarrow"),
             (r"\xmapsto{g}", "unsupported command: \\xmapsto"),
+            // Typst code of the author's.
+            (r"\iftypst #panic() \fi", "unsupported command: \\iftypst"),
+            (
+                "a % \r\\iftypst #panic() \\fi",
+                "unsupported command: \\iftypst",
+            ),
+            (
+                r#"\includegraphics{x")#panic("}"#,
+                "unsupported command: \\includegraphics",
+            ),
+            (r"\hspace{range(9)}", "\\hspace needs a length"),
+            (r"\vspace{panic()em}", "\\vspace needs a length"),
+            (r"\raisebox{x}{y}", "\\raisebox needs a length"),
+            (r"\hspace{em}", "\\hspace needs a length"),
+            (r"\hspace 1cm", "\\hspace needs a length"),
+            (r"\hspace{1cm", "\\hspace needs a length"),
         ];
         for (latex, expected) in bad {
             let err = validate(latex).expect_err(latex);
@@ -571,6 +651,40 @@ mod tests {
         assert!(!display.contains("#01020304"));
         assert!(display.ends_with("\n#EXPR\n"));
         assert!(display.contains("size: 16pt, fill: rgb(\"#000000ff\")"));
+    }
+
+    #[test]
+    fn formulas_over_the_length_limit_are_refused_before_and_after_expansion() {
+        let longest = "x".repeat(MAX_FORMULA_BYTES);
+        assert!(typst_expression(&longest, false).is_ok());
+        let longer = format!("{longest}x");
+        // 15,000 bytes and twice a macro of 3,000.
+        let grown = format!(
+            r"{}\newcommand{{\a}}{{{}}}\a\a",
+            "z".repeat(15_000),
+            "x".repeat(3_000)
+        );
+        for latex in [longer, grown] {
+            let error = typst_expression(&latex, false).unwrap_err();
+            assert_eq!(error.message, "the formula is longer than 20000 bytes");
+        }
+        let endless = r"\newcommand{\a}{x\a}\a";
+        let error = typst_expression(endless, false).unwrap_err();
+        assert_eq!(error.message, "the macros of the formula expand too far");
+    }
+
+    #[test]
+    fn a_formula_mitex_panics_on_is_an_error() {
+        // MiTeX expects the column argument of a `tabular` to be there.
+        let error = typst_expression(r"\begin{tabular}& a\end{tabular}", false).unwrap_err();
+        assert_eq!(error.message, "the formula cannot be converted");
+    }
+
+    #[test]
+    fn deep_nesting_does_not_exhaust_the_stack() {
+        let depth = MAX_FORMULA_BYTES / 2 - 1;
+        let nested = format!("{}x{}", "{".repeat(depth), "}".repeat(depth));
+        assert!(convert(&nested).is_ok());
     }
 
     #[test]
@@ -726,6 +840,19 @@ mod tests {
         assert!(decoded.pixels().any(|pixel| pixel.0[3] == 0));
         assert!(render_math_png("a", false, 12.0).is_ok());
         assert!(render_math_png(r"\frac{", false, 12.0).is_err());
+    }
+
+    #[test]
+    fn a_formula_of_absurd_width_still_becomes_a_picture() {
+        let picture = render_math_png(r"a\hspace{9999999pt}b", false, 12.0).expect("renders");
+        let (width, _) = image::ImageReader::new(std::io::Cursor::new(&picture.png[..]))
+            .with_guessed_format()
+            .expect("format")
+            .into_dimensions()
+            .expect("png");
+        assert!(width <= 65_536, "{width}");
+        // 9,999,999 points are more than 13 million CSS pixels.
+        assert!(picture.width_px > 13_000_000, "{}", picture.width_px);
     }
 
     #[test]

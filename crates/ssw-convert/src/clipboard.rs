@@ -21,7 +21,8 @@ pub enum ClipboardError {
 pub struct CfHtml {
     /// The selected fragment (between `StartFragment` and `EndFragment`).
     pub fragment: String,
-    /// The whole HTML document (`StartHTML`..`EndHTML`).
+    /// The whole HTML document (`StartHTML`..`EndHTML`), or all that follows the header when the
+    /// payload names none.
     pub html: String,
     /// `SourceURL` header, when present.
     pub source_url: Option<String>,
@@ -50,7 +51,8 @@ pub fn build_cf_html(fragment: &str, source_url: Option<&str>) -> String {
     )
 }
 
-/// Parses a CF_HTML payload. A trailing NUL is ignored. When the header lacks fragment offsets
+/// Parses a CF_HTML payload. A trailing NUL is ignored; header lines end with CRLF, LF or a lone
+/// CR; a document offset of -1 says that there is no document around the fragment. When the header lacks fragment offsets
 /// the `<!--StartFragment-->` markers are used, and without them the whole document is the
 /// fragment.
 pub fn parse_cf_html(data: &[u8]) -> Result<CfHtml, ClipboardError> {
@@ -65,10 +67,9 @@ pub fn parse_cf_html(data: &[u8]) -> Result<CfHtml, ClipboardError> {
     while pos < data.len() {
         let line_end = data[pos..]
             .iter()
-            .position(|b| *b == b'\n')
+            .position(|b| matches!(b, b'\r' | b'\n'))
             .map_or(data.len(), |i| pos + i);
         let line = &data[pos..line_end];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         let Some(colon) = line.iter().position(|b| *b == b':') else {
             break;
         };
@@ -93,7 +94,7 @@ pub fn parse_cf_html(data: &[u8]) -> Result<CfHtml, ClipboardError> {
             }
             _ => None,
         };
-        if let Some(i) = slot {
+        if let Some(i) = slot.filter(|i| *i > 1 || value.trim() != "-1") {
             let parsed = value.trim().parse::<usize>().map_err(|_| {
                 ClipboardError::BadOffset(
                     ["StartHTML", "EndHTML", "StartFragment", "EndFragment"][i],
@@ -101,7 +102,8 @@ pub fn parse_cf_html(data: &[u8]) -> Result<CfHtml, ClipboardError> {
             })?;
             offsets[i] = Some(parsed);
         }
-        pos = line_end + 1;
+        let crlf = data[line_end..].starts_with(b"\r\n");
+        pos = line_end + if crlf { 2 } else { 1 };
     }
     if !saw_version {
         return Err(ClipboardError::MissingHeader);
@@ -215,6 +217,32 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_without_a_document_has_only_its_fragment() {
+        let payload = "Version:1.0\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:0000000089\r\nEndFragment:0000000097\r\n<b>x</b>\r\n";
+        let parsed = parse_cf_html(payload.as_bytes()).unwrap();
+        assert_eq!(parsed.fragment, "<b>x</b>");
+        assert_eq!(parsed.html, "<b>x</b>\r\n");
+    }
+
+    #[test]
+    fn header_lines_may_end_with_any_line_ending() {
+        for eol in ["\n", "\r"] {
+            let payload = [
+                "Version:0.9",
+                "StartHTML:0000000100",
+                "EndHTML:0000000115",
+                "StartFragment:0000000103",
+                "EndFragment:0000000111",
+                "<p><b>x</b></p>",
+            ]
+            .join(eol);
+            let parsed = parse_cf_html(payload.as_bytes()).unwrap();
+            assert_eq!(parsed.html, "<p><b>x</b></p>", "{eol:?}");
+            assert_eq!(parsed.fragment, "<b>x</b>", "{eol:?}");
+        }
+    }
+
+    #[test]
     fn missing_offsets_fall_back_to_markers_or_whole_document() {
         let doc = "<html><body><!--StartFragment--><i>q</i><!--EndFragment--></body></html>";
         let marker =
@@ -256,11 +284,11 @@ mod tests {
                 ClipboardError::BadOffset("StartHTML"),
             ),
             (
-                b"Version:0.9\r\nEndHTML:-1\r\n".to_vec(),
+                b"Version:0.9\r\nEndHTML:-2\r\n".to_vec(),
                 ClipboardError::BadOffset("EndHTML"),
             ),
             (
-                b"Version:0.9\r\nStartFragment:x\r\n".to_vec(),
+                b"Version:0.9\r\nStartFragment:-1\r\n".to_vec(),
                 ClipboardError::BadOffset("StartFragment"),
             ),
             (

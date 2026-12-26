@@ -1,60 +1,52 @@
 //! Task lists: toggling checkboxes and keeping completed items at the end of their list.
 
-use crate::edit::{Edit, Selection, Transaction};
+use crate::edit::{Assoc, Edit, Selection, Transaction};
 use crate::markdown::ast::{Block, BlockKind};
 use crate::text::TextRange;
 
 use super::Ctx;
-use super::lists::{ItemRef, all_items, finish};
+use super::lists::{ItemRef, all_items, finish, shift_content};
 
 fn is_checked(item: &Block) -> bool {
     matches!(item.kind, BlockKind::ListItem { task: Some(t), .. } if t.checked)
 }
 
-fn box_text(checked: bool) -> &'static str {
-    if checked { "[x]" } else { "[ ]" }
+/// Changes the state character between the brackets of `checkbox`.
+fn flip(checkbox: TextRange, checked: bool) -> Edit {
+    let state = TextRange::new(checkbox.start + 1, checkbox.end - 1);
+    Edit::replace(state, if checked { "x" } else { " " })
 }
 
 /// The items of one list after reordering: output slot `s` holds the item `order[s]`; the text
-/// between items stays where it is. Ordered lists keep the marker of each slot, so the numbers
-/// stay in sequence.
+/// between items stays where it is.
 struct Reorder {
     /// Source range from the first item's start to the last item's end.
     span: TextRange,
     /// Source range of every item in source order.
     ranges: Vec<TextRange>,
-    /// Marker range of every item in source order.
-    markers: Vec<TextRange>,
-    ordered: bool,
     order: Vec<usize>,
+    /// What changes inside every item (in source order) on its way to its slot: the flipped
+    /// checkboxes and, in an ordered list, its number (every slot keeps its own, so the numbers
+    /// stay in sequence) with the indentation of the lines below it.
+    edits: Vec<Vec<Edit>>,
 }
 
 impl Reorder {
-    /// Length of item `k` when it is placed in `slot`.
-    fn placed_len(&self, slot: usize, k: usize) -> usize {
-        if self.ordered {
-            self.ranges[k].len() - self.markers[k].len() + self.markers[slot].len()
-        } else {
-            self.ranges[k].len()
-        }
+    /// Length of item `k` in its slot.
+    fn placed_len(&self, k: usize) -> usize {
+        let delta: isize = self.edits[k].iter().map(Edit::delta).sum();
+        self.ranges[k].len().saturating_add_signed(delta)
     }
 
-    /// The reordered text of the span, with the checkboxes of `flips` already changed.
-    fn text(&self, ctx: Ctx<'_>, flips: &[(TextRange, bool)]) -> String {
+    /// The reordered text of the span.
+    fn text(&self, ctx: Ctx<'_>) -> String {
         let mut out = String::new();
         for (slot, &k) in self.order.iter().enumerate() {
             let range = self.ranges[k];
             let mut chunk = ctx.slice(range).into_owned();
-            for (checkbox, checked) in flips.iter().rev() {
-                if range.contains_range(*checkbox) {
-                    let at = checkbox.start - range.start;
-                    chunk.replace_range(at..at + checkbox.len(), box_text(*checked));
-                }
-            }
-            if self.ordered {
-                let marker = self.markers[k];
-                let at = marker.start - range.start;
-                chunk.replace_range(at..at + marker.len(), &ctx.slice(self.markers[slot]));
+            for edit in self.edits[k].iter().rev() {
+                let (start, end) = (edit.range.start - range.start, edit.range.end - range.start);
+                chunk.replace_range(start..end, &edit.text);
             }
             out.push_str(&chunk);
             if let Some(next) = self.ranges.get(slot + 1) {
@@ -72,7 +64,7 @@ impl Reorder {
                 + (0..slot)
                     .map(|s| {
                         let gap = self.ranges[s + 1].start - self.ranges[s].end;
-                        self.placed_len(s, self.order[s]) + gap
+                        self.placed_len(self.order[s]) + gap
                     })
                     .sum::<usize>()
         };
@@ -83,15 +75,9 @@ impl Reorder {
             .find(|(_, r)| r.touches(offset))
         {
             let slot = self.order.iter().position(|&o| o == k).unwrap_or(k);
-            let rel = offset - range.start;
-            let rel = if !self.ordered {
-                rel
-            } else if rel >= self.markers[k].len() {
-                rel - self.markers[k].len() + self.markers[slot].len()
-            } else {
-                rel.min(self.markers[slot].len())
-            };
-            return slot_start(slot) + rel;
+            let here = Selection::caret(offset);
+            let inside = Transaction::new(self.edits[k].clone(), here, here);
+            return slot_start(slot) + inside.map_offset(offset, Assoc::After) - range.start;
         }
         let gap_after = self
             .ranges
@@ -99,7 +85,7 @@ impl Reorder {
             .rposition(|r| r.end < offset)
             .unwrap_or_default();
         slot_start(gap_after)
-            + self.placed_len(gap_after, self.order[gap_after])
+            + self.placed_len(self.order[gap_after])
             + (offset - self.ranges[gap_after].end)
     }
 }
@@ -138,18 +124,18 @@ pub fn toggle_task(ctx: Ctx<'_>, sort_completed: bool) -> Option<Transaction> {
         .filter_map(|i| i.checkbox().map(|t| (t.checkbox, target)))
         .collect();
     let reorders = if sort_completed {
-        reorders_for(&flipped, target)
+        reorders_for(ctx, &flipped, &flips, target)
     } else {
         Vec::new()
     };
 
     let mut edits: Vec<Edit> = reorders
         .iter()
-        .map(|r| Edit::replace(r.span, r.text(ctx, &flips)))
+        .map(|r| Edit::replace(r.span, r.text(ctx)))
         .collect();
     for (checkbox, checked) in &flips {
         if !reorders.iter().any(|r| r.span.contains_range(*checkbox)) {
-            edits.push(Edit::replace(*checkbox, box_text(*checked)));
+            edits.push(flip(*checkbox, *checked));
         }
     }
     edits.sort_by_key(|e| e.range.start);
@@ -165,7 +151,12 @@ pub fn toggle_task(ctx: Ctx<'_>, sort_completed: bool) -> Option<Transaction> {
 
 /// Works out the new item order of every list holding a flipped item. Lists nested inside the
 /// span of an already reordered list are not reordered on their own.
-fn reorders_for(flipped: &[ItemRef<'_>], target: bool) -> Vec<Reorder> {
+fn reorders_for(
+    ctx: Ctx<'_>,
+    flipped: &[ItemRef<'_>],
+    flips: &[(TextRange, bool)],
+    target: bool,
+) -> Vec<Reorder> {
     let mut lists: Vec<&Block> = Vec::new();
     for item in flipped {
         if !lists.iter().any(|l| std::ptr::eq(*l, item.list)) {
@@ -193,12 +184,31 @@ fn reorders_for(flipped: &[ItemRef<'_>], target: bool) -> Vec<Reorder> {
         if order.iter().enumerate().any(|(slot, &k)| slot != k) {
             let ranges: Vec<TextRange> = list.children.iter().map(|c| c.range).collect();
             let span = TextRange::new(ranges[0].start, ranges[ranges.len() - 1].end);
+            let mut edits: Vec<Vec<Edit>> = ranges
+                .iter()
+                .map(|range| {
+                    let inside = flips.iter().filter(|(c, _)| range.contains_range(*c));
+                    inside.map(|(c, checked)| flip(*c, *checked)).collect()
+                })
+                .collect();
+            if matches!(list.kind, BlockKind::List { ordered: true, .. }) {
+                let text = ctx.slice(TextRange::new(0, ctx.buffer.len()));
+                for (slot, &k) in order.iter().enumerate() {
+                    let [own, new] = [k, slot].map(|i| {
+                        let marker = list.children[i].markers[0];
+                        TextRange::new(marker.start, marker.end - 1)
+                    });
+                    let grown = new.len() as isize - own.len() as isize;
+                    edits[k].push(Edit::replace(own, ctx.slice(new)));
+                    edits[k].extend(shift_content(&text, &[(&list.children[k], grown)]));
+                    edits[k].sort_by_key(|e| (e.range.start, e.range.end));
+                }
+            }
             reorders.push(Reorder {
                 span,
                 ranges,
-                markers: list.children.iter().map(|c| c.markers[0]).collect(),
-                ordered: matches!(list.kind, BlockKind::List { ordered: true, .. }),
                 order,
+                edits,
             });
         }
     }
@@ -337,6 +347,20 @@ mod tests {
     fn ordered_task_lists_keep_their_numbers_in_sequence() {
         check("1. [ ] a‸\n2. [ ] b", "1. [ ] b\n2. [x] a‸", toggle(true));
         check("9. [ ] a‸\n10. [ ] b", "9. [ ] b\n10. [x] a‸", toggle(true));
+    }
+
+    #[test]
+    fn content_stays_inside_an_ordered_item_that_moves_to_a_wider_or_narrower_marker() {
+        check(
+            "9. [ ] a\n   c‸\n\n   - d\n10. [ ] b",
+            "9. [ ] b\n10. [x] a\n    c‸\n\n    - d",
+            toggle(true),
+        );
+        check(
+            "9. [x] a\n10. [x] b\n    - c‸",
+            "9. [ ] b\n   - c‸\n10. [x] a",
+            toggle(true),
+        );
     }
 
     #[test]

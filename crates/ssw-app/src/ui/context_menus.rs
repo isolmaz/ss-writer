@@ -17,6 +17,7 @@ use ssw_core::i18n::{Arg, Localizer};
 use ssw_core::keymap::Keymap;
 use ssw_core::markdown::ast::CalloutKind;
 use ssw_core::ops::blocks;
+use ssw_core::settings::NewFileLocation;
 use ssw_core::text::TextRange;
 use ssw_io::encoding::{LineEnding, TextEncoding, TextFormat};
 use ssw_io::fileops::{self, FileOpError, NameError};
@@ -27,21 +28,33 @@ use ssw_ui::editor::spell::SpellCheck;
 use ssw_ui::geometry::{Point, Rect};
 use ssw_ui::services::{
     ClipboardContent, MessageBoxButtons, MessageBoxIcon, MessageBoxOptions, MessageBoxResult,
+    RecycleOutcome,
 };
 use ssw_ui::shell::sidebar::{HeaderMenu, NodeKey, SidebarEntry, SidebarEvent};
 use ssw_ui::shell::statusbar::{StatusEvent, language_label};
-use ssw_ui::shell::tabs::{TabMenu, TabsEvent};
+use ssw_ui::shell::tabs::{TabAction, TabMenu, TabsEvent};
 use ssw_ui::shell::titlebar::TitleEvent;
 use ssw_win::menus::{MenuEntry, MenuItem, MenuModel, Submenu};
 
 use CommandId as C;
 
-use super::controller::{Browsed, Controller, WindowCell};
+use super::controller::{Browsed, CloseOutcome, Controller, WindowCell};
 use super::export::DiagramFormat;
 use super::menus::menu_id;
 use super::shell_view::{ShellAction, ShellView};
-use crate::documents::{DocEntry, DocError, DocMode, Source, canonical_path};
+use crate::documents::{DocEntry, DocError, DocMode, Source, canonical_path, is_within};
 use crate::workers::WindowId;
+
+/// Why an operation on a file or folder of the sidebar failed.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum EntryError {
+    /// The operation itself failed.
+    #[error(transparent)]
+    File(#[from] FileOpError),
+    /// Another open document holds the new path.
+    #[error("{} is open in another tab", .0.display())]
+    Held(PathBuf),
+}
 
 /// Ids of menu items that are not commands start here (above every command id).
 const EXTRA_ID_BASE: u32 = 100_000;
@@ -51,7 +64,7 @@ const EXTRA_ID_BASE: u32 = 100_000;
 pub enum Action {
     /// Run a command in the window.
     Command(CommandId),
-    /// Make tab `key` the active one, then run a tab command on it.
+    /// Run a tab command on tab `key`; the active tab stays the active one.
     TabCommand {
         /// The tab the menu was opened on.
         key: u64,
@@ -748,10 +761,7 @@ impl Controller {
             Action::Command(command) => {
                 self.run_command(window, command);
             }
-            Action::TabCommand { key, command } => {
-                cell.view.borrow_mut().activate_tab(key);
-                self.run_command(window, command);
-            }
+            Action::TabCommand { key, command } => self.run_tab_command(&cell, key, command),
             Action::Sidebar { command, target } => self.sidebar_command(&cell, command, target),
             Action::Spell { range, replacement } => {
                 if let Some(editor) = cell.view.borrow_mut().active_editor_mut() {
@@ -830,9 +840,11 @@ impl Controller {
         // The menu is only offered for an active document.
         if let Some(entry) = entry
             && (!entry.is_dirty() || self.confirm_discarding(&entry))
-            && let Err(error) = self.docs().reload_as(&entry, encoding)
         {
-            self.report(&error);
+            match self.docs().reload_as(&entry, encoding) {
+                Ok(()) => self.forget_title(entry.id()),
+                Err(error) => self.report(&error),
+            }
         }
     }
 
@@ -875,6 +887,12 @@ impl Controller {
                 self.drop_entry(cell, source, target_folder, copy);
                 None
             }
+            SidebarEvent::DragReleased { source, at, .. } => {
+                if let Some(path) = Self::tree_path(cell, source) {
+                    self.link_dropped_entry(cell, &path, at);
+                }
+                None
+            }
             SidebarEvent::RenameCancelled(_)
             | SidebarEvent::ContextMenu { .. }
             | SidebarEvent::HeaderMenu { .. } => None,
@@ -888,6 +906,78 @@ impl Controller {
             .borrow()
             .as_ref()
             .and_then(|paths| paths.path(key))
+    }
+
+    /// Runs a command of the tab menu (close, close others, close to the right, copy path,
+    /// reveal) on the tab `key` of `cell`. Closing several tabs ends with the first one the user
+    /// cancels.
+    pub(super) fn run_tab_command(&self, cell: &Rc<WindowCell>, key: u64, command: CommandId) {
+        if matches!(
+            command,
+            CommandId::TabCopyPath | CommandId::TabRevealInExplorer
+        ) {
+            let path = cell.view.borrow().tab(key).and_then(|tab| tab.entry.path());
+            if let Some(path) = path {
+                if command == CommandId::TabCopyPath {
+                    self.copy_text(path.to_string_lossy().into_owned());
+                } else {
+                    let _ = self.shell.borrow_mut().reveal_in_explorer(&path);
+                }
+            }
+            return;
+        }
+        let others = match command {
+            CommandId::TabCloseOthers => Some(TabAction::CloseOthers),
+            CommandId::TabCloseToRight => Some(TabAction::CloseToRight),
+            _ => None,
+        };
+        let targets = others.map_or_else(
+            || vec![key],
+            |action| {
+                let view = cell.view.borrow();
+                view.titlebar().tabs().close_targets(action, key)
+            },
+        );
+        for target in targets {
+            if self.close_tab(cell, target) == CloseOutcome::Cancelled {
+                break;
+            }
+        }
+    }
+
+    /// File → New in a window with a workspace (spec §4.4): the next free `Untitled.md` in the
+    /// folder selected in the sidebar, or in the default folder if the settings say so. It opens
+    /// in a tab and its inline rename starts. False in a window without a workspace.
+    pub(super) fn new_workspace_file(&self, cell: &Rc<WindowCell>) -> bool {
+        let Some(root) = Self::tree_path(cell, 0) else {
+            return false;
+        };
+        let default_folder = {
+            let settings = self.settings();
+            let general = &settings.general;
+            (general.new_file_location == NewFileLocation::DefaultFolder)
+                .then(|| general.default_folder.as_deref().map(PathBuf::from))
+                .flatten()
+        };
+        let selected = selected_sidebar_entry(&cell.view.borrow()).and_then(|(key, folder)| {
+            Self::tree_path(cell, key).and_then(|path| {
+                if folder {
+                    Some(path)
+                } else {
+                    path.parent().map(Path::to_path_buf)
+                }
+            })
+        });
+        let dir = default_folder.or(selected).unwrap_or(root);
+        let fs = self.docs().env().fs.clone();
+        match fileops::new_untitled_file(fs.as_ref(), &dir, "md") {
+            Ok(created) => {
+                self.open_path(cell, &created, true);
+                self.reveal_new_entry(cell, &created);
+            }
+            Err(error) => self.report_file_op(error),
+        }
+        true
     }
 
     /// A sidebar command from the palette or a shortcut: runs on the selected entry of the
@@ -956,7 +1046,7 @@ impl Controller {
             S::Rename => cell.view.borrow_mut().request_rename(key),
             S::Duplicate => match fileops::duplicate(fs.as_ref(), &path) {
                 Ok(_) => self.refresh_sidebars(),
-                Err(error) => self.report_file_op(&error),
+                Err(error) => self.report_file_op(error),
             },
             S::Delete => self.delete_entry(cell, &path),
             S::RevealInExplorer => {
@@ -982,7 +1072,7 @@ impl Controller {
                 };
                 match created {
                     Ok(created) => self.reveal_new_entry(cell, &created),
-                    Err(error) => self.report_file_op(&error),
+                    Err(error) => self.report_file_op(error),
                 }
             }
             S::CollapseAll | S::ExpandAll => {
@@ -998,17 +1088,19 @@ impl Controller {
     }
 
     /// Selects a freshly created entry and opens its inline rename box (a new file in a
-    /// collapsed folder is not visible: it opens in a tab instead).
+    /// collapsed folder or a hidden sidebar is not visible: it opens in a tab instead).
     fn reveal_new_entry(&self, cell: &Rc<WindowCell>, created: &Path) {
         self.refresh_sidebars();
         let key = cell.tree.borrow().as_ref().map(|paths| paths.key(created));
         // The entry is selected where it is visible; a sidebar that does not show it (or no
         // sidebar at all) leaves `revealed` empty.
         let revealed = key.filter(|&key| {
-            cell.view.borrow_mut().sidebar_mut().is_some_and(|sidebar| {
-                let shown = sidebar.entry(key).is_some();
-                shown.then(|| sidebar.select_key(key)).is_some()
-            })
+            let mut view = cell.view.borrow_mut();
+            let visible = view.layout().rects().sidebar.is_some();
+            view.sidebar_mut()
+                .filter(|sidebar| visible && sidebar.entry(key).is_some())
+                .map(|sidebar| sidebar.select_key(key))
+                .is_some()
         });
         match revealed {
             Some(key) => cell.view.borrow_mut().request_rename(key),
@@ -1024,34 +1116,44 @@ impl Controller {
         let Some(old) = Self::tree_path(cell, key) else {
             return;
         };
-        let old_canonical = canonical_path(&old);
-        let fs = self.docs().env().fs.clone();
-        // What links to the entry has to be looked up while the index still knows the old name.
-        let plan = self.plan_link_updates(cell, &old);
-        match fileops::rename(fs.as_ref(), &old, name) {
-            Ok(new) => {
-                self.rebind_open_documents(&old_canonical, &canonical_path(&new));
-                self.refresh_sidebars();
-                self.offer_link_updates(plan, &new);
-            }
-            Err(error) => self.report_file_op(&error),
+        let root = Self::tree_path(cell, 0);
+        if let Err(error) = self.rename_path(root.as_deref(), &old, name) {
+            self.report_file_op(error);
         }
+    }
+
+    /// Renames the file or folder `old` to `name` in its folder, unless another open document
+    /// holds that path. Open documents follow, and so do the links to it in the workspace `root`,
+    /// on request.
+    pub(super) fn rename_path(
+        &self,
+        root: Option<&Path>,
+        old: &Path,
+        name: &str,
+    ) -> Result<(), EntryError> {
+        fileops::validate_name(name).map_err(FileOpError::from)?;
+        if let Some(held) = self.docs().held_target(old, &old.with_file_name(name)) {
+            return Err(EntryError::Held(held));
+        }
+        let old_canonical = canonical_path(old);
+        // What links to the entry has to be looked up while the index still knows the old name.
+        let plan = self.plan_link_updates(root, old);
+        let new = fileops::rename(self.docs().env().fs.as_ref(), old, name)?;
+        self.rebind_open_documents(&old_canonical, &canonical_path(&new));
+        self.refresh_sidebars();
+        self.offer_link_updates(plan, &new);
+        Ok(())
     }
 
     /// Points the documents inside `old` (the file itself, or a renamed folder) at `new`.
     pub(super) fn rebind_open_documents(&self, old: &Path, new: &Path) {
         for entry in self.docs().all() {
-            let Some(path) = entry.path() else {
+            let Some(path) = entry.path().filter(|path| is_within(old, path)) else {
                 continue;
             };
-            let Ok(rest) = path.strip_prefix(old) else {
-                continue;
-            };
-            let target = if rest.as_os_str().is_empty() {
-                new.to_path_buf()
-            } else {
-                new.join(rest)
-            };
+            // The document can have kept another spelling of a folder another program renamed.
+            let mut target = new.to_path_buf();
+            target.extend(path.components().skip(old.components().count()));
             if let Err(error) = self.docs().rebind_path(&entry, &target) {
                 self.report(&error);
             }
@@ -1075,10 +1177,15 @@ impl Controller {
         if !matches!(answer, Ok(MessageBoxResult::Yes)) {
             return;
         }
-        let fs = self.docs().env().fs.clone();
-        match fileops::recycle(fs.as_ref(), &[path.to_path_buf()]) {
-            Ok(()) => self.refresh_sidebars(),
-            Err(error) => self.report(&DocError::Fs(error)),
+        // The system may ask before it deletes for good, and the windows get messages meanwhile.
+        let outcome = self.shell.borrow_mut().recycle(path);
+        match outcome {
+            Ok(RecycleOutcome::Deleted) => self.refresh_sidebars(),
+            Ok(RecycleOutcome::Declined) => {}
+            Err(_) => self.show_error(
+                self.i18n()
+                    .format("panels-delete-failed", &[("name", Arg::Str(&name))]),
+            ),
         }
         self.refresh(cell);
     }
@@ -1104,10 +1211,19 @@ impl Controller {
     }
 
     /// Tells the user why a file operation failed.
-    pub(super) fn report_file_op(&self, error: &FileOpError) {
+    pub(super) fn report_file_op(&self, error: impl Into<EntryError>) {
+        self.show_error(self.file_op_message(&error.into()));
+    }
+
+    /// Why a file operation failed, in the user's language.
+    pub(super) fn file_op_message(&self, error: &EntryError) -> String {
         let i18n = self.i18n();
-        let message = match error {
-            FileOpError::Name(name) => match name {
+        match error {
+            EntryError::Held(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                i18n.format("panels-error-target-open", &[("name", Arg::Str(&name))])
+            }
+            EntryError::File(FileOpError::Name(name)) => match name {
                 NameError::Empty => i18n.text("panels-name-empty"),
                 NameError::TooLong => i18n.text("panels-name-too-long"),
                 NameError::InvalidChar(found) => i18n.format(
@@ -1119,16 +1235,8 @@ impl Controller {
                 }
                 NameError::TrailingDotOrSpace => i18n.text("panels-name-trailing"),
             },
-            FileOpError::IntoSelf(_) => i18n.text("panels-error-into-self"),
-            FileOpError::Fs(fs) => {
-                return self.report(&DocError::Fs(fs.clone()));
-            }
-        };
-        let _ = self.dialogs.borrow_mut().message_box(&MessageBoxOptions {
-            title: i18n.text("window-error-title"),
-            message,
-            buttons: MessageBoxButtons::Ok,
-            icon: Some(MessageBoxIcon::Error),
-        });
+            EntryError::File(FileOpError::IntoSelf(_)) => i18n.text("panels-error-into-self"),
+            EntryError::File(FileOpError::Fs(fs)) => DocError::Fs(fs.clone()).message(i18n),
+        }
     }
 }

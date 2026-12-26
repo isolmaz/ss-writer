@@ -22,7 +22,9 @@
 //! - [`print`]: pages as vectors through `ID2D1PrintControl`, the XPS file target and the print
 //!   dialog seam.
 //! - [`tsf`]: the Text Services Framework text store (IME, dictation, emoji panel, reconversion).
-//! - [`caret`]: the hidden system caret that tracks the drawn caret for accessibility tools.
+//! - [`caret`]: the hidden system caret that tracks the drawn caret for accessibility tools, and
+//!   the caret blink rate of the user.
+//! - [`file_icons`]: the icons Explorer shows for file types.
 //! - [`instance`], [`jumplist`], [`taskbar`], [`assoc`], [`menus`], [`spell`]: single instance,
 //!   Jump List, taskbar progress, file association queries, native popup menus and the spell
 //!   checker.
@@ -46,6 +48,7 @@ pub mod dpi;
 pub mod dragdrop;
 pub mod dwrite;
 pub mod fault;
+pub mod file_icons;
 pub mod fonts;
 pub mod gfx;
 pub mod instance;

@@ -1,6 +1,6 @@
 //! UI language and locale-aware formatting of numbers, dates and file sizes.
 
-use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{
     DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx,
     GetNumberFormatEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage, LCIDToLocaleName,
@@ -9,6 +9,9 @@ use windows::Win32::Globalization::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::LOCALE_NAME_MAX_LENGTH;
+use windows::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::com::{from_wide, to_wide};
@@ -19,6 +22,14 @@ const SORT_DEFAULT: u32 = 0;
 
 /// The locale used when Windows names none.
 const FALLBACK_TAG: &str = "en-US";
+
+/// The last year a date is shown for.
+const LAST_YEAR: u16 = 9999;
+
+/// Seconds between 1601-01-01, where file times begin, and the Unix epoch.
+const UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
+/// The 100 ns ticks of a file time per second.
+const TICKS_PER_SECOND: i64 = 10_000_000;
 
 /// Binary prefixes used for file sizes.
 const SIZE_UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -48,6 +59,67 @@ pub fn local_today() -> (u16, u16, u16) {
     // SAFETY: pure query that fills the returned struct.
     let now = unsafe { GetLocalTime() };
     (now.wYear, now.wMonth, now.wDay)
+}
+
+/// The date in the local time zone at `filetime` (100 ns ticks since 1601-01-01 UTC, as Windows
+/// stores file times) as `(year, month, day)`, by the daylight saving rules in force on that
+/// date. `None` outside the years 1601 to 9999.
+#[must_use]
+pub fn local_date(filetime: u64) -> Option<(u16, u16, u16)> {
+    date_in_zone(filetime, None)
+}
+
+/// The date and the time of day in the local time zone at `unix_seconds` as
+/// `(year, month, day, hour, minute)`; the rules of [`local_date`] apply.
+#[must_use]
+pub fn local_date_time(unix_seconds: i64) -> Option<(u16, u16, u16, u16, u16)> {
+    date_time_in_zone(unix_seconds, None)
+}
+
+/// [`local_date`] in `zone`; `None` is the time zone of the system.
+fn date_in_zone(
+    filetime: u64,
+    zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>,
+) -> Option<(u16, u16, u16)> {
+    let local = time_in_zone(filetime, zone)?;
+    Some((local.wYear, local.wMonth, local.wDay))
+}
+
+/// [`local_date_time`] in `zone`; `None` is the time zone of the system.
+fn date_time_in_zone(
+    unix_seconds: i64,
+    zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>,
+) -> Option<(u16, u16, u16, u16, u16)> {
+    let filetime = unix_seconds
+        .checked_add(UNIX_EPOCH_SECONDS)
+        .and_then(|seconds| seconds.checked_mul(TICKS_PER_SECOND))
+        .and_then(|ticks| u64::try_from(ticks).ok())?;
+    let local = time_in_zone(filetime, zone)?;
+    Some((
+        local.wYear,
+        local.wMonth,
+        local.wDay,
+        local.wHour,
+        local.wMinute,
+    ))
+}
+
+/// The time at `filetime` on the clocks of `zone`; `None` outside the years 1601 to 9999.
+fn time_in_zone(filetime: u64, zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>) -> Option<SYSTEMTIME> {
+    // The two 32-bit halves; truncation is the intent.
+    let time = FILETIME {
+        dwLowDateTime: filetime as u32,
+        dwHighDateTime: (filetime >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: every pointer is to a live struct of the expected type; a null zone means the
+    // one of the system.
+    unsafe {
+        FileTimeToSystemTime(&time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(zone.map(std::ptr::from_ref), &utc, &mut local).ok()?;
+    }
+    (local.wYear <= LAST_YEAR).then_some(local)
 }
 
 /// [`tag_from_langid`], or [`FALLBACK_TAG`] for an id without a locale name.
@@ -238,6 +310,104 @@ impl Locale {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Time::EnumDynamicTimeZoneInformation;
+
+    /// The time zone Windows knows as `key`, with its rules of every year.
+    fn zone(key: &str) -> DYNAMIC_TIME_ZONE_INFORMATION {
+        (0..)
+            .map_while(|index| {
+                let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+                // SAFETY: the struct is writable; an index past the last zone is an error code.
+                let result = unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) };
+                (result == 0).then_some(zone)
+            })
+            .find(|zone| from_wide(&zone.TimeZoneKeyName) == key)
+            .expect("a time zone of every Windows")
+    }
+
+    /// The `FILETIME` ticks of a Unix time in seconds.
+    fn ticks(unix_seconds: u64) -> u64 {
+        (unix_seconds + 11_644_473_600) * 10_000_000
+    }
+
+    #[test]
+    fn a_file_time_is_shown_as_the_date_of_the_time_zone() {
+        let (utc, berlin) = (zone("UTC"), zone("W. Europe Standard Time"));
+        // 2020-01-01 22:30 and 23:30 UTC: one hour ahead in winter.
+        assert_eq!(
+            date_in_zone(ticks(1_577_917_800), Some(&berlin)),
+            Some((2020, 1, 1))
+        );
+        assert_eq!(
+            date_in_zone(ticks(1_577_921_400), Some(&berlin)),
+            Some((2020, 1, 2))
+        );
+        assert_eq!(
+            date_in_zone(ticks(1_577_921_400), Some(&utc)),
+            Some((2020, 1, 1))
+        );
+        // 2020-07-01 22:30 UTC: two hours ahead in summer, whatever the season is today.
+        assert_eq!(
+            date_in_zone(ticks(1_593_642_600), Some(&berlin)),
+            Some((2020, 7, 2))
+        );
+    }
+
+    #[test]
+    fn a_file_time_follows_the_daylight_saving_rules_of_its_own_year() {
+        let new_york = zone("Eastern Standard Time");
+        // 04:30 UTC on 21 March: summer time started in April until 2006 (five hours behind)
+        // and starts on the second Sunday of March since 2007 (four hours behind).
+        assert_eq!(
+            date_in_zone(ticks(1_142_915_400), Some(&new_york)),
+            Some((2006, 3, 20))
+        );
+        assert_eq!(
+            date_in_zone(ticks(1_269_145_800), Some(&new_york)),
+            Some((2010, 3, 21))
+        );
+    }
+
+    #[test]
+    fn a_unix_time_is_shown_as_the_date_and_time_of_the_time_zone() {
+        let (utc, berlin) = (zone("UTC"), zone("W. Europe Standard Time"));
+        // 2020-01-01 23:30:59 UTC, one hour ahead in winter; 2020-07-01 22:30 UTC, two hours
+        // ahead in summer.
+        for (seconds, expected) in [
+            (1_577_921_459, (2020, 1, 2, 0, 30)),
+            (1_593_642_600, (2020, 7, 2, 0, 30)),
+        ] {
+            assert_eq!(date_time_in_zone(seconds, Some(&berlin)), Some(expected));
+        }
+        assert_eq!(
+            date_time_in_zone(1_577_921_459, Some(&utc)),
+            Some((2020, 1, 1, 23, 30))
+        );
+        assert_eq!(
+            date_time_in_zone(-1, Some(&utc)),
+            Some((1969, 12, 31, 23, 59))
+        );
+        // Before 1601, after 9999, and seconds no file time can hold.
+        for seconds in [-11_644_473_601, 253_402_300_800, i64::MIN, i64::MAX] {
+            assert_eq!(date_time_in_zone(seconds, Some(&utc)), None, "{seconds}");
+        }
+        assert_eq!(local_date_time(i64::MAX), None);
+    }
+
+    #[test]
+    fn a_file_time_without_a_date_to_show_has_none() {
+        let (utc, new_york) = (zone("UTC"), zone("Eastern Standard Time"));
+        assert_eq!(date_in_zone(0, Some(&utc)), Some((1601, 1, 1)));
+        // Still the year 1600 in New York, which Windows has no date for.
+        assert_eq!(date_in_zone(0, Some(&new_york)), None);
+        // 9999-12-31 and the day after.
+        assert_eq!(
+            date_in_zone(ticks(253_402_214_400), Some(&utc)),
+            Some((9999, 12, 31))
+        );
+        assert_eq!(date_in_zone(ticks(253_402_300_800), Some(&utc)), None);
+        assert_eq!(local_date(u64::MAX), None);
+    }
 
     #[test]
     fn language_ids_map_to_bcp47_tags() {

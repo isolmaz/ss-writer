@@ -13,7 +13,10 @@ use crate::text::TextLayoutEngine;
 use crate::theme::Theme;
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 
-use super::{Control, FONT_SIZE, ICON_SIZE, draw_left_centered, glyph, layout_line, paint_overlay};
+use super::{
+    Control, FONT_SIZE, ICON_SIZE, draw_left_centered, glyph, layout_line, paint_overlay,
+    text_on_fill,
+};
 
 /// Height of an item row.
 pub const ITEM_HEIGHT: f32 = 32.0;
@@ -161,6 +164,8 @@ pub struct Menu {
     label: String,
     entries: Vec<MenuEntry>,
     origin: Point,
+    /// The window every level stays inside; empty until the menu is arranged.
+    area: Rect,
     open: bool,
     /// The highlighted row of each open level; a submenu is open for every level after the first.
     levels: Vec<Option<usize>>,
@@ -176,6 +181,7 @@ impl Menu {
             label: label.into(),
             entries,
             origin: Point::ZERO,
+            area: Rect::ZERO,
             open: false,
             levels: Vec::new(),
             events: Vec::new(),
@@ -238,6 +244,24 @@ impl Menu {
         }
     }
 
+    /// `origin` moved so that a level of `size` is inside the window: a menu opened near its
+    /// bottom or right edge has no row out of reach.
+    fn keep_inside(&self, origin: Point, size: Size) -> Point {
+        if self.area.is_empty() {
+            return origin;
+        }
+        Point::new(
+            origin
+                .x
+                .min(self.area.right() - size.width)
+                .max(self.area.x),
+            origin
+                .y
+                .min(self.area.bottom() - size.height)
+                .max(self.area.y),
+        )
+    }
+
     fn layout(&self, engine: &dyn TextLayoutEngine, theme: &Theme) -> Vec<Level> {
         let mut levels: Vec<Level> = Vec::with_capacity(self.levels.len());
         for depth in 0..self.levels.len() {
@@ -272,18 +296,21 @@ impl Menu {
                     })
                 }
             };
+            let row_height = |entry: &MenuEntry| match entry {
+                MenuEntry::Item(_) => ITEM_HEIGHT,
+                MenuEntry::Separator => SEPARATOR_HEIGHT,
+            };
+            let height = entries.iter().map(row_height).sum::<f32>() + 2.0 * PADDING;
+            let origin = self.keep_inside(origin, Size::new(width, height));
             let mut y = origin.y + PADDING;
             let mut rows = Vec::with_capacity(entries.len());
             for entry in entries {
-                let height = match entry {
-                    MenuEntry::Item(_) => ITEM_HEIGHT,
-                    MenuEntry::Separator => SEPARATOR_HEIGHT,
-                };
+                let height = row_height(entry);
                 rows.push(Rect::new(origin.x, y, width, height));
                 y += height;
             }
             levels.push(Level {
-                rect: Rect::new(origin.x, origin.y, width, y + PADDING - origin.y),
+                rect: Rect::new(origin.x, origin.y, width, height),
                 rows,
                 check_column,
             });
@@ -379,11 +406,7 @@ impl Menu {
             vk::LEFT if depth > 0 => {
                 self.levels.pop();
             }
-            vk::RETURN | vk::SPACE => {
-                if let Some(row) = self.levels[depth] {
-                    self.activate(cx, depth, row);
-                }
-            }
+            vk::RETURN => self.activate_highlighted(cx),
             vk::ESCAPE if depth > 0 => {
                 self.levels.pop();
             }
@@ -393,10 +416,23 @@ impl Menu {
         cx.invalidate_all();
     }
 
+    fn activate_highlighted(&mut self, cx: &mut EventCx) {
+        let depth = self.levels.len() - 1;
+        if let Some(row) = self.levels[depth] {
+            self.activate(cx, depth, row);
+        }
+    }
+
     fn text(&mut self, cx: &mut EventCx, typed: &str) {
         let Some(letter) = typed.chars().next() else {
             return;
         };
+        // Space acts on its character, not on the key: a menu that closed on the key would leave
+        // the character to the document behind it.
+        if letter == ' ' {
+            self.activate_highlighted(cx);
+            return;
+        }
         let depth = self.levels.len() - 1;
         let found = self.level_entries(depth).iter().position(|entry| {
             matches!(entry, MenuEntry::Item(item)
@@ -468,7 +504,7 @@ impl Menu {
             return false;
         };
         match action {
-            AccessAction::Invoke if !has_submenu => {
+            AccessAction::Invoke | AccessAction::Toggle if !has_submenu => {
                 self.activate(cx, depth, row);
                 true
             }
@@ -506,7 +542,10 @@ impl Widget for Menu {
         Size::ZERO
     }
 
-    fn arrange(&mut self, _cx: &mut LayoutCx, _bounds: Rect) {}
+    /// `bounds` is the window: the levels stay inside it.
+    fn arrange(&mut self, _cx: &mut LayoutCx, bounds: Rect) {
+        self.area = bounds;
+    }
 
     fn paint(&self, cx: &PaintCx, canvas: &mut dyn Canvas) {
         if !self.open {
@@ -535,10 +574,15 @@ impl Widget for Menu {
                                 tokens.hover_bg,
                             );
                         }
-                        let color = if item.enabled {
-                            tokens.text
+                        let (color, muted) = if !item.enabled {
+                            (tokens.text_disabled, tokens.text_muted)
+                        } else if highlighted {
+                            (
+                                text_on_fill(cx.theme, tokens.text),
+                                text_on_fill(cx.theme, tokens.text_muted),
+                            )
                         } else {
-                            tokens.text_disabled
+                            (tokens.text, tokens.text_muted)
                         };
                         let inset = if level.check_column {
                             CHECK_COLUMN
@@ -572,13 +616,7 @@ impl Widget for Menu {
                                 } else {
                                     0.0
                                 };
-                            draw_left_centered(
-                                canvas,
-                                accelerator.as_ref(),
-                                x,
-                                *rect,
-                                tokens.text_muted,
-                            );
+                            draw_left_centered(canvas, accelerator.as_ref(), x, *rect, muted);
                         }
                         if item.has_submenu() {
                             canvas.draw_icon(
@@ -685,7 +723,7 @@ mod tests {
     use super::*;
     use crate::canvas::{DrawOp, RecordingCanvas};
     use crate::input::Modifiers;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     fn icon_glyphs(canvas: &RecordingCanvas) -> Vec<char> {
         canvas
@@ -816,7 +854,8 @@ mod tests {
         assert_eq!(menu.highlighted(), Some((1, 2)), "HTML is disabled");
         tap(&mut harness, &mut menu, vk::LEFT);
         assert_eq!(menu.depth(), 1);
-        tap(&mut harness, &mut menu, vk::SPACE);
+        assert!(harness.text(&mut menu, " ").handled);
+        assert_eq!(menu.depth(), 2);
         tap(&mut harness, &mut menu, vk::ESCAPE);
         assert_eq!(menu.depth(), 1, "Esc closes the submenu first");
         assert!(menu.is_open());
@@ -1065,6 +1104,90 @@ mod tests {
         let mut cx = harness.event_cx(id);
         assert!(!menu.perform_item(&mut cx, new_id, &AccessAction::Invoke));
         assert_eq!(harness.place(&mut menu, Point::ZERO).size(), Size::ZERO);
+    }
+
+    #[test]
+    fn kit_menu_space_leaves_no_character_behind() {
+        let (mut harness, mut menu) = open_menu();
+        // Nothing is highlighted yet.
+        harness.text(&mut menu, " ");
+        assert!(menu.is_open());
+        tap(&mut harness, &mut menu, vk::DOWN);
+        // The key keeps the menu open, so that the character that follows it is the menu's too.
+        assert!(harness.key(&mut menu, vk::SPACE).handled);
+        assert!(menu.is_open());
+        assert!(harness.text(&mut menu, " ").handled);
+        assert!(!menu.is_open());
+        assert_eq!(menu.take_events(), vec![MenuEvent::Command(1)]);
+    }
+
+    #[test]
+    fn kit_menu_stays_inside_the_window_it_is_arranged_in() {
+        let (mut harness, mut menu) = open_menu();
+        let id = menu.id();
+        let window = Rect::new(0.0, 0.0, 400.0, 300.0);
+        menu.open_at(&mut harness.event_cx(id), Point::new(390.0, 290.0));
+        harness.arrange(&mut menu, window);
+        let level = menu.layout(&harness.engine, &harness.theme).remove(0);
+        assert_eq!(
+            (level.rect.right(), level.rect.bottom()),
+            (window.right(), window.bottom())
+        );
+        // The last row is where the pointer finds it.
+        let last = level.rows[5].center();
+        assert!(window.contains(last));
+        harness.pointer(
+            &mut menu,
+            PointerEventKind::Down,
+            Some(PointerButton::Left),
+            last,
+        );
+        assert_eq!(menu.take_events(), vec![MenuEvent::Command(5)]);
+        // A menu taller than the window starts at its top.
+        menu.open_at(&mut harness.event_cx(id), Point::new(10.0, 20.0));
+        harness.arrange(&mut menu, Rect::new(0.0, 0.0, 400.0, 100.0));
+        let level = menu.layout(&harness.engine, &harness.theme).remove(0);
+        assert_eq!((level.rect.x, level.rect.y), (10.0, 0.0));
+    }
+
+    #[test]
+    fn kit_menu_a_checkable_item_can_be_toggled_by_assistive_technology() {
+        let (mut harness, mut menu) = open_menu();
+        let tree = harness.tree(&menu);
+        let wrap = tree
+            .children(menu.id())
+            .find(|item| item.patterns.toggle)
+            .expect("Word wrap")
+            .id;
+        let id = menu.id();
+        assert!(menu.perform_item(&mut harness.event_cx(id), wrap, &AccessAction::Toggle));
+        assert_eq!(menu.take_events(), vec![MenuEvent::Command(5)]);
+    }
+
+    #[test]
+    fn kit_menu_the_highlighted_item_is_readable_in_high_contrast() {
+        let (mut harness, mut menu) = open_menu();
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        tap(&mut harness, &mut menu, vk::DOWN);
+        let colors: Vec<_> = harness
+            .paint(&menu)
+            .ops()
+            .filter_map(|op| match op {
+                DrawOp::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        // "New" and "Ctrl+N" are on the highlight, "Open" and "Ctrl+O" are not.
+        assert_eq!(
+            colors[..4],
+            [
+                tokens.hover_text,
+                tokens.hover_text,
+                tokens.text,
+                tokens.text_muted
+            ]
+        );
     }
 
     #[test]

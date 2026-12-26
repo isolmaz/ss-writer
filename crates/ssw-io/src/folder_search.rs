@@ -10,15 +10,18 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use grep_matcher::Matcher;
+use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Encoding, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
 use thiserror::Error;
+
+use crate::fs::Attributes;
 
 /// How much of a file is looked at to guess its encoding.
 const SAMPLE_BYTES: u64 = 32 * 1024;
@@ -72,7 +75,8 @@ impl SearchOptions {
 pub struct LineMatch {
     /// 1-based line number.
     pub line: u64,
-    /// Byte offset of the first match in the line (0-based, UTF-8 after decoding).
+    /// Byte offset of the first match in the line (0-based, UTF-8 after decoding), also when it
+    /// lies beyond the preview.
     pub column: usize,
     /// Byte ranges of every match inside `preview`.
     pub ranges: Vec<Range<usize>>,
@@ -151,10 +155,11 @@ impl Sink for Collector<'_> {
             ranges.push(found.start()..found.end());
             true
         });
+        let column = ranges.first().map_or(0, |range| range.start);
         ranges.retain(|range| range.end <= preview_end);
         self.matches.push(LineMatch {
             line: mat.line_number().unwrap_or_default(),
-            column: ranges.first().map_or(0, |range| range.start),
+            column,
             ranges,
             preview: line[..preview_end].to_owned(),
         });
@@ -185,6 +190,8 @@ fn search_file(
     };
     let mut builder = SearcherBuilder::new();
     builder
+        // What the matcher of `search_folder` is built for: both have to agree.
+        .line_terminator(LineTerminator::crlf())
         .line_number(true)
         .binary_detection(BinaryDetection::quit(0));
     if let Some(encoding) = guess_encoding(&sample) {
@@ -207,8 +214,10 @@ fn search_file(
 
 /// Search the files below `root`, calling `on_file` for every file that has matches.
 ///
-/// `is_placeholder` marks cloud placeholder files, which are skipped unread. Setting `cancel`
-/// stops the search at the next file (or matching line); the summary then has `cancelled` set.
+/// Cloud placeholders are skipped unread: the files whose attributes say so and those
+/// `is_placeholder` marks. In a regular expression `^` and `$` stand for the start and the end of
+/// a line, whether it ends in LF or CRLF. Setting `cancel` stops the search at the next file (or
+/// matching line); the summary then has `cancelled` set.
 /// Files that cannot be read or decoded are counted, not reported as errors.
 ///
 /// # Errors
@@ -227,6 +236,8 @@ pub fn search_folder(
         .case_insensitive(!options.case_sensitive)
         .word(options.whole_word)
         .fixed_strings(!options.regex)
+        .multi_line(true)
+        .crlf(true)
         .build(&options.pattern)?;
     let walker = WalkBuilder::new(root)
         .hidden(!options.show_hidden)
@@ -249,13 +260,14 @@ pub fn search_folder(
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        if entry
+        // Size and attributes come with the folder listing: no file is opened for them.
+        let (size, attributes) = entry
             .metadata()
-            .is_ok_and(|meta| meta.len() > options.max_file_bytes)
-        {
+            .map_or((0, 0), |meta| (meta.len(), meta.file_attributes()));
+        if size > options.max_file_bytes {
             continue;
         }
-        if is_placeholder(entry.path()) {
+        if Attributes(attributes).is_placeholder() || is_placeholder(entry.path()) {
             summary.placeholders_skipped += 1;
             continue;
         }

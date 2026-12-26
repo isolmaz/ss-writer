@@ -3,6 +3,9 @@
 
 use ssw_core::markdown::ast::HighlightColor;
 
+/// CommonMark reads no more than nine digits as the number of a list item.
+pub(crate) const MAX_NUMBER: u32 = 999_999_999;
+
 /// Character formatting that Markdown can express.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Fmt {
@@ -43,6 +46,11 @@ pub(crate) enum Block {
     Item {
         level: u8,
         marker: String,
+        text: String,
+    },
+    /// Another paragraph of the list item above that has this level.
+    Continued {
+        level: u8,
         text: String,
     },
     /// Pipe table; `align` has one entry per column (missing entries mean no alignment).
@@ -107,6 +115,13 @@ impl Atom {
     fn first_char(&self) -> Option<char> {
         match self {
             Atom::Text(s, _) | Atom::Raw(s) => s.chars().next(),
+            Atom::Break => Some('\n'),
+        }
+    }
+
+    fn last_char(&self) -> Option<char> {
+        match self {
+            Atom::Text(s, _) | Atom::Raw(s) => s.chars().next_back(),
             Atom::Break => Some('\n'),
         }
     }
@@ -231,18 +246,38 @@ pub(crate) enum Ctx {
     Cell,
 }
 
+/// Whether the `&` in front of `rest` starts a character reference (`&amp;`, `&#x41;`).
+pub(crate) fn entity_like(rest: &str) -> bool {
+    let name = rest.strip_prefix('#').unwrap_or(rest).as_bytes();
+    // no reference has a longer name
+    let len = name
+        .iter()
+        .take(32)
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    len > 0 && name.get(len) == Some(&b';')
+}
+
+/// Makes finished Markdown the content of a table cell. A reader of the table removes one backslash
+/// before every pipe of a cell, also in code, and only then reads the Markdown in it. So each pipe
+/// gets exactly one, whatever is before it, and the text must not go through here twice.
+pub(crate) fn escape_pipes(markdown: &str) -> String {
+    markdown.replace('|', "\\|")
+}
+
 pub(crate) fn escape_text(s: &str, ctx: Ctx) -> String {
-    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len() + 8);
-    for (i, &c) in chars.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| chars[j]);
-        let next = chars.get(i + 1).copied();
+    let mut prev = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
         match c {
             '\\' | '`' | '*' | '[' | ']' | '<' | '>' | '~' | '$' => {
                 out.push('\\');
                 out.push(c);
             }
             '=' if prev == Some('=') || next == Some('=') => out.push_str("\\="),
+            '&' if entity_like(&s[at + 1..]) => out.push_str("\\&"),
             '|' if ctx == Ctx::Cell => out.push_str("\\|"),
             '_' => {
                 let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
@@ -255,6 +290,7 @@ pub(crate) fn escape_text(s: &str, ctx: Ctx) -> String {
             '\n' | '\r' => out.push(' '),
             _ => out.push(c),
         }
+        prev = Some(c);
     }
     out
 }
@@ -277,9 +313,9 @@ fn atoms_of(inl: &[Inline], ctx: Ctx, out: &mut Vec<Atom>) {
             Inline::Break => out.push(Atom::Break),
             Inline::Raw(r) => out.push(Atom::Raw(r.clone())),
             Inline::Link { url, kids } => {
-                let inner = render_inlines(kids, ctx);
+                let inner = render(kids, ctx);
                 let label = if inner.trim().is_empty() {
-                    escape_text(url, ctx)
+                    escape_text(url, Ctx::Body)
                 } else {
                     inner
                 };
@@ -291,6 +327,16 @@ fn atoms_of(inl: &[Inline], ctx: Ctx, out: &mut Vec<Atom>) {
 
 /// Renders inline nodes to Markdown; leading and trailing blanks and breaks are trimmed.
 pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
+    let markdown = render(inl, ctx);
+    if ctx == Ctx::Cell {
+        escape_pipes(&markdown)
+    } else {
+        markdown
+    }
+}
+
+/// `render_inlines` before the pipes of a table cell are escaped.
+fn render(inl: &[Inline], ctx: Ctx) -> String {
     let mut atoms = Vec::new();
     atoms_of(inl, ctx, &mut atoms);
     while atoms.last().is_some_and(is_blank) {
@@ -316,7 +362,7 @@ pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
             Atom::Text(s, f) => {
                 let core = s.trim();
                 if core.is_empty() {
-                    out.push_str(&escape_text(s, ctx));
+                    out.push_str(&escape_text(s, Ctx::Body));
                     continue;
                 }
                 let lead = &s[..s.len() - s.trim_start().len()];
@@ -324,7 +370,7 @@ pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
                 let formatted =
                     f.highlight.is_some() || f.strike || f.underline || f.bold || f.italic;
                 let before = if lead.is_empty() {
-                    out.chars().next_back()
+                    i.checked_sub(1).and_then(|p| atoms[p].last_char())
                 } else {
                     Some(' ')
                 };
@@ -339,9 +385,9 @@ pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
                     (&core[..0], core, &core[core.len()..], true)
                 };
                 let body = if f.code {
-                    code_span(inner, ctx)
+                    code_span(inner)
                 } else {
-                    escape_text(inner, ctx)
+                    escape_text(inner, Ctx::Body)
                 };
                 // outermost mark first
                 let highlight = f.highlight.map(|c| {
@@ -358,8 +404,8 @@ pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
                     (f.bold.then(|| "**".to_string()), "**"),
                     (f.italic.then(|| "*".to_string()), "*"),
                 ];
-                out.push_str(&escape_text(lead, ctx));
-                out.push_str(&escape_text(pre, ctx));
+                out.push_str(&escape_text(lead, Ctx::Body));
+                out.push_str(&escape_text(pre, Ctx::Body));
                 if marked {
                     for (open, _) in &marks {
                         out.push_str(open.as_deref().unwrap_or(""));
@@ -373,17 +419,26 @@ pub(crate) fn render_inlines(inl: &[Inline], ctx: Ctx) -> String {
                         }
                     }
                 }
-                out.push_str(&escape_text(post, ctx));
-                out.push_str(&escape_text(trail, ctx));
+                out.push_str(&escape_text(post, Ctx::Body));
+                out.push_str(&escape_text(trail, Ctx::Body));
             }
         }
     }
     out
 }
 
-/// Escapes a paragraph start that would be read as a block construct.
-pub(crate) fn escape_block_start(s: &str) -> String {
-    if s.starts_with('#') || s.starts_with("- ") || s.starts_with("+ ") || s == "-" || s == "+" {
+/// Escapes every line of a paragraph that would be read as the start of a block construct. The
+/// indentation of a line has no meaning and is dropped.
+pub(crate) fn escape_block_starts(s: &str) -> String {
+    s.split('\n')
+        .map(|line| escape_line_start(line.trim_start_matches([' ', '\t'])))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn escape_line_start(s: &str) -> String {
+    let marker_ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
+    if s.starts_with('#') || s.strip_prefix(['-', '+']).is_some_and(marker_ends) {
         return format!("\\{s}");
     }
     if !s.is_empty() && s.chars().all(|c| matches!(c, '-' | '=')) {
@@ -391,35 +446,140 @@ pub(crate) fn escape_block_start(s: &str) -> String {
     }
     let digits = s.chars().take_while(char::is_ascii_digit).count();
     if (1..=9).contains(&digits) {
-        let rest = &s[digits..];
-        if rest.starts_with(". ") || rest.starts_with(") ") {
-            return format!("{}\\{}", &s[..digits], rest);
+        let (number, rest) = s.split_at(digits);
+        if rest.strip_prefix(['.', ')']).is_some_and(marker_ends) {
+            return format!("{number}\\{rest}");
         }
     }
     s.to_string()
+}
+
+/// A trailing `#` would be read as the closing sequence of the ATX heading.
+pub(crate) fn escape_heading(text: &str) -> String {
+    match text.strip_suffix('#') {
+        Some(rest) => format!("{rest}\\#"),
+        None => text.to_string(),
+    }
 }
 
 pub(crate) fn join_cell(paras: Vec<String>) -> String {
     paras.join("<br>")
 }
 
+/// The last item of one level of the list that is being written.
+#[derive(Debug)]
+pub(crate) struct OpenItem {
+    pub level: u8,
+    /// Column of the marker.
+    indent: usize,
+    /// Column of the markers of nested items.
+    pub nested: usize,
+    number: Option<u32>,
+    /// The list the item belongs to in the imported document.
+    list: String,
+    alternate: bool,
+}
+
+/// Column of the next item and whether it needs the alternate marker (`)` for `.`, `*` for `-`).
+/// `open` holds the items it can continue or nest in; nested items stand at least `min_nesting`
+/// columns behind their parent.
+///
+/// An item nests under the last one of a lower level, whatever the distance: deeper indentation
+/// would make it a paragraph or an indented code block. Another marker starts a list of its own.
+/// Markdown numbers the items of a list on from its first one, so a number that does not follow
+/// the one before needs that; so does a bullet of another `list` (an empty name fits any list).
+pub(crate) fn place_item(
+    open: &mut Vec<OpenItem>,
+    level: u8,
+    number: Option<u32>,
+    list: &str,
+    min_nesting: usize,
+) -> (usize, bool) {
+    while open.last().is_some_and(|o| o.level > level) {
+        open.pop();
+    }
+    let (indent, alternate) = match open.pop_if(|o| o.level == level) {
+        Some(last) => {
+            let alternate = match (last.number, number) {
+                (Some(before), Some(n)) => last.alternate != (before.checked_add(1) != Some(n)),
+                (None, None) => {
+                    let named = !last.list.is_empty() && !list.is_empty();
+                    last.alternate != (named && last.list != list)
+                }
+                _ => false,
+            };
+            (last.indent, alternate)
+        }
+        None => (open.last().map_or(0, |parent| parent.nested), false),
+    };
+    // the marker and the space behind it
+    let width = number.map_or(2, |n| n.to_string().len() + 2);
+    open.push(OpenItem {
+        level,
+        indent,
+        nested: indent + width.max(min_nesting),
+        number,
+        list: list.to_string(),
+        alternate,
+    });
+    (indent, alternate)
+}
+
+/// Column of a further paragraph of the item of this level; `open` keeps the items around it.
+pub(crate) fn continue_item(open: &mut Vec<OpenItem>, level: u8) -> usize {
+    let outer = open.iter().filter(|item| item.level <= level).count();
+    open.truncate(outer.max(1));
+    open.last().map_or(0, |item| item.nested)
+}
+
+/// Whether the rendered `list` can follow a line of text without a blank line between them:
+/// inside a paragraph CommonMark starts no empty item and no number but 1.
+pub(crate) fn interrupts_paragraph(list: &str) -> bool {
+    let list = list.trim_start();
+    ["- ", "* ", "1. ", "1) "]
+        .iter()
+        .any(|marker| list.starts_with(marker))
+}
+
 pub(crate) fn blocks_to_string(blocks: &[Block]) -> String {
     let mut out = String::new();
     let mut prev_item = false;
+    let mut open: Vec<OpenItem> = Vec::new();
     for (i, b) in blocks.iter().enumerate() {
-        let is_item = matches!(b, Block::Item { .. });
+        let is_item = matches!(b, Block::Item { .. } | Block::Continued { .. });
+        let below_text = !matches!(
+            i.checked_sub(1).map(|above| &blocks[above]),
+            Some(Block::Item { text, .. }) if text.is_empty()
+        );
+        let apart = match b {
+            Block::Item {
+                level,
+                marker,
+                text,
+            } => {
+                below_text
+                    && open.last().is_some_and(|parent| parent.level < *level)
+                    && !interrupts_paragraph(format!("{marker} {text}").trim_end())
+            }
+            _ => true,
+        };
         if i > 0 {
-            out.push_str(if prev_item && is_item { "\n" } else { "\n\n" });
+            out.push_str(if prev_item && !apart { "\n" } else { "\n\n" });
         }
         prev_item = is_item;
+        if !is_item {
+            open.clear();
+        }
         match b {
             Block::Heading(n, t) => {
                 out.push_str(&"#".repeat(usize::from(*n)));
                 out.push(' ');
                 out.push_str(t);
             }
-            Block::Para(t) => out.push_str(&escape_block_start(t)),
+            Block::Para(t) => out.push_str(&escape_block_starts(t)),
             Block::PageBreak => out.push_str("<!-- pagebreak -->"),
+            // a first line `---` would open front matter that lasts until the next rule
+            Block::Rule if i == 0 && blocks.len() > 1 => out.push_str("***"),
             Block::Rule => out.push_str("---"),
             Block::Quote(text) => {
                 let lines: Vec<String> = text
@@ -447,11 +607,19 @@ pub(crate) fn blocks_to_string(blocks: &[Block]) -> String {
                 marker,
                 text,
             } => {
-                let indent = "    ".repeat(usize::from(*level));
-                let cont = format!("{indent}{}", " ".repeat(marker.len() + 1));
-                out.push_str(&indent);
-                out.push_str(marker);
-                out.push(' ');
+                let number = marker.strip_suffix('.').and_then(|n| n.parse().ok());
+                let (indent, alternate) = place_item(&mut open, *level, number, "", 4);
+                let marker = if alternate {
+                    marker.replace('.', ")")
+                } else {
+                    marker.clone()
+                };
+                let cont = " ".repeat(indent + marker.len() + 1);
+                out.push_str(&cont[..indent]);
+                out.push_str(&marker);
+                if !text.is_empty() {
+                    out.push(' ');
+                }
                 for (n, line) in text.split('\n').enumerate() {
                     if n > 0 {
                         out.push('\n');
@@ -462,13 +630,19 @@ pub(crate) fn blocks_to_string(blocks: &[Block]) -> String {
                     out.push_str(line);
                 }
             }
+            Block::Continued { level, text } => {
+                let pad = " ".repeat(continue_item(&mut open, *level));
+                let text = escape_block_starts(text);
+                out.push_str(&pad);
+                out.push_str(&text.replace('\n', &format!("\n{pad}")));
+            }
             Block::Table { rows, align } => out.push_str(&render_table(rows, align)),
         }
     }
     out
 }
 
-fn longest_backtick_run(text: &str) -> usize {
+pub(crate) fn longest_backtick_run(text: &str) -> usize {
     let (mut longest, mut run) = (0, 0);
     for c in text.chars() {
         if c == '`' {
@@ -482,16 +656,11 @@ fn longest_backtick_run(text: &str) -> usize {
 }
 
 /// An inline code span; the fence is longer than any backtick run inside.
-fn code_span(text: &str, ctx: Ctx) -> String {
+fn code_span(text: &str) -> String {
     let text: String = text
         .chars()
         .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
         .collect();
-    let text = if ctx == Ctx::Cell {
-        text.replace('|', "\\|")
-    } else {
-        text
-    };
     let fence = "`".repeat(longest_backtick_run(&text) + 1);
     if text.starts_with(['`', ' ']) || text.ends_with(['`', ' ']) {
         format!("{fence} {text} {fence}")
@@ -502,29 +671,28 @@ fn code_span(text: &str, ctx: Ctx) -> String {
 
 /// A link destination, in angle brackets when it contains characters that end a bare one.
 pub(crate) fn md_dest(dest: &str) -> String {
-    if !dest.is_empty() && !dest.contains([' ', '(', ')', '<', '>', '\n', '\t']) {
-        return dest.to_string();
+    let mut encoded = String::with_capacity(dest.len() + 2);
+    for (at, c) in dest.char_indices() {
+        match c {
+            '<' => encoded.push_str("%3C"),
+            '>' => encoded.push_str("%3E"),
+            '\n' | '\t' => encoded.push_str("%20"),
+            '\\' => encoded.push_str("\\\\"),
+            '&' if entity_like(&dest[at + 1..]) => encoded.push_str("\\&"),
+            c => encoded.push(c),
+        }
     }
-    let encoded: String = dest
-        .chars()
-        .map(|c| match c {
-            '<' => "%3C".to_string(),
-            '>' => "%3E".to_string(),
-            '\n' | '\t' => "%20".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
-    format!("<{encoded}>")
+    if !dest.is_empty() && !dest.contains([' ', '(', ')', '<', '>', '\n', '\t']) {
+        encoded
+    } else {
+        format!("<{encoded}>")
+    }
 }
 
 /// `![alt](dest)` or, with a display width in pixels, `![alt|width](dest)`.
 pub(crate) fn image_markdown(alt: &str, dest: &str, width: Option<u32>) -> String {
-    let alt = alt
-        .replace(['\n', '\r'], " ")
-        .replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace('|', "\\|");
+    // an unescaped `|300` at the end of the alt text would be read as the width
+    let alt = escape_text(alt, Ctx::Cell);
     match width {
         Some(w) => format!("![{alt}|{w}]({})", md_dest(dest)),
         None => format!("![{alt}]({})", md_dest(dest)),
@@ -592,7 +760,7 @@ mod tests {
 
     #[test]
     fn escapes_markdown_syntax() {
-        let cases: [(&str, Ctx, &str); 10] = [
+        let cases: [(&str, Ctx, &str); 12] = [
             ("a*b_c_d [x]", Ctx::Body, "a\\*b_c_d \\[x\\]"),
             ("a|b", Ctx::Cell, "a\\|b"),
             ("a|b", Ctx::Body, "a|b"),
@@ -611,6 +779,16 @@ mod tests {
             ("back\\slash", Ctx::Body, "back\\\\slash"),
             ("", Ctx::Body, ""),
             ("plain", Ctx::Heading, "plain"),
+            (
+                "&amp; &#x41; &#; AT&T; R&D &",
+                Ctx::Body,
+                "\\&amp; \\&#x41; &#; AT\\&T; R&D &",
+            ),
+            (
+                "&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;",
+                Ctx::Body,
+                "&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;",
+            ),
         ];
         for (input, ctx, want) in cases {
             assert_eq!(escape_text(input, ctx), want, "{input:?}");
@@ -619,8 +797,14 @@ mod tests {
 
     #[test]
     fn block_start_escapes() {
-        let cases: [(&str, &str); 11] = [
+        let cases: [(&str, &str); 17] = [
             ("# t", "\\# t"),
+            ("-\tx", "\\-\tx"),
+            ("-x", "-x"),
+            ("1.", "1\\."),
+            ("2)\tx", "2\\)\tx"),
+            ("a\\\n# b\\\n1. c", "a\\\n\\# b\\\n1\\. c"),
+            ("a\\\n   - b", "a\\\n\\- b"),
             ("- x", "\\- x"),
             ("+ x", "\\+ x"),
             ("-", "\\-"),
@@ -633,10 +817,10 @@ mod tests {
             ("", ""),
         ];
         for (input, want) in cases {
-            assert_eq!(escape_block_start(input), want, "{input:?}");
+            assert_eq!(escape_block_starts(input), want, "{input:?}");
         }
         assert_eq!(
-            escape_block_start("1234567890. x"),
+            escape_block_starts("1234567890. x"),
             "1234567890. x",
             "ten digits is not a list marker"
         );
@@ -788,11 +972,11 @@ mod tests {
             bold: true,
             italic: true,
             strike: true,
-            underline: true,
+            underline: false,
             highlight: Some(HighlightColor::Red),
             code: false,
         };
-        assert_eq!(fmt(all, "x"), "=={red}~~~***x***~~~==");
+        assert_eq!(fmt(all, "x"), "=={red}~~***x***~~==");
         assert_eq!(fmt(Fmt { code: true, ..base }, "a`b"), "``a`b``");
         assert_eq!(fmt(Fmt { code: true, ..base }, "`x"), "`` `x ``");
         assert_eq!(
@@ -910,6 +1094,115 @@ mod tests {
     }
 
     #[test]
+    fn items_nest_by_level_and_keep_their_numbers() {
+        let item = |level: u8, marker: &str| Block::Item {
+            level,
+            marker: marker.into(),
+            text: "x".into(),
+        };
+        let cases: [(&[(u8, &str)], &str); 7] = [
+            // levels without a parent do not indent
+            (&[(2, "-"), (3, "-"), (1, "-")], "- x\n    - x\n- x"),
+            (&[(0, "-"), (2, "-"), (2, "-")], "- x\n    - x\n    - x"),
+            // a nested item starts behind its parent's marker
+            (&[(0, "100."), (1, "-")], "100. x\n     - x"),
+            // a list that starts over needs the other delimiter
+            (
+                &[(0, "1."), (0, "2."), (0, "1."), (0, "2."), (0, "1.")],
+                "1. x\n2. x\n1) x\n2) x\n1. x",
+            ),
+            // a nested list does not interrupt the numbers around it
+            (
+                &[(0, "1."), (1, "1."), (1, "7."), (0, "2."), (1, "1.")],
+                "1. x\n    1. x\n    7) x\n2. x\n    1. x",
+            ),
+            (&[(0, "1."), (0, "-"), (0, "1.")], "1. x\n- x\n1. x"),
+            // only the number 1 starts a list right below a line of text
+            (
+                &[(0, "-"), (1, "4."), (1, "5.")],
+                "- x\n\n    4. x\n    5. x",
+            ),
+        ];
+        for (items, want) in cases {
+            let blocks: Vec<Block> = items.iter().map(|&(l, m)| item(l, m)).collect();
+            assert_eq!(blocks_to_string(&blocks), want, "{items:?}");
+        }
+        // an item without text; its nested list follows on the next line
+        let empty = |level: u8, marker: &str| Block::Item {
+            level,
+            marker: marker.into(),
+            text: String::new(),
+        };
+        let blocks = [item(0, "1."), empty(0, "2."), item(1, "4."), empty(1, "5.")];
+        assert_eq!(blocks_to_string(&blocks), "1. x\n2.\n    4. x\n    5.");
+        // `-` right below the text would make it a heading
+        assert_eq!(
+            blocks_to_string(&[item(0, "-"), empty(1, "-")]),
+            "- x\n\n    -"
+        );
+        // further paragraphs of the nested and of the outer item
+        let more = |level: u8| Block::Continued {
+            level,
+            text: "y\\\n# z".into(),
+        };
+        let blocks = [item(0, "1."), item(1, "-"), more(1), more(0), item(0, "2.")];
+        assert_eq!(
+            blocks_to_string(&blocks),
+            "1. x\n    - x\n\n        y\\\n        \\# z\n\n    y\\\n    \\# z\n2. x"
+        );
+        // a paragraph between two items ends the list
+        let blocks = [item(0, "-"), Block::Para("p".into()), item(1, "-")];
+        assert_eq!(blocks_to_string(&blocks), "- x\n\np\n\n- x");
+    }
+
+    #[test]
+    fn a_leading_rule_does_not_open_front_matter() {
+        let blocks = [Block::Rule, Block::Para("a".into()), Block::Rule];
+        assert_eq!(blocks_to_string(&blocks), "***\n\na\n\n---");
+        assert_eq!(blocks_to_string(&[Block::Rule]), "---");
+    }
+
+    #[test]
+    fn pipes_of_images_and_links_do_not_end_a_cell() {
+        let image = Inline::Raw(image_markdown("a|b", "i.png", Some(30)));
+        let link = Inline::Link {
+            url: "http://x.org/?a|b".into(),
+            kids: vec![t("c|d")],
+        };
+        let cell = render_inlines(&[image, t(" "), link], Ctx::Cell);
+        // without the backslash of the cell the alternative text has an escaped pipe, no width
+        assert_eq!(cell, r"![a\\|b\|30](i.png) [c\|d](http://x.org/?a\|b)");
+    }
+
+    #[test]
+    fn a_backslash_before_a_pipe_survives_in_a_cell() {
+        // GitHub shows each of these cells as the text of the source.
+        let code = Fmt {
+            code: true,
+            ..Fmt::default()
+        };
+        for (text, fmt, want) in [
+            (r"a\|b", code, r"`a\\|b`"),
+            (r"a\\|b", code, r"`a\\\|b`"),
+            (r"a|b", code, r"`a\|b`"),
+            (r"a\|b", Fmt::default(), r"a\\\|b"),
+            (r"a|b", Fmt::default(), r"a\|b"),
+        ] {
+            let span = Inline::Text(text.into(), fmt);
+            assert_eq!(render_inlines(std::slice::from_ref(&span), Ctx::Cell), want);
+            let link = Inline::Link {
+                url: "u".into(),
+                kids: vec![span],
+            };
+            assert_eq!(
+                render_inlines(&[link], Ctx::Cell),
+                format!("[{want}](u)"),
+                "escaped once inside a link too"
+            );
+        }
+    }
+
+    #[test]
     fn columns_take_the_majority_alignment() {
         use Align::{Center, Left, None as Plain, Right};
         let cells: Vec<Vec<String>> = [
@@ -958,6 +1251,8 @@ mod tests {
     fn destinations_images_and_footnotes() {
         let dests = [
             ("http://x/a", "http://x/a"),
+            ("\\\\srv\\_a", "\\\\\\\\srv\\\\_a"),
+            ("?a=1&b=2&lt;3", "?a=1&b=2\\&lt;3"),
             ("a b", "<a b>"),
             ("a(b)", "<a(b)>"),
             ("", "<>"),

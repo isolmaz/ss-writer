@@ -9,8 +9,8 @@ use ssw_io::fileops::{
 };
 use ssw_io::fs::{FaultFs, FileSystem, FsError, FsFailure, FsOp, RealFs, win32};
 
-mod files_common;
-use files_common::RecycleBinGuard;
+mod meddled_fs;
+use meddled_fs::MeddledFs;
 
 fn touch(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -87,6 +87,7 @@ fn invalid_names_name_the_violated_rule() {
         ("lpt1", NameError::Reserved("LPT1".into())),
         ("LPT9.txt", NameError::Reserved("LPT9".into())),
         ("LPT1 .txt", NameError::Reserved("LPT1".into())),
+        ("com².md", NameError::Reserved("COM²".into())),
     ];
     for (name, expected) in table {
         assert_eq!(validate_name(name), Err(expected), "{name:?}");
@@ -303,7 +304,7 @@ fn tree_listing(root: &Path) -> Vec<String> {
 }
 
 #[test]
-fn copy_and_remove_trees_recursively() {
+fn trees_are_copied_recursively() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("src");
     sample_tree(&source);
@@ -331,15 +332,10 @@ fn copy_and_remove_trees_recursively() {
         copy_tree(&RealFs, &ghost, &dir.path().join("ghost-copy")),
         Err(FsError::NotFound(_))
     ));
-
-    fileops::remove_tree(&RealFs, &copy).unwrap();
-    assert!(!copy.exists());
-    assert!(source.join("a").join("b").join("two.txt").exists());
-    assert!(matches!(
-        fileops::remove_tree(&RealFs, &copy),
-        Err(FsError::NotFound(_))
-    ));
 }
+
+/// What another program does to the disk after a call ([`MeddledFs`]).
+type Meddle = fn(&Path);
 
 /// A directory junction (needs no privilege) at `link` pointing at `target`.
 fn junction(link: &Path, target: &Path) {
@@ -398,27 +394,6 @@ fn copying_a_tree_leaves_out_the_links_in_it() {
 }
 
 #[test]
-fn removing_a_tree_removes_the_links_in_it_and_not_what_they_point_to() {
-    let dir = tempfile::tempdir().unwrap();
-    let (source, outside) = tree_with_junctions(dir.path());
-    fileops::remove_tree(&RealFs, &source).unwrap();
-    assert!(!source.exists());
-    assert_outside_is_intact(&outside);
-}
-
-#[test]
-fn a_link_that_is_removed_as_a_tree_is_removed_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let (source, outside) = tree_with_junctions(dir.path());
-    let link = source.join("link");
-    fileops::remove_tree(&RealFs, &link).unwrap();
-    assert!(!link.exists());
-    assert_outside_is_intact(&outside);
-    assert_eq!(names(&source), ["a", "empty", "loop", "top.md"]);
-    std::fs::remove_dir(source.join("loop")).unwrap();
-}
-
-#[test]
 fn moving_a_tree_across_volumes_does_not_copy_or_delete_what_its_links_point_to() {
     let dir = tempfile::tempdir().unwrap();
     let (source, outside) = tree_with_junctions(dir.path());
@@ -450,46 +425,318 @@ fn moving_a_tree_across_volumes_does_not_copy_or_delete_what_its_links_point_to(
 }
 
 #[test]
-fn tree_operations_stop_at_the_first_failing_call() {
+fn moving_a_tree_across_volumes_stops_at_the_first_failing_call() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("src");
-    sample_tree(&source);
     let fault = FaultFs::new();
-
-    fault.fail(FsOp::CopyFile, FsFailure::DiskFull, 1);
-    assert!(matches!(
-        copy_tree(&fault, &source, &dir.path().join("copy")),
-        Err(FsError::DiskFull(_))
-    ));
-    fault.clear();
-
-    fault.fail(FsOp::DeleteFile, FsFailure::AccessDenied, 1);
-    assert!(matches!(
-        fileops::remove_tree(&fault, &source),
-        Err(FsError::AccessDenied(_))
-    ));
-    assert!(
-        source.exists(),
-        "the folder is still there after the failure"
+    // (failing call, failure, whether every file is still in the source)
+    let steps = [
+        (FsOp::CopyFile, FsFailure::DiskFull, true),
+        (FsOp::ListDir, FsFailure::AccessDenied, true),
+        (FsOp::DeleteFile, FsFailure::AccessDenied, true),
+        (FsOp::RemoveDir, FsFailure::SharingViolation, false),
+    ];
+    for (index, (op, failure, complete)) in steps.into_iter().enumerate() {
+        sample_tree(&source);
+        let before = tree_listing(&source);
+        let out = dir.path().join(format!("out{index}"));
+        std::fs::create_dir(&out).unwrap();
+        fault.fail(FsOp::Rename, FsFailure::Code(win32::NOT_SAME_DEVICE), 1);
+        fault.fail(op, failure, 1);
+        assert!(move_into(&fault, &source, &out).is_err(), "{op:?}");
+        assert_eq!(tree_listing(&source) == before, complete, "{op:?}");
+        // What is gone from the source is in the copy.
+        let copied = tree_listing(&out.join("src"));
+        let kept = tree_listing(&source);
+        assert!(
+            before
+                .iter()
+                .all(|item| kept.contains(item) || copied.contains(item)),
+            "{op:?}"
+        );
+        fault.clear();
+    }
+    // The last folder of the source goes last: failing to remove it is an error too.
+    let out = dir.path().join("last");
+    std::fs::create_dir(&out).unwrap();
+    sample_tree(&source);
+    fault.fail(FsOp::Rename, FsFailure::Code(win32::NOT_SAME_DEVICE), 1);
+    fault.fail_for_path(FsOp::RemoveDir, &source, FsFailure::SharingViolation, 1);
+    assert_eq!(
+        move_into(&fault, &source, &out),
+        Err(FileOpError::Fs(FsError::SharingViolation(source.clone())))
     );
-    fault.clear();
+    assert!(tree_listing(&source).is_empty());
+}
 
-    fault.fail(FsOp::ListDir, FsFailure::AccessDenied, 1);
-    assert!(matches!(
-        fileops::remove_tree(&fault, &source),
-        Err(FsError::AccessDenied(_))
-    ));
-    assert!(source.exists(), "a folder that cannot be listed stays");
-    fault.clear();
+#[test]
+fn a_folder_that_is_replaced_during_a_move_stops_it_and_what_replaced_it_stays() {
+    /// Puts a link to `outside` in the place of the folder `b` next to `copied`.
+    fn link_b(copied: &Path) {
+        let folder = copied.with_file_name("b");
+        std::fs::remove_dir(&folder).unwrap();
+        let root = copied.parent().unwrap().parent().unwrap();
+        junction(&folder, &root.join("outside"));
+    }
+    /// Puts a file in the place of the folder `b` next to `copied`.
+    fn file_b(copied: &Path) {
+        let folder = copied.with_file_name("b");
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "a file").unwrap();
+    }
+    // What another program does after which file is copied, what is left in the source and what is
+    // in the copy: `b` is replaced after it was listed, and after it was copied.
+    let copied_all = ["src\\", "src\\a.md=a", "src\\b\\", "src\\c.md=c"];
+    let cases: [(Meddle, &[&str], &[&str]); 4] = [
+        (
+            |copied| {
+                if copied.ends_with("a.md") {
+                    link_b(copied);
+                }
+            },
+            &["a.md", "b", "c.md"],
+            &copied_all[..2],
+        ),
+        (
+            |copied| {
+                if copied.ends_with("c.md") {
+                    link_b(copied);
+                }
+            },
+            &["a.md", "b"],
+            &copied_all,
+        ),
+        (
+            |copied| {
+                if copied.ends_with("c.md") {
+                    file_b(copied);
+                }
+            },
+            &["a.md", "b"],
+            &copied_all,
+        ),
+        (
+            |copied| {
+                if copied.ends_with("a.md") {
+                    file_b(copied);
+                }
+            },
+            &["a.md", "b", "c.md"],
+            &copied_all[..2],
+        ),
+    ];
+    for (meddle, left, copy) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        touch(&source.join("a.md"), "a");
+        std::fs::create_dir(source.join("b")).unwrap();
+        touch(&source.join("c.md"), "c");
+        let outside = dir.path().join("outside");
+        touch(&outside.join("keep.md"), "keep");
+        touch(&outside.join("deep").join("more.md"), "more");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        let moved = move_into(&disk, &source, &out);
+        assert_outside_is_intact(&outside);
+        let replaced = source.join("b");
+        assert_eq!(
+            moved,
+            Err(FileOpError::Fs(FsError::NotFound(replaced.clone())))
+        );
+        assert_eq!(names(&source), left);
+        assert_eq!(tree_listing(&out), copy);
+        // The link goes first so that the cleanup of the folder never walks through it.
+        if replaced.is_dir() {
+            std::fs::remove_dir(&replaced).unwrap();
+        }
+    }
+}
 
-    fault.fail(FsOp::RemoveDir, FsFailure::SharingViolation, 1);
-    assert!(matches!(
-        fileops::remove_tree(&fault, &source),
-        Err(FsError::SharingViolation(_))
-    ));
-    fault.clear();
-    fileops::remove_tree(&fault, &source).unwrap();
-    assert!(!source.exists());
+#[test]
+fn a_folder_that_became_a_link_right_before_it_is_copied_is_not_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let source = dir.path().join("src");
+    touch(&source.join("a.md"), "a");
+    let outside = dir.path().join("outside");
+    touch(&outside.join("keep.md"), "keep");
+    touch(&outside.join("deep").join("more.md"), "more");
+    // While Windows refuses to rename the folder, another program puts a link in its place.
+    let disk = MeddledFs {
+        inner: FaultFs::new(),
+        meddle: |renamed| {
+            std::fs::remove_dir_all(renamed).unwrap();
+            junction(renamed, &renamed.with_file_name("outside"));
+        },
+    };
+    let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+    disk.inner.fail(FsOp::Rename, not_same, 1);
+    let moved = move_into(&disk, &source, &out);
+    assert_outside_is_intact(&outside);
+    assert_eq!(
+        moved,
+        Err(FileOpError::Fs(FsError::Os {
+            code: win32::NOT_SAME_DEVICE,
+            path: out.join("src")
+        }))
+    );
+    assert!(names(&out).is_empty(), "nothing was copied");
+    assert_eq!(names(&source), ["deep", "keep.md"], "the link stays");
+    std::fs::remove_dir(&source).unwrap();
+}
+
+#[test]
+fn files_are_not_deleted_through_a_folder_that_became_a_link_while_it_was_copied() {
+    // While the last file is copied, another program moves its folder to `outside` and leaves a
+    // link in its place, so every path in the folder still leads to an unchanged file.
+    let meddle: Meddle = |copied| {
+        if copied.ends_with("keep.md") {
+            let folder = copied.parent().unwrap();
+            let mut above = copied.ancestors();
+            let root = above.find(|path| path.join("out").exists()).unwrap();
+            let outside = root.join("outside");
+            std::fs::rename(folder, &outside).unwrap();
+            junction(folder, &outside);
+        }
+    };
+    // The moved folder itself and a folder in it.
+    for linked in ["src", "src\\b"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        let folder = dir.path().join(linked);
+        touch(&folder.join("keep.md"), "keep");
+        touch(&folder.join("deep").join("more.md"), "more");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        let moved = move_into(&disk, &source, &out);
+        assert_outside_is_intact(&dir.path().join("outside"));
+        assert_eq!(
+            moved,
+            Err(FileOpError::Fs(FsError::NotFound(folder.clone())))
+        );
+        assert_eq!(
+            tree_listing(&out.join(linked)),
+            ["deep\\", "deep\\more.md=more", "keep.md=keep"]
+        );
+        assert_eq!(names(&folder), ["deep", "keep.md"], "the link stays");
+        std::fs::remove_dir(&folder).unwrap();
+    }
+}
+
+#[test]
+fn nothing_is_copied_through_a_folder_that_became_a_link_while_it_was_copied() {
+    /// Once `keep.md` is copied, another program moves the folder `levels` above it to `moved`
+    /// and leaves a link to `other` in its place.
+    fn relocate(copied: &Path, levels: usize) {
+        if copied.ends_with("src\\b\\keep.md") {
+            let root = copied.ancestors().nth(3).unwrap();
+            let folder = copied.ancestors().nth(levels).unwrap();
+            std::fs::rename(folder, root.join("moved")).unwrap();
+            junction(folder, &root.join("other"));
+        }
+    }
+    // The folder that is being copied and the moved folder around it.
+    let cases: [(&str, Meddle, &[&str]); 2] = [
+        (
+            "src\\b",
+            |copied| relocate(copied, 1),
+            &["keep.md=mine", "z.md=mine"],
+        ),
+        (
+            "src",
+            |copied| relocate(copied, 2),
+            &["b\\", "b\\keep.md=mine", "b\\z.md=mine"],
+        ),
+    ];
+    for (linked, meddle, originals) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        let folder = source.join("b");
+        touch(&folder.join("keep.md"), "mine");
+        touch(&folder.join("z.md"), "mine");
+        // The link leads to other content under the names that are still to be copied.
+        let other = dir.path().join("other");
+        touch(&other.join("z.md"), "foreign");
+        touch(&other.join("b").join("z.md"), "foreign");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        assert_eq!(
+            move_into(&disk, &source, &out),
+            Err(FileOpError::Fs(FsError::NotFound(folder))),
+            "{linked}"
+        );
+        assert_eq!(
+            tree_listing(&out),
+            ["src\\", "src\\b\\", "src\\b\\keep.md=mine"],
+            "{linked}"
+        );
+        assert_eq!(tree_listing(&dir.path().join("moved")), originals);
+        assert_eq!(
+            tree_listing(&other),
+            ["b\\", "b\\z.md=foreign", "z.md=foreign"]
+        );
+        std::fs::remove_dir(dir.path().join(linked)).unwrap();
+    }
+}
+
+#[test]
+fn moving_a_tree_across_volumes_keeps_what_another_program_wrote_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let docs = dir.path().join("docs");
+    sample_tree(&docs);
+    // While `one.md` is copied, another program adds a note next to it and extends it.
+    let disk = MeddledFs {
+        inner: FaultFs::new(),
+        meddle: |source| {
+            if source.ends_with("one.md") {
+                std::fs::write(source.with_file_name("late.md"), "late").unwrap();
+                std::fs::write(source, "one, extended").unwrap();
+            }
+        },
+    };
+    let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+    disk.inner.fail(FsOp::Rename, not_same, 1);
+    assert_eq!(
+        move_into(&disk, &docs, &out),
+        Err(FileOpError::Fs(FsError::DirectoryNotEmpty(docs.join("a"))))
+    );
+    assert_eq!(
+        tree_listing(&docs),
+        ["a\\", "a\\late.md=late", "a\\one.md=one, extended"],
+        "the new note and the change are not deleted"
+    );
+    assert_eq!(
+        tree_listing(&out.join("docs")),
+        [
+            "a\\",
+            "a\\b\\",
+            "a\\b\\two.txt=two",
+            "a\\one.md=one",
+            "empty\\",
+            "top.md=top"
+        ]
+    );
 }
 
 #[test]
@@ -641,8 +888,12 @@ fn move_into_moves_files_and_resolves_clashes() {
 fn moving_into_the_current_folder_does_nothing() {
     let dir = tempfile::tempdir().unwrap();
     touch(&dir.path().join("a.md"), "a");
-    let same = move_into(&RealFs, &dir.path().join("a.md"), dir.path()).unwrap();
-    assert_eq!(same, dir.path().join("a.md"));
+    let file = dir.path().join("a.md");
+    let same = move_into(&RealFs, &file, dir.path()).unwrap();
+    assert_eq!(same, file);
+    // The same folder in another spelling.
+    let shouting = PathBuf::from(dir.path().to_string_lossy().to_uppercase());
+    assert_eq!(move_into(&RealFs, &file, &shouting).unwrap(), file);
     assert_eq!(names(dir.path()), ["a.md"]);
 }
 
@@ -765,43 +1016,4 @@ fn duplicate_copy_and_move_report_the_failing_step() {
     ));
     assert!(docs.join("top.md").exists());
     assert!(out.join("docs (2)").join("top.md").exists());
-}
-
-#[test]
-fn recycling_removes_files_and_folders_from_disk() {
-    let dir = tempfile::tempdir().unwrap();
-    let bin = RecycleBinGuard::new();
-    let file = dir.path().join(bin.name("-recycle-me.md"));
-    touch(&file, "bye");
-    let folder = dir.path().join(bin.name("-recycle-folder"));
-    sample_tree(&folder);
-    let keep = dir.path().join("keep.md");
-    touch(&keep, "stay");
-
-    fileops::recycle(&RealFs, &[file.clone(), folder.clone()]).unwrap();
-    assert!(!file.exists());
-    assert!(!folder.exists());
-    assert!(keep.exists());
-    fileops::recycle(&RealFs, &[]).unwrap();
-    // Remove our two items from the Recycle Bin again; they were really in it.
-    assert_eq!(bin.purge(), 2);
-}
-
-#[test]
-fn recycling_reports_missing_items_and_failures() {
-    let dir = tempfile::tempdir().unwrap();
-    let ghost = dir.path().join("ghost.md");
-    assert!(matches!(
-        fileops::recycle(&RealFs, &[ghost]),
-        Err(FsError::NotFound(_))
-    ));
-    let file = dir.path().join("stays.md");
-    touch(&file, "x");
-    let fault = FaultFs::new();
-    fault.fail(FsOp::Recycle, FsFailure::AccessDenied, 1);
-    assert_eq!(
-        fileops::recycle(&fault, std::slice::from_ref(&file)),
-        Err(FsError::AccessDenied(file.clone()))
-    );
-    assert!(file.exists());
 }

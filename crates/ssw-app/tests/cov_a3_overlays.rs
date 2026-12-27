@@ -17,9 +17,9 @@ use ssw_core::links::RelPath;
 use ssw_core::settings::{ExportFormat, ExportSettings};
 use ssw_core::text::TextRange;
 use ssw_core::toc::Toc;
-use ssw_ui::access::{AccessTree, Role};
+use ssw_ui::access::{AccessAction, AccessTree, Role};
 use ssw_ui::canvas::{DrawOp, RecordingCanvas};
-use ssw_ui::editor::{EditorEvent, EditorView};
+use ssw_ui::editor::{DocumentKind, EditorEvent, EditorView};
 use ssw_ui::geometry::{Color, Point, Rect};
 use ssw_ui::input::{
     Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
@@ -33,8 +33,8 @@ use ssw_ui::shell::quick_open::QuickOpenMode;
 use ssw_ui::text::MonoTextEngine;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widget::{
-    AccessCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests, Widget,
-    WidgetId,
+    AccessCx, EventCx, EventResult, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests,
+    Widget, WidgetId,
 };
 use ssw_ui::widgets::anim::Motion;
 use ssw_ui::widgets::{Control, SharedClipboard};
@@ -114,6 +114,11 @@ impl Rig {
 
     /// Layout pass, then the focus requests of the panels that just opened are granted.
     fn layout(&mut self) {
+        self.layout_with(Some(SIDEBAR));
+    }
+
+    /// [`Rig::layout`] in a window with this sidebar; `None` hides it.
+    fn layout_with(&mut self, sidebar: Option<Rect>) {
         self.focus.begin_tab_order();
         {
             let id = self.editor.id();
@@ -132,7 +137,7 @@ impl Rig {
                 &OverlayRects {
                     window: WINDOW,
                     editor: EDITOR,
-                    sidebar: Some(SIDEBAR),
+                    sidebar,
                 },
             );
         }
@@ -212,6 +217,32 @@ impl Rig {
             .unwrap_or_else(|| panic!("no button named {name:?}"))
             .bounds
             .center()
+    }
+
+    /// Carries out `action` on the access node `id` the way the shell does.
+    fn perform(&mut self, id: WidgetId, action: &AccessAction) -> bool {
+        let mut cx = EventCx::new(
+            id,
+            &self.theme,
+            1.0,
+            &self.engine,
+            &mut self.focus,
+            &mut self.capture,
+            &mut self.requests,
+        );
+        self.overlays.perform_item(&mut cx, id, action)
+    }
+
+    /// [`Rig::perform`] on the node with this role whose name starts with `name`.
+    fn act(&mut self, role: Role, name: &str, action: AccessAction) {
+        let (tree, _) = self.access();
+        let id = tree
+            .nodes()
+            .iter()
+            .find(|node| node.role == role && node.name.starts_with(name))
+            .unwrap_or_else(|| panic!("no {role:?} named {name:?}"))
+            .id;
+        assert!(self.perform(id, &action), "{name:?} refused {action:?}");
     }
 
     fn paint_overlays(&self, sidebar: Option<Rect>) -> RecordingCanvas {
@@ -348,6 +379,24 @@ fn f3_opens_a_closed_find_bar_without_moving_the_selection() {
     rig.overlays.find_previous();
     assert!(rig.overlays.find_visible());
     assert_eq!(rig.editor.selection(), Selection::caret(0));
+}
+
+#[test]
+fn a_folder_search_panel_in_a_hidden_sidebar_takes_no_clicks() {
+    let mut rig = Rig::new("alpha\n");
+    rig.overlays.open_folder_search(None);
+    rig.layout();
+    let query_box = rig.overlays.folder_search().input().bounds().center();
+    let down = || mouse(PointerEventKind::Down, query_box);
+    assert!(rig.deliver(down()).handled);
+    rig.deliver(mouse(PointerEventKind::Up, query_box));
+
+    // The editor has the place of the sidebar: the click is for it.
+    rig.layout_with(None);
+    assert!(!rig.deliver(down()).handled);
+    // The panel is back with the sidebar.
+    rig.layout();
+    assert!(rig.deliver(down()).handled);
 }
 
 #[test]
@@ -588,6 +637,71 @@ fn an_event_no_overlay_wants_stays_unhandled_with_every_overlay_open() {
     assert!(!rig.deliver(Event::Focus(FocusEvent::Gained)).handled);
 }
 
+/// The part of the window in which `covers_text` answers yes. It does so exactly where the
+/// overlays take a pointer that rests there.
+fn covered_share(rig: &mut Rig) -> f32 {
+    let (mut covered, mut points) = (0, 0);
+    for column in 0..45 {
+        for row in 0..30 {
+            let at = Point::new(column as f32 * 20.0, row as f32 * 20.0);
+            // A control the pointer just left takes that event as well.
+            rig.deliver(mouse(PointerEventKind::Move, at));
+            let taken = rig.deliver(mouse(PointerEventKind::Move, at)).handled;
+            assert_eq!(rig.overlays.covers_text(at), taken, "{at:?}");
+            covered += i32::from(taken);
+            points += 1;
+        }
+    }
+    covered as f32 / points as f32
+}
+
+#[test]
+fn an_overlay_covers_the_text_where_it_takes_the_pointer() {
+    let text = "see [[al\n";
+    // A menu and the dialog take every point, the others those of their panel.
+    let everywhere: [fn(&mut Rig); 3] = [
+        |rig| rig.open_heading_menu(1),
+        |rig| {
+            rig.show_toolbar();
+            let headings = rig.localizer.text("search-toolbar-heading");
+            let at = rig.button_center(&headings);
+            rig.click(at);
+            assert!(rig.overlays.toolbar().is_menu_open());
+        },
+        |rig| {
+            rig.overlays
+                .open_export(&ExportSettings::default(), Motion::default());
+        },
+    ];
+    for open in everywhere {
+        let mut rig = Rig::wiki(text, 8);
+        open(&mut rig);
+        rig.layout();
+        assert_eq!(covered_share(&mut rig), 1.0);
+    }
+    let on_a_panel: [fn(&mut Rig); 6] = [
+        Rig::show_toolbar,
+        |rig| rig.overlays.open_link(&rig.editor),
+        |rig| assert!(rig.editor_event(EditorEvent::Edited).is_some()),
+        |rig| {
+            let files = vec!["a.md".to_owned()];
+            let recent = Vec::new();
+            rig.overlays
+                .open_quick_open(QuickOpenMode::Files, files, recent, &Toc::default());
+        },
+        |rig| rig.overlays.open_goto(),
+        |rig| rig.overlays.open_find(false),
+    ];
+    for open in on_a_panel {
+        let mut rig = Rig::wiki(text, 8);
+        assert_eq!(covered_share(&mut rig), 0.0);
+        open(&mut rig);
+        rig.layout();
+        let share = covered_share(&mut rig);
+        assert!(0.0 < share && share < 0.5, "{share}");
+    }
+}
+
 #[test]
 fn escape_closes_the_find_bar_even_when_the_editor_has_the_focus() {
     let mut rig = Rig::new("one two one\n");
@@ -819,6 +933,23 @@ fn the_completion_follows_the_typing_and_closes_when_the_caret_leaves_the_link()
 }
 
 #[test]
+fn wikilinks_are_completed_in_markdown_text_only() {
+    let mut text = Rig::wiki("if [[a", 6);
+    text.editor_event(EditorEvent::Edited);
+    assert!(text.overlays.wikilink_visible());
+
+    // In a code block and in a plain-text file `[[` is a shell test.
+    let mut code = Rig::wiki("```sh\nif [[a\n```\n", 12);
+    code.editor_event(EditorEvent::Edited);
+    assert!(!code.overlays.wikilink_visible());
+    let mut config = text.editor.config().clone();
+    config.document_kind = DocumentKind::PlainText;
+    text.editor.set_config(config);
+    text.editor_event(EditorEvent::Edited);
+    assert!(!text.overlays.wikilink_visible());
+}
+
+#[test]
 fn a_closed_or_nested_wikilink_is_not_completed() {
     for (text, caret) in [("see [[al]]", 10), ("see [[a[l", 9)] {
         let mut rig = Rig::wiki(text, caret);
@@ -1018,4 +1149,142 @@ fn without_an_active_editor_the_overlay_events_are_consumed_and_change_nothing()
     assert!(rig.overlays.find_mut().take_events().is_empty());
     assert!(rig.overlays.link_mut().take_events().is_empty());
     assert!(rig.overlays.wikilink_mut().take_events().is_empty());
+}
+
+// ----- assistive technology --------------------------------------------------------------------
+
+#[test]
+fn assistive_technology_searches_replaces_and_closes_in_the_find_bar() {
+    let mut rig = Rig::new("one two one\n");
+    rig.overlays.open_find(true);
+    rig.layout();
+    rig.act(Role::Edit, "Find", AccessAction::SetValue("two".to_owned()));
+    assert_eq!(rig.overlays.find().matches(), [TextRange::new(4, 7)]);
+    let with = AccessAction::SetValue("2".to_owned());
+    rig.act(Role::Edit, "Replace with", with);
+    rig.act(Role::Button, "Replace all", AccessAction::Invoke);
+    assert_eq!(rig.text(), "one 2 one\n");
+    rig.act(Role::Button, "Close", AccessAction::Invoke);
+    assert!(!rig.overlays.find_visible());
+    rig.pump();
+    assert!(rig.overlays.take_refocus());
+}
+
+#[test]
+fn assistive_technology_fills_in_go_to_line_and_opens_a_file_of_quick_open() {
+    let mut rig = Rig::new("one\ntwo\nthree\n");
+    rig.overlays.open_goto();
+    rig.layout();
+    let line = AccessAction::SetValue("3".to_owned());
+    rig.act(Role::Edit, "Go to line", line);
+    assert!(rig.press(vk::RETURN).handled);
+    rig.pump();
+    assert_eq!(rig.editor.selection(), Selection::caret(8));
+
+    rig.overlays.open_quick_open(
+        QuickOpenMode::Files,
+        vec!["a.md".to_owned(), "b.md".to_owned()],
+        Vec::new(),
+        &Toc::default(),
+    );
+    rig.layout();
+    rig.act(Role::ListItem, "b", AccessAction::Invoke);
+    assert!(!rig.overlays.quick_open_visible());
+    assert_eq!(rig.pump(), [OverlayAction::OpenFile("b.md".to_owned())]);
+}
+
+#[test]
+fn assistive_technology_searches_a_folder_only_while_the_panel_is_on_screen() {
+    let mut rig = Rig::new("text\n");
+    rig.overlays.open_folder_search(None);
+    rig.layout();
+    let query = rig.overlays.folder_search().input().id();
+    let needle = AccessAction::SetValue("needle".to_owned());
+    assert!(rig.perform(query, &needle));
+    rig.act(Role::ToggleButton, "Match case", AccessAction::Toggle);
+    assert_eq!(
+        rig.pump(),
+        [OverlayAction::FolderSearch(FolderSearchRequest {
+            pattern: "needle".to_owned(),
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+        })]
+    );
+    // An action that comes late, after the sidebar was hidden, does nothing.
+    rig.layout_with(None);
+    assert!(!rig.perform(query, &AccessAction::SetValue("late".to_owned())));
+    assert_eq!(rig.overlays.folder_search().input().text(), "needle");
+}
+
+#[test]
+fn assistive_technology_applies_the_link_popup_and_picks_a_link_suggestion() {
+    let mut rig = Rig::new(LINK_DOC);
+    rig.place_caret(5);
+    rig.overlays.open_link(&rig.editor);
+    rig.layout();
+    let address = AccessAction::SetValue("https://example.org".to_owned());
+    rig.act(Role::Edit, "Address", address);
+    rig.act(Role::Button, "Apply", AccessAction::Invoke);
+    assert!(!rig.overlays.link_visible());
+    rig.pump();
+    assert!(rig.text().starts_with("go [Rust](https://example.org) now"));
+
+    let mut rig = Rig::wiki("see [[al", 8);
+    rig.editor_event(EditorEvent::Edited);
+    rig.layout();
+    let (tree, _) = rig.access();
+    let list = rig.overlays.wikilink().list().id();
+    let first = tree.node(list).expect("the suggestions").children[0];
+    assert!(rig.perform(first, &AccessAction::Invoke));
+    rig.pump();
+    assert_eq!(rig.text(), "see [[alpha]]");
+    assert!(
+        !rig.perform(first, &AccessAction::Invoke),
+        "the list is closed"
+    );
+}
+
+#[test]
+fn assistive_technology_uses_the_toolbar_and_the_heading_menu() {
+    let mut rig = Rig::new("## some words\n");
+    rig.show_toolbar();
+    let bold = rig.localizer.text(CommandId::FormatBold.label_id());
+    rig.act(Role::Button, &bold, AccessAction::Invoke);
+    assert_eq!(
+        rig.pump(),
+        [OverlayAction::RunCommand(CommandId::FormatBold)]
+    );
+    rig.overlays.toolbar_mut().hide();
+
+    rig.open_heading_menu(2);
+    rig.layout();
+    let level = rig.localizer.text(CommandId::FormatHeading3.label_id());
+    rig.act(Role::MenuItem, &level, AccessAction::Invoke);
+    assert!(!rig.overlays.heading_menu().is_open());
+    assert_eq!(
+        rig.pump(),
+        [OverlayAction::RunCommand(CommandId::FormatHeading3)]
+    );
+}
+
+#[test]
+fn assistive_technology_exports_and_cancels_in_the_export_dialog() {
+    let mut rig = Rig::new("body\n");
+    let defaults = ExportSettings {
+        default_format: ExportFormat::Png,
+        ..ExportSettings::default()
+    };
+    rig.overlays.open_export(&defaults, Motion::default());
+    rig.layout();
+    rig.act(Role::Button, "Cancel", AccessAction::Invoke);
+    assert!(!rig.overlays.export_visible());
+    assert!(rig.overlays.take_refocus());
+    assert!(rig.pump().is_empty());
+
+    rig.overlays.open_export(&defaults, Motion::default());
+    rig.layout();
+    rig.act(Role::Button, "Export", AccessAction::Invoke);
+    assert!(!rig.overlays.export_visible());
+    assert!(matches!(rig.pump()[..], [OverlayAction::Export(_)]));
 }

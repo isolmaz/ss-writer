@@ -122,7 +122,10 @@ impl Slider {
 
     fn snap(&self, value: f64) -> f64 {
         let steps = ((value - self.min) / self.step).round();
-        (self.min + steps * self.step).clamp(self.min, self.max)
+        // Three steps of 0.1 are 0.30000000000000004: the value that is shown, stored and read
+        // aloud is the decimal it stands for.
+        let decimal = ((self.min + steps * self.step) * 1e6).round() / 1e6;
+        decimal.clamp(self.min, self.max)
     }
 
     /// Changes the value and queues the notification. Returns whether it changed.
@@ -194,7 +197,7 @@ impl Slider {
                 self.change(cx, self.value_at(event.position.x));
                 EventResult::handled()
             }
-            PointerEventKind::Up if left && self.dragging => {
+            _ if event.ends_press() && self.dragging => {
                 self.dragging = false;
                 self.interaction.set_pressed(cx, false);
                 self.interaction.set_hovered(cx, inside);
@@ -405,6 +408,13 @@ mod tests {
             narrow.measure(&mut cx, Size::new(5.0, 40.0))
         };
         assert_eq!(cx_size.width, 20.0);
+    }
+
+    #[test]
+    fn kit_slider_values_are_the_decimals_they_stand_for() {
+        let slider = Slider::new("x", 0.0, 1.0, 0.3, 0.1);
+        assert_eq!(slider.value(), 0.3);
+        assert_eq!(Harness::new().node(&slider).value.as_deref(), Some("0.3"));
     }
 
     #[test]

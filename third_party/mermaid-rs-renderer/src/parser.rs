@@ -12,6 +12,10 @@ type NodeTokenParts = (
     Vec<String>,
 );
 
+/// Most edges of one flowchart. `A & B --> C & D` multiplies its two sides, so without a limit one
+/// short line can ask for more edges than fit into memory.
+const MAX_FLOWCHART_EDGES: usize = 2_000;
+
 static HEADER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(flowchart|graph)\s+(\w+)").unwrap());
 static SUBGRAPH_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^subgraph\s+(.*)$").unwrap());
 static INIT_RE: Lazy<Regex> =
@@ -426,7 +430,7 @@ fn parse_flowchart(input: &str) -> Result<ParseOutput> {
             if let Some(chain_lines) = split_edge_chain(&line) {
                 let mut added = false;
                 for edge_line in chain_lines {
-                    if add_flowchart_edge(&edge_line, &mut graph, &subgraph_stack) {
+                    if add_flowchart_edge(&edge_line, &mut graph, &subgraph_stack)? {
                         added = true;
                     } else if looks_like_flowchart_edge_syntax(&edge_line) {
                         bail!("invalid flowchart edge syntax: {edge_line}");
@@ -437,7 +441,7 @@ fn parse_flowchart(input: &str) -> Result<ParseOutput> {
                 }
             }
 
-            if add_flowchart_edge(&line, &mut graph, &subgraph_stack) {
+            if add_flowchart_edge(&line, &mut graph, &subgraph_stack)? {
                 continue;
             }
 
@@ -456,13 +460,16 @@ fn parse_flowchart(input: &str) -> Result<ParseOutput> {
     Ok(ParseOutput { graph, init_config })
 }
 
-fn add_flowchart_edge(line: &str, graph: &mut Graph, subgraph_stack: &[usize]) -> bool {
+fn add_flowchart_edge(line: &str, graph: &mut Graph, subgraph_stack: &[usize]) -> Result<bool> {
     let Some((left, label, right, edge_meta)) = parse_edge_line(line) else {
-        return false;
+        return Ok(false);
     };
 
     let sources = split_on_ampersand(&left);
     let targets = split_on_ampersand(&right);
+    if graph.edges.len() + sources.len() * targets.len() > MAX_FLOWCHART_EDGES {
+        bail!("more than {MAX_FLOWCHART_EDGES} edges");
+    }
 
     let mut source_ids = Vec::new();
     for source in sources {
@@ -502,7 +509,7 @@ fn add_flowchart_edge(line: &str, graph: &mut Graph, subgraph_stack: &[usize]) -
         }
     }
 
-    true
+    Ok(true)
 }
 
 fn split_trailing_quoted(input: &str) -> Option<(&str, &str)> {
@@ -6834,6 +6841,19 @@ A["foo & bar"] & B --> C"#;
         let parsed = parse_mermaid(input).unwrap();
         assert!(parsed.graph.node_styles.contains_key("A"));
         assert!(parsed.graph.node_styles.contains_key("B"));
+    }
+
+    #[test]
+    fn parse_flowchart_limits_the_edges_of_crossed_node_lists() {
+        let source = |left: usize, right: usize| {
+            let list = |prefix: &str, count: usize| {
+                let ids: Vec<String> = (0..count).map(|i| format!("{prefix}{i}")).collect();
+                ids.join(" & ")
+            };
+            format!("flowchart LR\n{} --> {}", list("a", left), list("b", right))
+        };
+        assert_eq!(parse_mermaid(&source(40, 50)).unwrap().graph.edges.len(), 2_000);
+        assert!(parse_mermaid(&source(40, 51)).is_err());
     }
 
     #[test]

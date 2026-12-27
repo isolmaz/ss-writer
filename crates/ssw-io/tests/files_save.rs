@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ssw_io::fs::{
@@ -10,6 +10,10 @@ use ssw_io::save::{
     SHARING_BACKOFF, SaveError, SaveStamp, Sleeper, ThreadSleeper, WriteAccess, allow_editing,
     content_hash, save_atomic, write_access,
 };
+use ssw_io::watch::{DocChange, ExternalChanges};
+
+mod meddled_fs;
+use meddled_fs::MeddledFs;
 
 #[derive(Default)]
 struct RecordingSleeper(Mutex<Vec<Duration>>);
@@ -164,17 +168,70 @@ fn failing_access_checks_are_reported_not_guessed() {
 }
 
 #[test]
-fn a_save_whose_stamp_cannot_be_read_back_still_wrote_the_file() {
+fn a_save_whose_stamp_cannot_be_taken_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stamp.md");
     // The first metadata call is the existence check (a scripted "not found" like the real
-    // one), the second the stamp query after the file was moved into place.
+    // one), the second the stamp query of the temp file before it is moved into place.
     let fs = FaultFs::new();
-    fs.fail_for_path(FsOp::Metadata, &path, FsFailure::NotFound, 2);
+    fs.fail(FsOp::Metadata, FsFailure::NotFound, 1);
+    fs.fail(FsOp::Metadata, FsFailure::AccessDenied, 1);
     let error = save_atomic(&fs, &RecordingSleeper::default(), &path, b"written").unwrap_err();
-    assert_eq!(error, SaveError::Fs(FsError::NotFound(path.clone())));
-    assert_eq!(std::fs::read(&path).unwrap(), b"written");
-    assert_eq!(names(dir.path()), ["stamp.md"], "no temp file is left");
+    assert!(matches!(error, SaveError::AccessDenied(_)), "{error:?}");
+    assert!(names(dir.path()).is_empty(), "no temp file is left");
+}
+
+#[test]
+fn a_file_with_the_longest_name_can_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    // 255 UTF-16 units, the most a file name can have: a temp file cannot repeat all of them.
+    let name = format!("{}.md", "ş".repeat(252));
+    let path = dir.path().join(&name);
+    std::fs::write(&path, b"old").unwrap();
+    save_atomic(&RealFs, &ThreadSleeper, &path, b"new text").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new text");
+    assert_eq!(names(dir.path()), [name]);
+}
+
+#[test]
+fn a_write_of_another_program_right_after_a_save_is_not_taken_for_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.md");
+    std::fs::write(&path, b"old").unwrap();
+    // A formatter or a sync client rewrites the file before the save looks at its result, with
+    // another size or with the same one. The pause is longer than a step of the file clock.
+    let meddlers: [fn(&Path); 2] = [
+        |target| std::fs::write(target, b"rewritten by another program").unwrap(),
+        |target| {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(target, b"OURS").unwrap();
+        },
+    ];
+    for meddle in meddlers {
+        let fs = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let stamp = save_atomic(&fs, &RecordingSleeper::default(), &path, b"ours").unwrap();
+        let mut tracker = ExternalChanges::new(Arc::new(RealFs));
+        tracker.track(&path, stamp);
+        assert_eq!(tracker.check(&path), DocChange::Changed);
+    }
+}
+
+#[test]
+fn a_saved_file_is_known_as_ours_whatever_the_replace_does_to_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("downloaded.md");
+    std::fs::write(&path, b"old").unwrap();
+    // Windows carries the named streams of the old file over, which touches the new one.
+    let zone = dir.path().join("downloaded.md:Zone.Identifier");
+    std::fs::write(&zone, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let stamp = save_atomic(&RealFs, &ThreadSleeper, &path, b"ours").unwrap();
+    assert!(zone.exists(), "the mark of the web stays");
+    let mut tracker = ExternalChanges::new(Arc::new(RealFs));
+    tracker.track(&path, stamp);
+    assert_eq!(tracker.check(&path), DocChange::Unchanged);
 }
 
 /// Denies write access to Everyone on `path`; the guard restores it so the folder can be removed.
@@ -368,9 +425,6 @@ impl FileSystem for LosingFs {
     }
     fn is_writable(&self, path: &Path) -> Result<bool, FsError> {
         self.inner.is_writable(path)
-    }
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), FsError> {
-        self.inner.recycle(paths)
     }
 }
 

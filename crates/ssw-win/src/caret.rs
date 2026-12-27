@@ -7,15 +7,30 @@
 //! `CreateCaret`, moved with `SetCaretPos` and removed with `DestroyCaret`, but `ShowCaret` is
 //! never called, so Windows does not draw or blink it.
 
+use std::time::Duration;
+
 use ssw_ui::geometry::Rect;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCaret, DestroyCaret, GUITHREADINFO, GetGUIThreadInfo, SetCaretPos,
+    CreateCaret, DestroyCaret, GUITHREADINFO, GetCaretBlinkTime, GetGUIThreadInfo, SetCaretPos,
 };
 
 use crate::com::{OsResultExt, WinError};
 use crate::dpi;
+
+/// How long a blinking caret stays on and off ("Cursor blink rate" of the keyboard settings);
+/// `None` when the user turned blinking off, or when Windows does not say.
+#[must_use]
+pub fn blink_time() -> Option<Duration> {
+    // SAFETY: plain query without arguments.
+    blink_time_of(unsafe { GetCaretBlinkTime() })
+}
+
+/// The answer of `GetCaretBlinkTime`: `INFINITE` for a steady caret, zero for a failure.
+fn blink_time_of(millis: u32) -> Option<Duration> {
+    (millis != 0 && millis != INFINITE).then(|| Duration::from_millis(millis.into()))
+}
 
 /// A hidden system caret tracking the drawn caret of one window.
 ///
@@ -88,5 +103,18 @@ impl SystemCaret {
 impl Drop for SystemCaret {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blink_rate_of_never_and_a_failed_query_leave_the_caret_steady() {
+        assert_eq!(blink_time_of(530), Some(Duration::from_millis(530)));
+        assert_eq!(blink_time_of(INFINITE), None);
+        // A timer of no length would keep the application busy.
+        assert_eq!(blink_time_of(0), None);
     }
 }

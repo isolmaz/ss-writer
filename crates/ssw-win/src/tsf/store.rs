@@ -633,9 +633,11 @@ impl Store {
         })?;
         let selection = self.current_selection();
         if query_only {
+            // Input methods ask without a text and compose over the answer: it has to cover the
+            // selection, or the composition starts in front of the text it should replace.
             return Ok(InsertOut {
                 start: selection.start,
-                end: selection.start + text.len(),
+                end: selection.end,
                 change: None,
             });
         }

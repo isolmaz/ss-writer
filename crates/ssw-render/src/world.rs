@@ -1,20 +1,25 @@
 //! The Typst [`World`]: in-memory main source, bundled fonts, optional font files, virtual
-//! files, file access restricted to one allow-listed directory and no network.
+//! files, file access restricted to one allow-listed directory and no network. A document with
+//! characters the bundled fonts lack is compiled with installed Windows fonts added.
 //!
 //! One instance is meant to be reused: Typst's `comemo` cache keeps everything that did not
 //! change between two compilations, so recompiling a similar document costs milliseconds.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use comemo::Track;
+use image::ImageReader;
 use thiserror::Error;
 use typst::diag::{FileError, FileResult, Severity};
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
+use typst::visualize::{ExchangeFormat, RasterImage, SvgImage};
 use typst::{Library, LibraryExt, World};
 use typst_layout::PagedDocument;
 
@@ -37,6 +42,15 @@ const MITEX_FILES: [(&str, &str); 3] = [
         include_str!("../../../third_party/mitex-spec/latex/standard.typ"),
     ),
 ];
+
+/// Largest file that is read from the document's directory, in bytes.
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Most pixels of a raster image: decoded, they take 400 MB.
+const MAX_IMAGE_PIXELS: u64 = 100_000_000;
+
+/// For how many further compilations Typst's caches keep a result nobody asked for again.
+const CACHE_AGE: usize = 10;
 
 /// A Typst compilation failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -159,11 +173,66 @@ impl TypstWorld {
         }
     }
 
+    /// The Typst format name of the picture at `path` (relative to the project root), judged by
+    /// its content. `None` when Typst cannot draw it, which would fail the whole compilation: it
+    /// is not available, damaged or too large, or an SVG that refers to files it cannot have.
+    pub fn image_format(&self, path: &str) -> Option<&'static str> {
+        let id = project_id(path).ok()?;
+        let bytes = self.read_bytes(id).ok()?;
+        let Some(format) = ExchangeFormat::detect(&bytes) else {
+            let world: &dyn World = self;
+            return SvgImage::with_fonts_images(bytes, world.track(), &[], Some(id))
+                .is_ok()
+                .then_some("svg");
+        };
+        // The size comes from the header: decoding a huge image would take the memory already.
+        let (width, height) =
+            ImageReader::with_format(Cursor::new(bytes.as_slice()), format.into())
+                .into_dimensions()
+                .ok()?;
+        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        RasterImage::plain(bytes, format).ok()?;
+        Some(match format {
+            ExchangeFormat::Png => "png",
+            ExchangeFormat::Jpg => "jpg",
+            ExchangeFormat::Gif => "gif",
+            ExchangeFormat::Webp => "webp",
+        })
+    }
+
+    /// The text of every SVG file a compilation may draw.
+    fn svg_text(&self) -> String {
+        let mut text = String::new();
+        for files in [&self.virtual_files, &self.files] {
+            for (id, bytes) in lock(files).iter() {
+                if id.get().vpath().extension() == Some("svg") {
+                    text.push_str(&String::from_utf8_lossy(bytes));
+                }
+            }
+        }
+        text
+    }
+
     /// Compiles `source` as the main file. Calls are serialized.
     pub fn compile(&self, source: &str) -> Result<PagedDocument, CompileError> {
         let _guard = lock(&self.compile_lock);
         lock(&self.main_source).replace(source);
-        let warned = typst::compile::<PagedDocument>(self);
+        let mut text = self.svg_text();
+        let svgs = !text.is_empty();
+        text.push_str(source);
+        let complete = self
+            .fonts
+            .completed_for(&text, svgs)
+            .map(|fonts| CompleteWorld { world: self, fonts });
+        let world: &dyn World = match &complete {
+            Some(complete) => complete,
+            None => self,
+        };
+        let warned = typst::compile::<PagedDocument>(world);
+        // Typst never forgets a result by itself: every formula and image would stay in memory.
+        comemo::evict(CACHE_AGE);
         warned.output.map_err(|diagnostics| {
             let errors = || diagnostics.iter().filter(|d| d.severity == Severity::Error);
             CompileError {
@@ -205,6 +274,9 @@ impl TypstWorld {
             return Ok(bytes.clone());
         }
         let path = self.disk_path(id)?;
+        if std::fs::metadata(&path).is_ok_and(|file| file.len() > MAX_FILE_BYTES) {
+            return Err(FileError::Other(Some("file is too large".into())));
+        }
         let data = std::fs::read(&path).map_err(|e| FileError::from_io(e, &path))?;
         let bytes = Bytes::new(data);
         lock(&self.files).insert(id, bytes.clone());
@@ -280,9 +352,205 @@ impl World for TypstWorld {
     }
 }
 
+/// A [`TypstWorld`] with the fonts one document needs.
+struct CompleteWorld<'a> {
+    world: &'a TypstWorld,
+    fonts: FontSet,
+}
+
+impl World for CompleteWorld<'_> {
+    fn library(&self) -> &LazyHash<Library> {
+        self.world.library()
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        self.fonts.book()
+    }
+
+    fn main(&self) -> FileId {
+        World::main(self.world)
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        self.world.source(id)
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        self.world.file(id)
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.fonts.font(index)
+    }
+
+    fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        World::today(self.world, offset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use typst::layout::{Frame, FrameItem};
+    use typst::visualize::ImageKind;
+
     use super::*;
+
+    fn visit(frame: &Frame, on_item: &mut dyn FnMut(&FrameItem)) {
+        for (_, item) in frame.items() {
+            on_item(item);
+            if let FrameItem::Group(group) = item {
+                visit(&group.frame, on_item);
+            }
+        }
+    }
+
+    #[test]
+    fn scripts_the_bundled_fonts_lack_are_set_with_installed_fonts() {
+        let world = TypstWorld::new(None);
+        for text in [
+            "שלום",
+            "مرحبا",
+            "漢字とかな",
+            "한국어",
+            "简体中文",
+            "ไทย",
+            "😀",
+        ] {
+            let source = format!("#set text(font: \"New Computer Modern\")\n{text} *{text}*");
+            let document = world.compile(&source).expect(text);
+            let mut glyphs = 0;
+            visit(&document.pages()[0].frame, &mut |item| {
+                if let FrameItem::Text(run) = item {
+                    glyphs += run.glyphs.len();
+                    // Glyph 0 is the box a font draws for a character it does not have.
+                    assert!(run.glyphs.iter().all(|glyph| glyph.id != 0), "{text}");
+                }
+            });
+            assert!(glyphs > 1, "{text}");
+        }
+        // The world serves the compilation the same date and files as without them.
+        world.set_today(Some((2026, 10, 10)));
+        world
+            .set_virtual_file("note.txt", "漢".as_bytes().to_vec())
+            .expect("valid path");
+        let source = "漢 #datetime.today().year() #read(\"note.txt\")";
+        assert!(world.compile(source).is_ok());
+    }
+
+    #[test]
+    fn svg_text_is_set_in_the_font_diagrams_are_laid_out_with() {
+        let world = TypstWorld::new(None);
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"90\" height=\"30\">\
+                   <text y=\"20\" font-family=\"Segoe UI, sans-serif\">Start</text></svg>";
+        world
+            .set_virtual_file("d.svg", svg.as_bytes().to_vec())
+            .expect("valid path");
+        let document = world.compile("#image(\"d.svg\")").expect("compiles");
+        let mut fonts = Vec::new();
+        visit(&document.pages()[0].frame, &mut |item| {
+            if let FrameItem::Image(image, ..) = item
+                && let ImageKind::Svg(svg) = image.kind()
+            {
+                let faces = svg.tree().fontdb().faces();
+                fonts.extend(faces.map(|face| face.families[0].0.clone()));
+            }
+        });
+        assert_eq!(fonts, ["Segoe UI"]);
+    }
+
+    #[test]
+    fn only_pictures_typst_can_draw_have_a_format() {
+        let root = temp_dir("pictures");
+        let encoded = |format: image::ImageFormat| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(3, 2)
+                .write_to(&mut bytes, format)
+                .expect("encodes");
+            bytes.into_inner()
+        };
+        let png = encoded(image::ImageFormat::Png);
+        // The header of a PNG says how large it is (bytes 16 to 24, big endian).
+        let mut huge = png.clone();
+        huge[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
+        let crc = {
+            let mut crc = u32::MAX;
+            for byte in &huge[12..29] {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            !crc
+        };
+        huge[29..33].copy_from_slice(&crc.to_be_bytes());
+        let svg = |body: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                 xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"9\" height=\"9\">{body}</svg>"
+            )
+            .into_bytes()
+        };
+        let gif =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00/\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00";
+        let table: [(&str, Vec<u8>, Option<&str>); 10] = [
+            ("a.png", png.clone(), Some("png")),
+            ("photo.png", encoded(image::ImageFormat::Jpeg), Some("jpg")),
+            ("dot.gif", gif.to_vec(), Some("gif")),
+            ("dot.webp", webp.to_vec(), Some("webp")),
+            (
+                "d.svg",
+                svg("<rect width=\"9\" height=\"9\"/>"),
+                Some("svg"),
+            ),
+            (
+                "remote.svg",
+                svg("<image width=\"9\" height=\"9\" xlink:href=\"https://e.com/a.png\"/>"),
+                None,
+            ),
+            ("text.png", b"not an image at all".to_vec(), None),
+            ("header.png", png[..20].to_vec(), None),
+            ("cut.png", png[..45].to_vec(), None),
+            ("huge.png", huge, None),
+        ];
+        let world = TypstWorld::new(Some(&root));
+        for (name, bytes, format) in table {
+            std::fs::write(root.join(name), bytes).expect("write");
+            assert_eq!(world.image_format(name), format, "{name}");
+            if let Some(format) = format {
+                let source = format!("#image(\"{name}\", format: \"{format}\")");
+                assert!(world.compile(&source).is_ok(), "{name}");
+            }
+        }
+        assert_eq!(world.image_format("missing.png"), None);
+        assert_eq!(world.image_format("../a.png"), None);
+        let file = std::fs::File::create(root.join("disk.png")).expect("file");
+        file.set_len(MAX_FILE_BYTES + 1).expect("length");
+        drop(file);
+        assert_eq!(world.image_format("disk.png"), None);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn results_nobody_uses_leave_the_cache_after_some_compilations() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        #[comemo::memoize]
+        fn double(value: usize) -> usize {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            2 * value
+        }
+
+        assert_eq!(double(21), 42);
+        let world = TypstWorld::new(None);
+        for n in 0..=CACHE_AGE {
+            world.compile(&format!("page {n}")).expect("compiles");
+        }
+        assert_eq!(double(21), 42);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2, "computed again");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =

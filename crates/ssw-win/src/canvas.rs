@@ -577,6 +577,10 @@ impl<'a> D2dCanvas<'a> {
         assets: &'a CanvasAssets,
         resources: &'a mut TargetResources,
     ) -> Self {
+        // The bitmap of a removed image is never drawn again.
+        resources
+            .bitmaps
+            .retain(|id, _| assets.images.images.contains_key(id));
         let canvas = Self {
             target: target.clone(),
             assets,
@@ -1427,6 +1431,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_shifted_runs_are_drawn_raised() {
+        let mut rig = rig(120, 80);
+        let engine = rig.engine.clone();
+        let style = TextStyle::new("Segoe UI", 20.0);
+        let run = |range, style: &TextStyle| ssw_ui::text::StyledRange {
+            range,
+            style: style.clone(),
+        };
+        let mut first_black_row = |ranges: &[ssw_ui::text::StyledRange]| {
+            let layout = engine.layout("IIIII", &style, ranges, &[], f32::INFINITY);
+            let image = rig
+                .draw(Some(WHITE), |canvas| {
+                    canvas.draw_text_layout(&*layout, Point::new(4.0, 30.0), Color::BLACK);
+                })
+                .unwrap();
+            (0..80u32)
+                .find(|&y| {
+                    (0..120u32).any(|x| bgra(&image, x, y)[0] < 128 && bgra(&image, x, y)[2] < 128)
+                })
+                .unwrap()
+        };
+        // Raising the red letters leaves the black one between them where it is.
+        let red = style.clone().with_color(RED);
+        let flat = first_black_row(&[run(1..2, &red), run(3..4, &red)]);
+        let red = red.with_baseline_shift(12.0);
+        assert_eq!(first_black_row(&[run(1..2, &red), run(3..4, &red)]), flat);
+        // A raised run without a color of its own is drawn in the color of the text.
+        let raised = style.clone().with_baseline_shift(12.0);
+        let flat = first_black_row(&[]);
+        assert_eq!(first_black_row(&[run(0..5, &raised)]) + 12, flat);
+    }
+
+    #[test]
     fn images_scale_and_report_errors() {
         let mut rig = rig(32, 32);
         let png = {
@@ -1493,6 +1530,27 @@ mod tests {
             .draw(Some(WHITE), |canvas| canvas.draw_image(id, Rect::ZERO, 1.0))
             .unwrap_err();
         assert_eq!(error.to_string(), "image is not registered");
+    }
+
+    #[test]
+    fn the_bitmap_of_a_removed_image_is_dropped_with_the_next_frame() {
+        let mut rig = rig(8, 8);
+        let (kept, removed) = (ImageId(1), ImageId(2));
+        for id in [kept, removed] {
+            rig.assets
+                .images
+                .register_bgra(id, 1, 1, vec![255; 4])
+                .unwrap();
+        }
+        rig.draw(Some(WHITE), |canvas| {
+            canvas.draw_image(kept, Rect::new(0.0, 0.0, 4.0, 4.0), 1.0);
+            canvas.draw_image(removed, Rect::new(4.0, 4.0, 4.0, 4.0), 1.0);
+        })
+        .unwrap();
+        assert_eq!(rig.resources.bitmaps.len(), 2);
+        assert!(rig.assets.images.remove(removed));
+        rig.draw(Some(WHITE), |_| {}).unwrap();
+        assert!(rig.resources.bitmaps.keys().eq([&kept]));
     }
 
     #[test]

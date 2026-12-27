@@ -7,14 +7,18 @@
 
 use std::collections::HashMap;
 
+use ssw_core::links::find_heading;
 use ssw_core::markdown::ast::{
-    Alignment, Block, BlockKind, CalloutKind, Image, Inline, InlineKind, Table, TableRow,
+    Alignment, Block, BlockKind, CalloutKind, Document, Image, Inline, InlineKind, Table, TableRow,
 };
 use ssw_core::markdown::definitions::normalize_label;
 use ssw_core::markdown::{parse_document, unescape_markdown};
+use ssw_core::toc::{Toc, plain_text, slugify};
 
-use crate::assets::{AssetProvider, data_uri, extension_for_mime, is_external_url};
+use crate::assets::{AssetProvider, data_uri, extension_for_mime, is_external_url, is_unsafe_link};
 use crate::css::{self, highlight_hex};
+use crate::markdown_export::percent_decode;
+use crate::odt::slug::unique_slug;
 use crate::txt::inline_plain;
 
 /// Options of a standalone HTML document.
@@ -32,13 +36,7 @@ pub struct HtmlOptions {
 /// otherwise), images as base64 data URIs, math and Mermaid as inline SVG.
 pub fn render_document(src: &str, provider: &dyn AssetProvider, opts: &HtmlOptions) -> String {
     let doc = parse_document(src);
-    let mut r = Renderer::new(
-        &doc.blocks,
-        src,
-        provider,
-        Flavor::Html5,
-        ImageMode::DataUri,
-    );
+    let mut r = Renderer::new(&doc, src, provider, Flavor::Html5, ImageMode::DataUri);
     let mut body = String::new();
     r.blocks(&doc.blocks, &mut body);
     r.footnotes_section(&mut body);
@@ -75,13 +73,7 @@ pub fn render_document(src: &str, provider: &dyn AssetProvider, opts: &HtmlOptio
 /// matter to receiving applications (code font, highlight color, table borders) are inline.
 pub fn render_fragment(src: &str, provider: &dyn AssetProvider) -> String {
     let doc = parse_document(src);
-    let mut r = Renderer::new(
-        &doc.blocks,
-        src,
-        provider,
-        Flavor::Html5,
-        ImageMode::DataUri,
-    );
+    let mut r = Renderer::new(&doc, src, provider, Flavor::Html5, ImageMode::DataUri);
     r.inline_styles = true;
     let mut out = String::new();
     r.blocks(&doc.blocks, &mut out);
@@ -119,25 +111,15 @@ pub(crate) fn push_escaped(out: &mut String, s: &str, attr: bool) {
     }
 }
 
-/// Anchor id for a heading: lower-cased alphanumerics joined by `-`.
+/// Anchor id for a heading: the anchor it has in the editor, or `section` when its text has no
+/// letter or digit to make one from.
 pub fn heading_slug(text: &str) -> String {
-    let mut out = String::new();
-    let mut pending_dash = false;
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
-            }
-            pending_dash = false;
-            out.extend(c.to_lowercase());
-        } else if c.is_whitespace() || c == '-' || c == '_' {
-            pending_dash = true;
-        }
+    let slug = slugify(text.trim());
+    if slug.is_empty() {
+        "section".to_string()
+    } else {
+        slug
     }
-    if out.is_empty() {
-        out.push_str("section");
-    }
-    out
 }
 
 /// Percent-encodes everything but unreserved characters and `/`.
@@ -155,15 +137,7 @@ pub(crate) fn percent_encode_path(s: &str) -> String {
 
 /// Link destination that cannot execute script; unsafe schemes collapse to `#`.
 fn safe_href(dest: &str) -> String {
-    let probe: String = dest
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if ["javascript:", "vbscript:", "data:"]
-        .iter()
-        .any(|p| probe.starts_with(p))
-    {
+    if is_unsafe_link(dest) {
         "#".to_string()
     } else {
         dest.to_string()
@@ -176,6 +150,30 @@ pub(crate) enum Flavor {
     Html5,
     /// Well-formed XML (void elements self-closed, boolean attributes spelled out) for ePub.
     Xhtml,
+}
+
+/// Whether showing a picture at `dest` connects to the file server it names, with the account of
+/// the user. Read as browsers do: they drop tabs, line breaks and white space around an address
+/// and take `\` for `/`.
+fn names_a_share(dest: &str) -> bool {
+    let address: String = dest
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let path = address.strip_prefix("file:").unwrap_or(&address);
+    let on_drive = matches!(
+        path.trim_start_matches('/').as_bytes(),
+        [drive, b':', ..] if drive.is_ascii_alphabetic()
+    );
+    path.starts_with("//") && !on_drive
 }
 
 /// Where image bytes go.
@@ -213,24 +211,45 @@ pub(crate) struct Renderer<'a> {
     footnote_defs: HashMap<String, &'a Block>,
     used_footnotes: Vec<String>,
     image_paths: HashMap<String, String>,
+    /// The outline that links to headings are looked up in.
+    toc: Toc,
+    /// The id of every heading, by the start of its source range.
+    heading_ids: HashMap<usize, String>,
+    /// Every heading id in use.
     slugs: HashMap<String, usize>,
+    /// The file each heading id is in, when the output is a book ([`ImageMode::Resources`]).
+    files: HashMap<String, String>,
+    in_link: bool,
     pub(crate) resources: Vec<ImageResource>,
     pub(crate) headings: Vec<HeadingInfo>,
 }
 
 impl<'a> Renderer<'a> {
     pub(crate) fn new(
-        all_blocks: &'a [Block],
+        doc: &'a Document,
         src: &'a str,
         provider: &'a dyn AssetProvider,
         flavor: Flavor,
         images: ImageMode,
     ) -> Self {
+        let toc = Toc::build(doc, src);
+        let outline = || toc.entries().iter().filter(|entry| !entry.slug.is_empty());
+        let mut slugs: HashMap<String, usize> =
+            outline().map(|entry| (entry.slug.clone(), 0)).collect();
+        let mut heading_ids: HashMap<usize, String> = outline()
+            .map(|entry| (entry.range.start, entry.slug.clone()))
+            .collect();
         let mut footnote_defs = HashMap::new();
-        let mut stack: Vec<&'a Block> = all_blocks.iter().rev().collect();
+        let mut stack: Vec<&'a Block> = doc.blocks.iter().rev().collect();
         while let Some(b) = stack.pop() {
             if let BlockKind::FootnoteDefinition { label } = &b.kind {
                 footnote_defs.entry(normalize_label(label)).or_insert(b);
+            }
+            // The outline leaves out headings inside other blocks; one without an anchor is
+            // named here too.
+            if b.heading_level().is_some() && !heading_ids.contains_key(&b.range.start) {
+                let name = heading_slug(&plain_text(&b.inlines, src));
+                heading_ids.insert(b.range.start, unique_slug(&name, &mut slugs));
             }
             stack.extend(b.children.iter().rev());
         }
@@ -243,10 +262,63 @@ impl<'a> Renderer<'a> {
             footnote_defs,
             used_footnotes: Vec::new(),
             image_paths: HashMap::new(),
-            slugs: HashMap::new(),
+            toc,
+            heading_ids,
+            slugs,
+            files: HashMap::new(),
+            in_link: false,
             resources: Vec::new(),
             headings: Vec::new(),
         }
+    }
+
+    /// Records that the headings of `blocks` are in the file `file` of the book.
+    pub(crate) fn place_headings(&mut self, blocks: &[Block], file: &str) {
+        let mut stack: Vec<&Block> = blocks.iter().collect();
+        while let Some(b) = stack.pop() {
+            if let Some(id) = self.heading_ids.get(&b.range.start) {
+                self.files.insert(id.clone(), file.to_string());
+            }
+            // Footnotes go to the chapters that refer to them, which can be several.
+            if !matches!(b.kind, BlockKind::FootnoteDefinition { .. }) {
+                stack.extend(&b.children);
+            }
+        }
+    }
+
+    /// The id of the heading that `wanted` names, found like the editor finds it.
+    fn heading_id(&self, wanted: &str) -> Option<&str> {
+        let entry = &self.toc.entries()[find_heading(&self.toc, wanted)?];
+        self.heading_ids.get(&entry.range.start).map(String::as_str)
+    }
+
+    /// Where a link leads in the output; `None` when nothing there can be its target.
+    fn href(&self, dest: &str) -> Option<String> {
+        let mut href = safe_href(dest);
+        if let Some(fragment) = href.strip_prefix('#').filter(|f| !f.is_empty()) {
+            let wanted = percent_decode(fragment);
+            if self.slugs.contains_key(&wanted) {
+                href = format!("#{wanted}");
+            } else if let Some(id) = self.heading_id(&wanted) {
+                href = format!("#{id}");
+            }
+        }
+        self.reachable(href)
+    }
+
+    /// `href` as it has to be written in the output. A book is on its own: a link in it leads to
+    /// one of its headings or to the web, never to a file of the computer it was made on.
+    fn reachable(&self, href: String) -> Option<String> {
+        if self.images == ImageMode::DataUri {
+            return Some(href);
+        }
+        if let Some(id) = href.strip_prefix('#') {
+            return self.files.get(id).map(|file| format!("{file}{href}"));
+        }
+        let is_file_url = href
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+        (is_external_url(&href) && !is_file_url).then_some(href)
     }
 
     fn vend(&self) -> &'static str {
@@ -366,10 +438,7 @@ impl<'a> Renderer<'a> {
     fn heading(&mut self, b: &'a Block, level: u8, out: &mut String) {
         let mut text = String::new();
         inline_plain(&b.inlines, self.src, " ", false, &mut text);
-        let base = heading_slug(&text);
-        let n = self.slugs.entry(base.clone()).or_insert(0);
-        let id = if *n == 0 { base } else { format!("{base}-{n}") };
-        *n += 1;
+        let id = self.heading_ids[&b.range.start].clone();
         out.push_str(&format!("<h{level} id=\""));
         push_escaped(out, &id, true);
         out.push_str("\">");
@@ -518,8 +587,11 @@ impl<'a> Renderer<'a> {
                 out.push_str("</code>");
             }
             InlineKind::Link(l) => {
+                let Some(href) = self.href(&l.dest) else {
+                    return self.inlines(&n.children, out);
+                };
                 out.push_str("<a href=\"");
-                push_escaped(out, &safe_href(&l.dest), true);
+                push_escaped(out, &href, true);
                 out.push('"');
                 if let Some(t) = &l.title {
                     out.push_str(" title=\"");
@@ -527,7 +599,9 @@ impl<'a> Renderer<'a> {
                     out.push('"');
                 }
                 out.push('>');
+                self.in_link = true;
                 self.inlines(&n.children, out);
+                self.in_link = false;
                 out.push_str("</a>");
             }
             InlineKind::Image(img) => self.image(n, img, out),
@@ -538,48 +612,56 @@ impl<'a> Renderer<'a> {
                     href.push_str(".html");
                 }
                 if let Some(h) = &w.heading {
+                    // The headings of another note are not known here.
+                    let known = if w.target.is_empty() {
+                        self.heading_id(h)
+                    } else {
+                        None
+                    };
                     href.push('#');
-                    href.push_str(&heading_slug(h));
+                    href.push_str(&known.map_or_else(|| heading_slug(h), str::to_string));
                 }
-                out.push_str("<a class=\"wikilink\" href=\"");
-                push_escaped(out, &href, true);
-                out.push_str("\">");
                 // `[[#Heading]]` reads as the heading text, without the `#`.
                 let shown = match (&w.alias, &w.heading) {
                     (None, Some(heading)) if w.target.is_empty() => heading.as_str(),
                     _ => self.text_of(n.content),
                 };
+                let Some(href) = self.reachable(href) else {
+                    return push_escaped(out, shown, false);
+                };
+                out.push_str("<a class=\"wikilink\" href=\"");
+                push_escaped(out, &href, true);
+                out.push_str("\">");
                 push_escaped(out, shown, false);
                 out.push_str("</a>");
             }
             InlineKind::FootnoteRef { label } => {
                 let key = normalize_label(label);
-                let number = match self.used_footnotes.iter().position(|k| *k == key) {
-                    Some(p) => p + 1,
+                // The way back from the footnote leads to the first reference: an id is unique.
+                let (number, id) = match self.used_footnotes.iter().position(|k| *k == key) {
+                    Some(p) => (p + 1, String::new()),
                     None => {
                         self.used_footnotes.push(key);
-                        self.used_footnotes.len()
+                        let number = self.used_footnotes.len();
+                        (number, format!(" id=\"fnref-{number}\""))
                     }
                 };
                 out.push_str(&format!(
-                    "<sup class=\"footnote-ref\"><a href=\"#fn-{number}\" id=\"fnref-{number}\">{number}</a></sup>"
+                    "<sup class=\"footnote-ref\"><a href=\"#fn-{number}\"{id}>{number}</a></sup>"
                 ));
             }
-            InlineKind::InlineMath => {
-                let tex = self.text_of(n.content);
-                match self.provider.math_svg(tex, false) {
-                    Some(svg) => {
-                        out.push_str("<span class=\"math inline\">");
-                        out.push_str(&svg);
-                        out.push_str("</span>");
-                    }
-                    None => {
-                        out.push_str("<code class=\"math\">");
-                        push_escaped(out, tex, false);
-                        out.push_str("</code>");
-                    }
+            InlineKind::InlineMath { text: tex } => match self.provider.math_svg(tex, false) {
+                Some(svg) => {
+                    out.push_str("<span class=\"math inline\">");
+                    out.push_str(&svg);
+                    out.push_str("</span>");
                 }
-            }
+                None => {
+                    out.push_str("<code class=\"math\">");
+                    push_escaped(out, tex, false);
+                    out.push_str("</code>");
+                }
+            },
             InlineKind::HardBreak => {
                 out.push_str("<br");
                 out.push_str(self.vend());
@@ -598,7 +680,23 @@ impl<'a> Renderer<'a> {
             inline_plain(&n.children, self.src, " ", false, &mut s);
             s
         };
-        let src = self.image_src(&img.dest);
+        let Some(src) = self.image_src(&img.dest) else {
+            // The alternative text stands in for the picture, linked to it when it is on the web.
+            // A page that keeps the addresses of its pictures leaves out those on a share only.
+            let web = if self.in_link || self.images == ImageMode::DataUri {
+                None
+            } else {
+                self.href(&img.dest)
+            };
+            let Some(web) = web else {
+                return push_escaped(out, &alt, false);
+            };
+            out.push_str("<a href=\"");
+            push_escaped(out, &web, true);
+            out.push_str("\">");
+            push_escaped(out, if alt.is_empty() { &web } else { &alt }, false);
+            return out.push_str("</a>");
+        };
         out.push_str("<img src=\"");
         push_escaped(out, &src, true);
         out.push_str("\" alt=\"");
@@ -618,19 +716,26 @@ impl<'a> Renderer<'a> {
         out.push_str(self.vend());
     }
 
-    fn image_src(&mut self, dest: &str) -> String {
-        if is_external_url(dest) {
-            return dest.to_string();
+    /// The `src` of a picture; `None` when it cannot become part of the book or names a share.
+    fn image_src(&mut self, dest: &str) -> Option<String> {
+        if let Some(path) = self.image_paths.get(dest) {
+            return Some(path.clone());
         }
-        let Some((bytes, mime)) = self.provider.image(dest) else {
-            return dest.to_string();
+        let in_place = (self.images == ImageMode::DataUri && !names_a_share(dest))
+            || dest
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"));
+        let image = if is_external_url(dest) {
+            None
+        } else {
+            self.provider.image(dest)
         };
-        match self.images {
+        let Some((bytes, mime)) = image else {
+            return in_place.then(|| dest.to_string());
+        };
+        Some(match self.images {
             ImageMode::DataUri => data_uri(&bytes, mime),
             ImageMode::Resources => {
-                if let Some(path) = self.image_paths.get(dest) {
-                    return path.clone();
-                }
                 let path = format!(
                     "images/image-{}.{}",
                     self.resources.len() + 1,
@@ -644,7 +749,7 @@ impl<'a> Renderer<'a> {
                 self.image_paths.insert(dest.to_string(), path.clone());
                 path
             }
-        }
+        })
     }
 
     /// Appends the footnotes referenced so far as an ordered list and starts a fresh numbering.
@@ -695,7 +800,9 @@ mod tests {
     struct Fake;
     impl AssetProvider for Fake {
         fn image(&self, path: &str) -> Option<(Vec<u8>, &'static str)> {
-            (path == "pic.png").then(|| (vec![1, 2, 3], "image/png"))
+            ["pic.png", "//srv/share/pic.png"]
+                .contains(&path)
+                .then(|| (vec![1, 2, 3], "image/png"))
         }
         fn math_svg(&self, latex: &str, display: bool) -> Option<String> {
             Some(format!(
@@ -713,13 +820,7 @@ mod tests {
 
     fn body(md: &str) -> String {
         let doc = parse_document(md);
-        let mut r = Renderer::new(
-            &doc.blocks,
-            md,
-            &NoAssets,
-            Flavor::Html5,
-            ImageMode::DataUri,
-        );
+        let mut r = Renderer::new(&doc, md, &NoAssets, Flavor::Html5, ImageMode::DataUri);
         let mut out = String::new();
         r.blocks(&doc.blocks, &mut out);
         r.footnotes_section(&mut out);
@@ -755,11 +856,11 @@ mod tests {
     }
 
     #[test]
-    fn slugs_follow_alphanumerics() {
+    fn heading_ids_are_the_anchors_of_the_editor() {
         let table = [
             ("Hello, World!", "hello-world"),
-            ("  Spaced   out ", "spaced-out"),
-            ("a-b_c", "a-b-c"),
+            (" R & D ", "r--d"),
+            ("a-b_c", "a-b_c"),
             ("İstanbul Çay", "i\u{307}stanbul-çay"),
             ("???", "section"),
         ];
@@ -862,13 +963,7 @@ mod tests {
     fn a_list_item_rendered_on_its_own_is_a_tight_item() {
         let md = "- [x] a\n- b";
         let doc = parse_document(md);
-        let mut r = Renderer::new(
-            &doc.blocks,
-            md,
-            &NoAssets,
-            Flavor::Html5,
-            ImageMode::DataUri,
-        );
+        let mut r = Renderer::new(&doc, md, &NoAssets, Flavor::Html5, ImageMode::DataUri);
         let mut out = String::new();
         r.blocks(&doc.blocks[0].children, &mut out);
         assert_eq!(
@@ -916,7 +1011,7 @@ mod tests {
     fn footnotes_are_numbered_by_first_reference_and_linked_back() {
         let md = "a[^b] and c[^a] and again[^b]\n\n[^a]: first *def*\n\n[^b]: second";
         let out = body(md);
-        assert!(out.starts_with("<p>a<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup> and c<sup class=\"footnote-ref\"><a href=\"#fn-2\" id=\"fnref-2\">2</a></sup> and again<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup></p>\n"));
+        assert!(out.starts_with("<p>a<sup class=\"footnote-ref\"><a href=\"#fn-1\" id=\"fnref-1\">1</a></sup> and c<sup class=\"footnote-ref\"><a href=\"#fn-2\" id=\"fnref-2\">2</a></sup> and again<sup class=\"footnote-ref\"><a href=\"#fn-1\">1</a></sup></p>\n"));
         assert!(out.contains("<li id=\"fn-1\">\n<p>second <a href=\"#fnref-1\" class=\"footnote-backref\">\u{21A9}</a></p>\n</li>"));
         assert!(out.contains("<li id=\"fn-2\">\n<p>first <em>def</em> <a href=\"#fnref-2\" class=\"footnote-backref\">\u{21A9}</a></p>\n</li>"));
         assert!(out.contains("<section class=\"footnotes\">"));
@@ -971,9 +1066,89 @@ mod tests {
     }
 
     #[test]
+    fn links_to_headings_reach_the_ids_the_headings_have() {
+        // The editor follows a fragment by title and by anchor; `>` headings are not in its
+        // outline and do not shift the numbers of the others.
+        let md = "# snake_case\n\n> # A\n\n# A\n\n# A\n\n#\n\n[1](#snake_case) [2](#a-1) [3](#A) [4](#caf%C3%A9) [5](#gone) [6](#) [[#Snake_Case]]\n\n# Caf\u{e9}";
+        let out = body(md);
+        for id in ["snake_case", "a-2", "a", "a-1", "section", "caf\u{e9}"] {
+            assert_eq!(
+                out.matches(&format!(" id=\"{id}\"")).count(),
+                1,
+                "{id}: {out}"
+            );
+        }
+        assert!(out.contains("<blockquote>\n<h1 id=\"a-2\">A</h1>"), "{out}");
+        assert!(
+            out.contains(
+                "<p><a href=\"#snake_case\">1</a> <a href=\"#a-1\">2</a> <a href=\"#a\">3</a> <a href=\"#caf\u{e9}\">4</a> <a href=\"#gone\">5</a> <a href=\"#\">6</a> <a class=\"wikilink\" href=\"#snake_case\">Snake_Case</a></p>"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_book_links_only_to_what_it_contains_and_to_the_web() {
+        let md = "# One\n\n- ## Sub\n\n[^n]: ## Note\n";
+        let doc = parse_document(md);
+        let mut r = Renderer::new(&doc, md, &Fake, Flavor::Xhtml, ImageMode::Resources);
+        r.place_headings(&doc.blocks, "c.xhtml");
+        let table = [
+            ("#one", Some("c.xhtml#one")),
+            ("#One", Some("c.xhtml#one")),
+            ("#sub", Some("c.xhtml#sub")),
+            // each chapter that refers to a footnote has its own copy
+            ("#note", None),
+            ("#gone", None),
+            ("other.md", None),
+            ("C:\\x\\y.pdf", None),
+            ("FILE:///C:/x.pdf", None),
+            ("javascript:x", None),
+            ("https://e.org/a#b", Some("https://e.org/a#b")),
+            ("mailto:a@e.org", Some("mailto:a@e.org")),
+        ];
+        for (dest, expected) in table {
+            assert_eq!(r.href(dest).as_deref(), expected, "{dest}");
+        }
+    }
+
+    #[test]
+    fn a_book_shows_the_text_of_pictures_it_cannot_contain() {
+        let table = [
+            ("![a & b](gone.png)", "<p>a &amp; b</p>\n"),
+            (
+                "![a](https://e.org/a.png \"t\")",
+                "<p><a href=\"https://e.org/a.png\">a</a></p>\n",
+            ),
+            (
+                "![](https://e.org/a.png)",
+                "<p><a href=\"https://e.org/a.png\">https://e.org/a.png</a></p>\n",
+            ),
+            (
+                "[![a](https://e.org/a.png)](https://e.org) ![b](https://e.org/b.png)",
+                "<p><a href=\"https://e.org\">a</a> <a href=\"https://e.org/b.png\">b</a></p>\n",
+            ),
+            (
+                "![d](data:image/png;base64,AQID)",
+                "<p><img src=\"data:image/png;base64,AQID\" alt=\"d\" /></p>\n",
+            ),
+            ("[*x*](other.md) [[Note|n]]", "<p><em>x</em> n</p>\n"),
+        ];
+        for (md, expected) in table {
+            let doc = parse_document(md);
+            let mut r = Renderer::new(&doc, md, &NoAssets, Flavor::Xhtml, ImageMode::Resources);
+            let mut out = String::new();
+            r.blocks(&doc.blocks, &mut out);
+            assert_eq!(out, expected, "{md}");
+        }
+    }
+
+    #[test]
     fn provider_assets_are_embedded() {
         let md = "![p](pic.png)\n\n![missing](nope.png)\n\n$x$ and\n\n$$\ny\n$$\n\n```mermaid\ngraph TD\n```";
         let out = render_document(md, &Fake, &HtmlOptions::default());
+        let cell = render_document("| $\\|x\\|$ |\n| - |\n", &Fake, &HtmlOptions::default());
+        assert!(cell.contains("<title>|x|</title>"), "{cell}");
         assert!(out.contains("<img src=\"data:image/png;base64,AQID\" alt=\"p\">"));
         assert!(out.contains("<img src=\"nope.png\" alt=\"missing\">"));
         assert!(out.contains(
@@ -984,6 +1159,42 @@ mod tests {
         ));
         assert!(
             out.contains("<div class=\"mermaid-diagram\"><svg><desc>graph TD</desc></svg></div>")
+        );
+    }
+
+    #[test]
+    fn a_picture_on_a_share_leaves_only_its_text() {
+        // `\\\\` is `\\` in Markdown. Browsers drop tabs and take `\` for `/`.
+        for dest in [
+            "//evil/share/x.png",
+            r"\\\\evil\share\x.png",
+            r"\\\\?\UNC\evil\share\x.png",
+            r"/\evil/x.png",
+            "/&Tab;/evil/x.png",
+            "file://evil/x.png",
+            "file:////evil/x.png",
+            r"FILE:\\\\evil\x.png",
+        ] {
+            let md = format!("![alt]({dest})");
+            let page = render_document(&md, &NoAssets, &HtmlOptions::default());
+            assert!(page.contains("<p>alt</p>"), "{dest}: {page}");
+            assert_eq!(frag(&md), "<p>alt</p>\n", "{dest}");
+            assert_eq!(
+                frag(&format!("[{md}](https://ok/)")),
+                "<p><a href=\"https://ok/\">alt</a></p>\n",
+                "{dest}"
+            );
+        }
+        // Addresses that name no file server stay, and a picture that was read is embedded.
+        for dest in ["file:///C:/x.png", "/x.png", "https://x/y.png"] {
+            assert_eq!(
+                frag(&format!("![alt]({dest})")),
+                format!("<p><img src=\"{dest}\" alt=\"alt\"></p>\n")
+            );
+        }
+        assert_eq!(
+            render_fragment("![alt](//srv/share/pic.png)", &Fake),
+            "<p><img src=\"data:image/png;base64,AQID\" alt=\"alt\"></p>\n"
         );
     }
 
@@ -1011,13 +1222,7 @@ mod tests {
     fn xhtml_flavor_self_closes_void_elements() {
         let md = "a  \nb\n\n---\n\n- [x] t\n- [ ] u\n\n![i](https://x/y.png)\n\nz[^1]\n\n[^1]: n";
         let doc = parse_document(md);
-        let mut r = Renderer::new(
-            &doc.blocks,
-            md,
-            &NoAssets,
-            Flavor::Xhtml,
-            ImageMode::DataUri,
-        );
+        let mut r = Renderer::new(&doc, md, &NoAssets, Flavor::Xhtml, ImageMode::DataUri);
         let mut out = String::new();
         r.blocks(&doc.blocks, &mut out);
         r.footnotes_section(&mut out);
@@ -1035,7 +1240,7 @@ mod tests {
     fn resource_mode_collects_each_image_once() {
         let md = "![a](pic.png) ![b](pic.png)";
         let doc = parse_document(md);
-        let mut r = Renderer::new(&doc.blocks, md, &Fake, Flavor::Xhtml, ImageMode::Resources);
+        let mut r = Renderer::new(&doc, md, &Fake, Flavor::Xhtml, ImageMode::Resources);
         let mut out = String::new();
         r.blocks(&doc.blocks, &mut out);
         assert_eq!(r.resources.len(), 1);
@@ -1049,13 +1254,7 @@ mod tests {
     fn heading_info_is_collected() {
         let md = "# One\n\n## Two *x*";
         let doc = parse_document(md);
-        let mut r = Renderer::new(
-            &doc.blocks,
-            md,
-            &NoAssets,
-            Flavor::Html5,
-            ImageMode::DataUri,
-        );
+        let mut r = Renderer::new(&doc, md, &NoAssets, Flavor::Html5, ImageMode::DataUri);
         let mut out = String::new();
         r.blocks(&doc.blocks, &mut out);
         assert_eq!(

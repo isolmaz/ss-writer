@@ -41,6 +41,7 @@ use super::block::{
 };
 use super::config::{Composition, EditorEvent, EditorStrings, LinkTarget};
 use super::display::{Display, DisplayParams, GapPolicy, build};
+use super::spell::checked;
 use super::view::EditorView;
 
 /// The English source of the table strings (`assets/i18n/en/editor-table.ftl`).
@@ -164,7 +165,14 @@ impl BlockRenderer for TableRenderer {
         let representable = TableModel::from_ast(cx.ast, cx.buffer, block.range.start)
             .is_some_and(|model| model.raw_reason().is_none());
         if representable && !requested {
-            Box::new(measure_grid(cx, table, &self.strings))
+            let grid = Box::new(measure_grid(cx, table, &self.strings));
+            let Some(spell) = cx.registry.spell() else {
+                return grid;
+            };
+            let cells = iter::once(&table.header)
+                .chain(&table.rows)
+                .flat_map(|row| &row.cells);
+            checked(spell, cx, grid, cells.map(|cell| cell.inlines.as_slice()))
         } else {
             Box::new(RawTable {
                 inner: FallbackRenderer.measure(cx, block),
@@ -402,11 +410,11 @@ impl GridLayout {
     /// The cell holding source `offset`: the row whose line starts last at or before it, the
     /// first cell that ends at or after it.
     fn locate(&self, offset: usize) -> (usize, usize) {
+        // The rows are in source order.
         let row = self
             .rows
-            .iter()
-            .rposition(|row| row.line_start <= offset)
-            .unwrap_or(0);
+            .partition_point(|row| row.line_start <= offset)
+            .saturating_sub(1);
         let cells = &self.rows[row].cells;
         let col = cells
             .iter()
@@ -446,7 +454,11 @@ impl BlockLayout for GridLayout {
         // rounded instead of clipping every row to the frame, which costs a layer per table.
         let zebra = tokens.table_zebra.with_alpha(ZEBRA_OPACITY);
         let last = self.rows.len() - 1;
+        let shown = |row: &RowBox| cx.shows(row.top, row.top + row.height);
         for (index, row) in self.rows.iter().enumerate().skip(2).step_by(2) {
+            if !shown(row) {
+                continue;
+            }
             let area = Rect::new(0.0, row.top, self.width, row.height);
             if index == last {
                 canvas.fill_rounded_rect(area, CornerRadii::new(0.0, 0.0, RADIUS, RADIUS), zebra);
@@ -454,7 +466,7 @@ impl BlockLayout for GridLayout {
                 canvas.fill_rect(area, zebra);
             }
         }
-        for row in self.rows.iter().skip(1) {
+        for row in self.rows.iter().skip(1).filter(|row| shown(row)) {
             canvas.stroke_line(
                 Point::new(0.0, row.top),
                 Point::new(self.width, row.top),
@@ -473,7 +485,8 @@ impl BlockLayout for GridLayout {
             );
         }
         canvas.stroke_rounded_rect(frame, radii, tokens.table_border, LINE);
-        for cell in self.rows.iter().flat_map(|row| &row.cells) {
+        let rows = self.rows.iter().filter(|row| shown(row));
+        for cell in rows.flat_map(|row| &row.cells) {
             canvas.push_clip_rect(cell.rect);
             canvas.save();
             canvas.translate(cell.origin.x, cell.origin.y);
@@ -484,6 +497,13 @@ impl BlockLayout for GridLayout {
             canvas.restore();
             canvas.pop_clip();
         }
+    }
+
+    fn source_between(&self, top: f32, bottom: f32) -> Option<TextRange> {
+        let line_start = |row: usize| self.rows.get(row).map_or(usize::MAX, |row| row.line_start);
+        let first = self.rows.partition_point(|row| row.top + row.height <= top);
+        let end = self.rows.partition_point(|row| row.top < bottom);
+        Some(TextRange::new(line_start(first), line_start(end)))
     }
 
     fn hit_test(&self, point: Point) -> usize {
@@ -512,7 +532,10 @@ impl BlockLayout for GridLayout {
 
     fn selection_rects(&self, range: TextRange) -> Vec<Rect> {
         let mut rects = Vec::new();
-        for cell in self.rows.iter().flat_map(|row| &row.cells) {
+        let rows = self.rows[self.locate(range.start).0..]
+            .iter()
+            .take_while(|row| row.line_start <= range.end);
+        for cell in rows.flat_map(|row| &row.cells) {
             let Some(shared) = range.intersection(cell.content) else {
                 continue;
             };

@@ -4,8 +4,11 @@
 
 mod editor_common;
 
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use editor_common::{COLUMN_LEFT, Harness, TOP, close};
 use ssw_core::command::CommandId;
@@ -20,13 +23,16 @@ use ssw_ui::editor::display::Reveal;
 use ssw_ui::editor::object::{
     InlineObjectProvider, NoObjects, ObjectInfo, ObjectRequest, ObjectState, ObjectVisual,
 };
+use ssw_ui::editor::spell::{self, SpellCheck, SpellProvider};
 use ssw_ui::editor::{
     Composition, DocumentKind, EditorConfig, EditorEvent, EditorStrings, LinkTarget,
 };
 use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{Cursor, Event, Modifiers, PointerButton, PointerEvent, PointerEventKind, vk};
 use ssw_ui::services::MemoryClipboard;
-use ssw_ui::text::{FontWeight, MonoTextEngine, TextLayout, TextLayoutEngine, TextStyle};
+use ssw_ui::text::{
+    FontWeight, HitTest, LineMetrics, MonoTextEngine, TextLayout, TextLayoutEngine, TextStyle,
+};
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widgets::SharedClipboard;
 
@@ -139,6 +145,7 @@ impl Lab {
             strings: &self.strings,
             text: &self.engine,
             hovered: false,
+            visible: (0.0, f32::INFINITY),
         };
         let mut canvas = RecordingCanvas::new();
         layout.paint(&cx, &mut canvas);
@@ -741,6 +748,18 @@ fn clicking_a_cell_puts_the_caret_into_its_source() {
 }
 
 #[test]
+fn only_the_visible_rows_of_a_long_table_are_painted() {
+    let rows: String = (0..200).map(|i| format!("| r{i} | x |\n")).collect();
+    let mut h = table_harness(&format!("| A | B |\n|---|---|\n{rows}"));
+    // Row `r100` is the 102nd row, header included.
+    h.view.set_scroll_y(TOP + 101.0 * ROW);
+    h.arrange();
+    let texts = h.painted_texts();
+    assert_eq!(texts[0], "r100");
+    assert!(texts.len() < 20, "{texts:?}");
+}
+
+#[test]
 fn arrow_keys_cross_from_row_to_row_and_back() {
     let mut h = table_harness(SAMPLE);
     let (name, apple, pear) = (
@@ -968,6 +987,7 @@ fn a_renderer_asked_for_another_block_shows_its_source() {
         strings: &strings,
         text: &engine,
         hovered: false,
+        visible: (0.0, f32::INFINITY),
     };
     let mut canvas = RecordingCanvas::new();
     layout.paint(&paint, &mut canvas);
@@ -1010,6 +1030,156 @@ fn custom_strings_describe_the_table() {
     };
     let layout = registry.measure(&cx, &doc.ast().blocks[0]);
     assert_eq!(layout.access_label(&strings), "3 by 2");
+}
+
+// ----- spelling -------------------------------------------------------------------------------
+
+/// A text layout that counts the caret rectangles it is asked for.
+struct CountedText {
+    inner: Box<dyn TextLayout>,
+    carets: Rc<Cell<usize>>,
+}
+
+impl TextLayout for CountedText {
+    fn text(&self) -> &str {
+        self.inner.text()
+    }
+
+    fn size(&self) -> Size {
+        self.inner.size()
+    }
+
+    fn line_count(&self) -> usize {
+        self.inner.line_count()
+    }
+
+    fn line_metrics(&self, index: usize) -> Option<LineMetrics> {
+        self.inner.line_metrics(index)
+    }
+
+    fn hit_test_point(&self, point: Point) -> HitTest {
+        self.inner.hit_test_point(point)
+    }
+
+    fn caret_rect(&self, offset: usize, trailing: bool) -> Rect {
+        self.carets.set(self.carets.get() + 1);
+        self.inner.caret_rect(offset, trailing)
+    }
+
+    fn range_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        self.inner.range_rects(range)
+    }
+
+    fn inline_object_rect(&self, id: u64) -> Option<Rect> {
+        self.inner.inline_object_rect(id)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
+}
+
+/// The test engine with counted texts.
+struct CountingEngine(Rc<Cell<usize>>);
+
+impl TextLayoutEngine for CountingEngine {
+    fn layout(
+        &self,
+        text: &str,
+        base: &TextStyle,
+        ranges: &[ssw_ui::text::StyledRange],
+        objects: &[ssw_ui::text::InlineObject],
+        max_width: f32,
+    ) -> Box<dyn TextLayout> {
+        Box::new(CountedText {
+            inner: MonoTextEngine::default().layout(text, base, ranges, objects, max_width),
+            carets: Rc::clone(&self.0),
+        })
+    }
+}
+
+/// Every text is one misspelled word.
+struct NothingIsRight;
+
+impl SpellProvider for NothingIsRight {
+    fn check(&self, text: &str) -> Vec<Range<usize>> {
+        std::iter::once(0..text.len()).collect()
+    }
+
+    fn suggestions(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn add_to_dictionary(&self, _word: &str) {}
+
+    fn ignore(&self, _word: &str) {}
+}
+
+/// The squiggles painted between the heights `visible` of a table with `rows` body rows of two
+/// misspelled cells, and how many caret rectangles that took.
+fn painted_misses(rows: usize, visible: (f32, f32)) -> (usize, usize) {
+    let doc = Document::new(&format!(
+        "| Aa | Bb |\n|---|---|\n{}",
+        "| cc | dd |\n".repeat(rows)
+    ));
+    let carets = Rc::new(Cell::new(0));
+    let engine = CountingEngine(Rc::clone(&carets));
+    let spell = Rc::new(SpellCheck::new(Rc::new(NothingIsRight)));
+    let mut registry = BlockRegistry::with_defaults();
+    blocks_table::register(&mut registry);
+    spell::register(&mut registry, Rc::clone(&spell));
+    let theme = Theme::light(DEFAULT_ACCENT);
+    let (config, strings, reveal) = (
+        EditorConfig::default(),
+        EditorStrings::default(),
+        Reveal::new(false, Vec::new()),
+    );
+    let cx = BlockCx {
+        text: &engine,
+        theme: &theme,
+        config: &config,
+        buffer: doc.buffer(),
+        ast: doc.ast(),
+        reveal: &reveal,
+        objects: &NoObjects,
+        composition: None,
+        width: 352.0,
+        folded: false,
+        strings: &strings,
+        registry: &registry,
+        plain_tokens: &[],
+    };
+    let layout = registry.measure(&cx, &doc.ast().blocks[0]);
+    let paint = BlockPaintCx {
+        theme: &theme,
+        config: &config,
+        strings: &strings,
+        text: &engine,
+        hovered: false,
+        visible,
+    };
+    // The first paint asks for the checks, the second one shows them.
+    layout.paint(&paint, &mut RecordingCanvas::new());
+    spell.pump(Duration::from_secs(60));
+    carets.set(0);
+    let mut canvas = RecordingCanvas::new();
+    layout.paint(&paint, &mut canvas);
+    let squiggles = canvas
+        .ops()
+        .filter(|op| matches!(op, DrawOp::StrokePath { color, .. } if *color == theme.tokens.error))
+        .count();
+    (squiggles, carets.get())
+}
+
+#[test]
+fn the_spelling_of_a_table_is_painted_from_the_rows_in_view_alone() {
+    let in_view = (10.0 * ROW + 1.0, 14.0 * ROW - 1.0);
+    let (squiggles, asked) = painted_misses(20, in_view);
+    assert_eq!(squiggles, 8, "two cells in each of four rows");
+    assert_eq!(painted_misses(400, in_view), (squiggles, asked));
+    // Scrolled past the table on either side.
+    assert_eq!(painted_misses(20, (-2.0 * ROW, -ROW)), (0, 0));
+    assert_eq!(painted_misses(20, (30.0 * ROW, 31.0 * ROW)), (0, 0));
 }
 
 // ----- copy -----------------------------------------------------------------------------------

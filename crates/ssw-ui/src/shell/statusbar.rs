@@ -16,7 +16,7 @@ use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, W
 use crate::widgets::anim::Motion;
 use crate::widgets::{
     Control, Interaction, PointerOutcome, control_state, draw_centered, focus_ring, layout_line,
-    outcome_result, perform_focus,
+    outcome_result, perform_focus, text_on_fill,
 };
 
 use super::layout::STATUS_BAR_HEIGHT;
@@ -191,6 +191,8 @@ struct Segment {
     kind: StatusSegment,
     id: WidgetId,
     text: String,
+    /// The bar is too narrow for the segment.
+    crowded_out: bool,
     width: f32,
     bounds: Rect,
     interaction: Interaction,
@@ -203,6 +205,7 @@ impl Segment {
             kind,
             id: WidgetId::allocate(),
             text: String::new(),
+            crowded_out: false,
             width: 0.0,
             bounds: Rect::ZERO,
             interaction: Interaction::new(Motion::full()),
@@ -211,7 +214,7 @@ impl Segment {
     }
 
     fn is_shown(&self) -> bool {
-        !self.text.is_empty()
+        !self.text.is_empty() && !self.crowded_out
     }
 
     fn is_active(&self) -> bool {
@@ -410,6 +413,7 @@ impl Widget for StatusBar {
         self.bounds = bounds;
         for segment in &mut self.segments {
             segment.bounds = Rect::ZERO;
+            segment.crowded_out = false;
             segment.width = if segment.is_shown() {
                 layout_line(cx.text, cx.theme, &segment.text, FONT)
                     .size()
@@ -441,6 +445,13 @@ impl Widget for StatusBar {
             segment.bounds = Rect::new(right, top, segment.width, height);
             right -= SEGMENT_GAP;
         }
+        // The buttons on the right keep their place; what they leave no room for is hidden.
+        for segment in &mut self.segments {
+            if segment.kind.is_left() && segment.bounds.right() > right {
+                segment.crowded_out = true;
+                segment.bounds = Rect::ZERO;
+            }
+        }
         for segment in self.segments.iter().filter(|s| s.is_active()) {
             cx.for_widget(segment.id).add_tab_stop();
         }
@@ -469,7 +480,7 @@ impl Widget for StatusBar {
                 );
                 canvas.fill_rounded_rect(segment.bounds, radii, fill);
                 if segment.interaction.hovered() {
-                    color = tokens.text;
+                    color = text_on_fill(cx.theme, tokens.text);
                 }
             }
             let layout = layout_line(cx.text, cx.theme, &segment.text, FONT);
@@ -558,7 +569,7 @@ mod tests {
     use super::*;
     use crate::canvas::DrawOp;
     use crate::input::{KeyEvent, Modifiers};
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     const SHELL_FTL: &str = include_str!("../../../../assets/i18n/en/shell.ftl");
 
@@ -620,6 +631,41 @@ mod tests {
         bar.set_info(info, &localizer);
         harness.arrange(&mut bar, Rect::new(0.0, 576.0, 800.0, 24.0));
         (harness, bar)
+    }
+
+    #[test]
+    fn a_narrow_bar_hides_the_left_segments_its_buttons_leave_no_room_for() {
+        let info = StatusInfo {
+            encoding: "Western (Windows-1252)".to_owned(),
+            language: StatusLanguage::Language(Language::JavaScript),
+            ..info()
+        };
+        let (mut harness, mut bar) = setup(&info);
+        assert!(!bar.segment_rect(StatusSegment::Words).is_empty());
+        // The zoom, the encoding, CRLF and the language take 390 DIPs, the caret position 112
+        // and the word count 88.
+        harness.arrange(&mut bar, Rect::new(0.0, 576.0, 520.0, 24.0));
+        let zoom = bar.segment_rect(StatusSegment::Zoom);
+        let position = bar.segment_rect(StatusSegment::Position);
+        assert!(position.right() <= zoom.x);
+        assert_eq!(bar.segment_rect(StatusSegment::Words), Rect::ZERO);
+        assert_eq!(harness.paint(&bar).texts().len(), 5);
+        assert_eq!(harness.node(&bar).children.len(), 5);
+        // It comes back with the room.
+        harness.arrange(&mut bar, Rect::new(0.0, 576.0, 800.0, 24.0));
+        assert!(!bar.segment_rect(StatusSegment::Words).is_empty());
+    }
+
+    #[test]
+    fn a_hovered_segment_is_readable_in_high_contrast() {
+        let (mut harness, mut bar) = setup(&info());
+        harness.theme = contrast_theme();
+        let encoding = bar.segment_rect(StatusSegment::Encoding).center();
+        harness.hover(&mut bar, encoding);
+        let hover_text = harness.theme.tokens.hover_text;
+        assert!(harness.paint(&bar).ops().any(
+            |op| matches!(op, DrawOp::Text { text, color, .. } if text == "UTF-8" && *color == hover_text)
+        ));
     }
 
     #[test]

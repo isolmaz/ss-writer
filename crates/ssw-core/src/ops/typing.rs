@@ -2,11 +2,12 @@
 //! text insertion and the deletion keys.
 
 use crate::edit::{Edit, Selection, Transaction};
-use crate::markdown::ast::BlockKind;
+use crate::markdown::ast::{self, BlockKind};
 use crate::text::TextRange;
 
 use super::lists::{
-    backspace_at_item_start, bare_item, finish, item_around, item_content_start, quote_prefix_len,
+    MAX_ITEM_NUMBER, backspace_at_item_start, bare_item, finish, item_around, item_content_start,
+    quote_markers, quote_prefix_len,
 };
 use super::{Ctx, container_prefix_len};
 
@@ -84,9 +85,20 @@ pub(crate) fn continuation_of(prefix: &str) -> String {
         .collect()
 }
 
-/// Leading blanks and quote markers of `text`.
-fn blank_prefix_len(text: &str) -> usize {
-    text.len() - text.trim_start_matches([' ', '\t', '>']).len()
+/// Length of the quote prefix of `line`, which holds `offset`. In code and other verbatim blocks
+/// only the markers of the quotes around the block count: a `>` behind them is text.
+fn quote_prefix_at(ctx: Ctx<'_>, offset: usize, line: &str) -> usize {
+    if !ctx.in_verbatim_block(offset) {
+        return quote_prefix_len(line);
+    }
+    let depth = ctx
+        .ast
+        .path_at(offset)
+        .into_iter()
+        .filter_map(ast::NodeRef::as_block)
+        .filter(|b| matches!(b.kind, BlockKind::BlockQuote | BlockKind::Callout { .. }))
+        .count();
+    quote_markers(line, depth).0
 }
 
 /// Enter. Continues lists, tasks, quotes and callouts, leaves them on an empty item or line,
@@ -122,13 +134,15 @@ pub fn enter(ctx: Ctx<'_>) -> Transaction {
 /// markers; list indentation aligned to the item text) and starts no new item.
 pub fn shift_enter(ctx: Ctx<'_>) -> Transaction {
     let sel = ctx.selection.range();
-    let line_range = ctx.line_range(ctx.line_of(sel.start));
+    let line_index = ctx.line_of(sel.start);
+    let line_range = ctx.line_range(line_index);
     let line = ctx.slice(line_range);
     let before = sel.start - line_range.start;
     let prefix_len = if ctx.in_verbatim_block(sel.start) {
-        blank_prefix_len(&line)
+        let text = &line[quote_prefix_at(ctx, sel.start, &line)..];
+        line.len() - text.trim_start_matches([' ', '\t']).len()
     } else {
-        container_prefix_len(&line)
+        ctx.content_start(line_index) - line_range.start
     };
     let text = format!("\n{}", continuation_of(&line[..prefix_len.min(before)]));
     let caret = sel.start + text.len();
@@ -194,7 +208,7 @@ fn enter_in_item(ctx: Ctx<'_>, sel: TextRange) -> Option<Transaction> {
     let item = item_around(ctx, sel.start)?;
     let in_text = item.item.children.first().is_none_or(|first| {
         matches!(first.kind, BlockKind::Paragraph | BlockKind::Heading { .. })
-            && sel.start <= first.range.end
+            && ctx.line_of(sel.start) <= ctx.line_of(first.range.end)
     });
     if !in_text {
         return None;
@@ -209,12 +223,12 @@ fn enter_in_item(ctx: Ctx<'_>, sel: TextRange) -> Option<Transaction> {
         sel.start
     };
     let end = sel.end.max(start);
-    let indent = ctx.slice(TextRange::new(marker_line.start, marker.start));
+    let indent = continuation_of(&ctx.slice(TextRange::new(marker_line.start, marker.start)));
     let marker_text = ctx.slice(marker);
     let next_marker = if marker_text.as_bytes()[0].is_ascii_digit() {
         let (digits, delimiter) = marker_text.split_at(marker_text.len() - 1);
         let number: u64 = digits.parse().unwrap_or(0);
-        format!("{}{delimiter}", number + 1)
+        format!("{}{delimiter}", (number + 1).min(MAX_ITEM_NUMBER))
     } else {
         marker_text.into_owned()
     };
@@ -244,7 +258,7 @@ fn enter_in_quote(
     line_range: TextRange,
     line: &str,
 ) -> Option<Transaction> {
-    let prefix_len = quote_prefix_len(line);
+    let prefix_len = quote_prefix_at(ctx, sel.start, line);
     if prefix_len == 0 || sel.start < line_range.start + prefix_len {
         return None;
     }
@@ -298,6 +312,11 @@ mod tests {
             ("> - a‸", "> - a\n> - ‸"),
             ("- ‸a", "- \n- ‸a"),
             ("«- a»", "- \n- ‸"),
+            // Behind the trailing blanks of the line.
+            ("- a ‸", "- a \n- ‸"),
+            ("- [ ] a  ‸", "- [ ] a  \n- [ ] ‸"),
+            // Two items on one line: the inner list goes on.
+            ("- - a‸", "- - a\n  - ‸"),
         ] {
             check(before, after, enter_op);
         }
@@ -316,9 +335,33 @@ mod tests {
                 "1. a\n   1. x\n   2. ‸\n   3. y\n2. b",
             ),
             ("1. [ ] a‸", "1. [ ] a\n2. [ ] ‸"),
+            ("1. a‸\n1. b", "1. a\n2. ‸\n3. b"),
+            ("999999999. a‸", "999999999. a\n999999999. ‸"),
         ] {
             check(before, after, enter_op);
         }
+    }
+
+    #[test]
+    fn content_follows_a_marker_that_changes_its_width() {
+        for (before, after) in [
+            (
+                "8. a‸\n9. b\n\n   c\n   - x\n     > q\nlazy",
+                "8. a\n9. ‸\n10. b\n\n    c\n    - x\n      > q\nlazy",
+            ),
+            (
+                "> 8. a‸\n> 9. b\n>    - x",
+                "> 8. a\n> 9. ‸\n> 10. b\n>     - x",
+            ),
+            ("> 8. a‸\n> 9. b\n  lazy", "> 8. a\n> 9. ‸\n> 10. b\n  lazy"),
+        ] {
+            check(before, after, enter_op);
+        }
+        check(
+            "8. a\n«9. b\n»10. c\n    - x\n\t- y",
+            "8. a\n‸9. c\n   - x\n\t- y",
+            delete_forward,
+        );
     }
 
     #[test]
@@ -407,6 +450,9 @@ mod tests {
             ("```\n  co‸de\n```", "```\n  co\n  ‸de\n```"),
             ("$$\nx‸\n$$", "$$\nx\n‸\n$$"),
             ("$$x‸$$", "$$x\n‸$$"),
+            // A `>` in code is text, only the quote around the code goes on.
+            ("```\n> x‸\n```", "```\n> x\n‸\n```"),
+            ("> ```\n> > x‸\n> ```", "> ```\n> > x\n> ‸\n> ```"),
         ] {
             check(before, after, enter_op);
         }
@@ -443,6 +489,10 @@ mod tests {
             ("- a‸b", "- a\n  ‸b"),
             ("‸- a", "\n‸- a"),
             ("```\n  x‸\n```", "```\n  x\n  ‸\n```"),
+            ("```\n> x‸\n```", "```\n> x\n‸\n```"),
+            ("> ```\n>   x‸\n> ```", "> ```\n>   x\n>   ‸\n> ```"),
+            // `2.` inside a paragraph is text, not a marker.
+            ("text\n2. a‸", "text\n2. a\n‸"),
             ("«ab»", "\n‸"),
         ] {
             check(before, after, |c| Some(shift_enter(c)));
@@ -512,6 +562,10 @@ mod tests {
         });
         check("1. a\n2.‸\n3. b", "1. a\n2. ‸\n3. b", |c| {
             Some(insert_text(c, " "))
+        });
+        // Text edits leave a list alone that repeats its numbers.
+        check("1. a\n1. b‸\n1. c", "1. a\n1. bx‸\n1. c", |c| {
+            Some(insert_text(c, "x"))
         });
         // The first item keeps its number: it starts the list.
         check("1‸. a\n2. b", "10‸. a\n11. b", |c| {

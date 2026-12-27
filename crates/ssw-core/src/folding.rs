@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use crate::edit::Edit;
 use crate::text::TextRange;
-use crate::toc::Toc;
+use crate::toc::{Toc, TocEntry};
 
 /// The foldable region of one heading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,30 +62,14 @@ pub struct FoldKey {
 
 /// Key of entry `heading`; `None` when the index is out of range.
 pub fn fold_key(toc: &Toc, heading: usize) -> Option<FoldKey> {
-    (heading < toc.entries().len()).then(|| key_at(toc, heading))
+    toc.entries().get(heading).map(key_of)
 }
 
-/// Key of entry `heading` (which must exist).
-fn key_at(toc: &Toc, heading: usize) -> FoldKey {
-    let title = &toc.entries()[heading].title;
-    let occurrence = toc.entries()[..heading]
-        .iter()
-        .filter(|e| &e.title == title)
-        .count();
+fn key_of(entry: &TocEntry) -> FoldKey {
     FoldKey {
-        title: title.clone(),
-        occurrence,
+        title: entry.title.clone(),
+        occurrence: entry.occurrence,
     }
-}
-
-/// The entry `key` names in `toc`.
-fn index_of(toc: &Toc, key: &FoldKey) -> Option<usize> {
-    toc.entries()
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.title == key.title)
-        .nth(key.occurrence)
-        .map(|(i, _)| i)
 }
 
 /// The set of folded headings of one document.
@@ -187,22 +171,21 @@ impl FoldSet {
     /// keeps the right heading folded. A fold whose heading was deleted, overwritten or turned
     /// into something else is dropped; keys that name no heading of `old` are kept untouched.
     pub fn remap(&mut self, old: &Toc, edits: &[Edit], new: &Toc) {
-        let mut remapped = BTreeSet::new();
-        for key in &self.keys {
-            let Some(old_index) = index_of(old, key) else {
-                remapped.insert(key.clone());
-                continue;
-            };
-            let start = old.entries()[old_index].range.start;
-            if let Some(mapped) = map_heading_start(edits, start)
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut remapped = Vec::new();
+        for entry in old.entries() {
+            if self.keys.remove(&key_of(entry))
+                && let Some(mapped) = map_heading_start(edits, entry.range.start)
                 && let Ok(new_index) = new
                     .entries()
                     .binary_search_by_key(&mapped, |e| e.range.start)
             {
-                remapped.insert(key_at(new, new_index));
+                remapped.push(key_of(&new.entries()[new_index]));
             }
         }
-        self.keys = remapped;
+        self.keys.extend(remapped);
     }
 }
 
@@ -505,6 +488,9 @@ mod tests {
         let before = "# A\nx\n";
         let (_, keys) = remapped(before, &[("Gone", 0), ("A", 0)], &[Edit::insert(0, "\n")]);
         assert_eq!(keys, [key("A", 0), key("Gone", 0)]);
+        // Without folds there is nothing to carry over.
+        let (_, keys) = remapped(before, &[], &[Edit::insert(0, "\n")]);
+        assert!(keys.is_empty());
     }
 
     #[test]

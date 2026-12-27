@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use ssw_io::net::Http;
 use ssw_ui::canvas::Canvas;
-use ssw_ui::geometry::Point;
-use ssw_ui::input::{Event, KeyEvent};
+use ssw_ui::geometry::{Point, Rect};
+use ssw_ui::input::{Event, FocusEvent, KeyEvent, PointerEventKind};
 use ssw_ui::shell::layout::{CaptionButton, ChromeHit, ResizeEdge};
 use ssw_ui::shell::titlebar::{MenuKind, TitleEvent};
 use ssw_ui::shortcuts::{CharProbe, ShortcutOutcome};
@@ -28,7 +28,9 @@ use ssw_win::theme::SystemTheme;
 use ssw_win::window::ResizeEdge as WinEdge;
 use ssw_win::window::{HitRegion, WindowHandler, WindowInfo};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::WM_MOVE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_MOVE, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN,
+};
 
 use super::controller::{Controller, Request, WindowCell};
 use super::host::end_session;
@@ -162,10 +164,23 @@ impl WindowGlue {
         }
     }
 
+    /// Alt is held for something else than the menu: letting it go does not open it.
+    fn interrupt_menu_key(&self) {
+        self.env.controller.router.borrow_mut().interrupt();
+    }
+
     /// Delivers `event` to the view and queues what the user asked for. Nothing is delivered
     /// while the view is borrowed (a modal loop runs) and for the move of a contact that
     /// DirectManipulation scrolls with: that touch does not select text as well.
     fn deliver(&self, event: &Event) {
+        let interrupts = match event {
+            Event::Pointer(pointer) => pointer.kind == PointerEventKind::Down,
+            Event::Wheel(_) | Event::Focus(FocusEvent::Lost) => true,
+            _ => false,
+        };
+        if interrupts {
+            self.interrupt_menu_key();
+        }
         let scrolling = match event {
             Event::Pointer(pointer) => self.platform.is_scrolling_contact(pointer),
             _ => false,
@@ -218,6 +233,11 @@ impl WindowHandler for WindowGlue {
         }
     }
 
+    fn caption_buttons(&self, _info: &WindowInfo) -> Option<Rect> {
+        let view = self.cell.view.try_borrow().ok()?;
+        view.layout().rects().caption_buttons
+    }
+
     fn on_event(&mut self, _info: &WindowInfo, event: Event) {
         if let Event::Key(key) = &event
             && self.route_key(key)
@@ -248,6 +268,7 @@ impl WindowHandler for WindowGlue {
 
     fn on_resize(&mut self, info: &WindowInfo) {
         if let Ok(mut view) = self.cell.view.try_borrow_mut() {
+            view.layout_mut().set_maximized(info.maximized);
             view.resize(info.size_dip(), info.scale());
         }
         self.link.placement_dirty.set(true);
@@ -304,9 +325,16 @@ impl WindowHandler for WindowGlue {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        if msg == WM_MOVE {
-            self.link.placement_dirty.set(true);
-            return None;
+        match msg {
+            WM_MOVE => {
+                self.link.placement_dirty.set(true);
+                return None;
+            }
+            // A press on the title bar or a border never becomes a pointer event.
+            WM_NCLBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCXBUTTONDOWN => {
+                self.interrupt_menu_key();
+            }
+            _ => {}
         }
         self.platform.on_message(msg, wparam, lparam)
     }

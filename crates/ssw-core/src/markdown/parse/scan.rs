@@ -3,6 +3,7 @@
 
 use crate::markdown::entities;
 use crate::markdown::unicode_punct;
+use crate::text::TextRange;
 
 /// Unicode whitespace as used by the delimiter-run rules (Zs, tab, LF, FF, CR).
 pub(super) fn is_unicode_whitespace(c: char) -> bool {
@@ -82,12 +83,22 @@ pub(super) fn decode_entity(text: &str) -> Option<(String, usize)> {
 
 /// Resolves backslash escapes and character references in `s`.
 pub(super) fn unescape(s: &str) -> String {
+    resolve(s, true)
+}
+
+/// Resolves the character references in `s`, an HTML attribute value (a backslash is an ordinary
+/// character there).
+pub(super) fn decode_entities(s: &str) -> String {
+    resolve(s, false)
+}
+
+fn resolve(s: &str, backslash_escapes: bool) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'\\' if b.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+            b'\\' if backslash_escapes && b.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
                 out.push(char::from(b[i + 1]));
                 i += 2;
             }
@@ -143,6 +154,10 @@ pub(super) fn link_label_end(b: &[u8], pos: usize) -> Option<usize> {
     None
 }
 
+/// Parentheses nested in a link destination. CommonMark allows a limit; without one a run of
+/// `[a](` scans the rest of the text once per link.
+const MAX_DESTINATION_PARENS: usize = 32;
+
 /// Link destination. Returns `(raw range without angle brackets, end)`.
 pub(super) fn link_destination(b: &[u8], pos: usize) -> Option<((usize, usize), usize)> {
     if b.get(pos) == Some(&b'<') {
@@ -165,6 +180,9 @@ pub(super) fn link_destination(b: &[u8], pos: usize) -> Option<((usize, usize), 
             b'\\' if b.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
             b'(' => {
                 parens += 1;
+                if parens > MAX_DESTINATION_PARENS {
+                    return None;
+                }
                 i += 1;
             }
             b')' => {
@@ -224,17 +242,30 @@ pub(super) fn skip_spaces_and_newline(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Position of the first `needle` at or after `from` (callers keep `from <= b.len()`).
-fn find_seq(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    b[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+/// Closing delimiters that do not occur in the rest of one text. Openers are visited from left to
+/// right, so a delimiter that is missing once stays missing and is searched for only once.
+#[derive(Debug, Default)]
+pub(super) struct MissingEnds(Vec<&'static [u8]>);
+
+impl MissingEnds {
+    /// End of the first `delimiter` at or after `from` (callers keep `from <= b.len()`).
+    fn find(&mut self, b: &[u8], from: usize, delimiter: &'static [u8]) -> Option<usize> {
+        if self.0.contains(&delimiter) {
+            return None;
+        }
+        let at = b[from..]
+            .windows(delimiter.len())
+            .position(|w| w == delimiter);
+        if at.is_none() {
+            self.0.push(delimiter);
+        }
+        at.map(|p| from + p + delimiter.len())
+    }
 }
 
 /// End of the HTML tag, comment, processing instruction, declaration or CDATA section starting
-/// at `b[pos] == '<'`.
-pub(super) fn html_inline_end(b: &[u8], pos: usize) -> Option<usize> {
+/// at `b[pos] == '<'`. `missing` belongs to `b` and is passed to every call for it.
+pub(super) fn html_inline_end(b: &[u8], pos: usize, missing: &mut MissingEnds) -> Option<usize> {
     if b.get(pos) != Some(&b'<') {
         return None;
     }
@@ -251,17 +282,17 @@ pub(super) fn html_inline_end(b: &[u8], pos: usize) -> Option<usize> {
                 if b[body..].starts_with(b"->") {
                     return Some(body + 2);
                 }
-                return find_seq(b, body, b"-->").map(|p| p + 3);
+                return missing.find(b, body, b"-->");
             }
             if b[i..].starts_with(b"[CDATA[") {
-                return find_seq(b, i + 7, b"]]>").map(|p| p + 3);
+                return missing.find(b, i + 7, b"]]>");
             }
             if b.get(i).is_some_and(u8::is_ascii_alphabetic) {
-                return b[i..].iter().position(|&c| c == b'>').map(|p| i + p + 1);
+                return missing.find(b, i, b">");
             }
             None
         }
-        b'?' => find_seq(b, i + 1, b"?>").map(|p| p + 2),
+        b'?' => missing.find(b, i + 1, b"?>"),
         c if c.is_ascii_alphabetic() => open_tag_end(b, pos),
         _ => None,
     }
@@ -418,6 +449,21 @@ pub(super) fn tag_attribute(tag: &[u8], name: &str) -> Option<(usize, usize)> {
             return Some(value);
         }
     }
+}
+
+/// Where the value of attribute `name` (case-insensitive) is in `tag`, the source of an opening
+/// tag (`<img …>`), without its quotes.
+pub fn html_attribute(tag: &str, name: &str) -> Option<TextRange> {
+    // In a block quote the source of a tag has the `>` of the quote at the start of its lines.
+    let mut margin = false;
+    let bytes: Vec<u8> = tag
+        .bytes()
+        .map(|b| {
+            margin = b == b'\n' || (margin && matches!(b, b' ' | b'\t' | b'>'));
+            if margin && b == b'>' { b' ' } else { b }
+        })
+        .collect();
+    tag_attribute(&bytes, name).map(|(start, end)| TextRange::new(start, end))
 }
 
 /// Parses a pixel length such as `300` or `300px`.

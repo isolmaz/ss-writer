@@ -297,6 +297,43 @@ fn printing_lays_the_pages_out_and_hands_them_to_the_printing_seam_on_white_pape
 }
 
 #[test]
+fn a_document_whose_save_was_cancelled_is_not_shared_and_a_new_file_is() {
+    with_rig("{}", |rig, work| {
+        let shared = Rc::new(RefCell::new(Vec::new()));
+        rig.controller
+            .set_sharing(Box::new(RecordingSharing(Rc::clone(&shared))));
+        let word = work.join("report.docx");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/docx/poi_heading123.docx");
+        std::fs::copy(fixture, &word).unwrap();
+        let window = Rc::clone(&rig.controller.windows()[0]);
+        rig.controller.open_file(&window, &word).unwrap();
+        let entry = {
+            let view = window.view.borrow();
+            Rc::clone(&view.active_tab().expect("a tab").entry)
+        };
+        assert!(replace_text(
+            &mut entry.document().borrow_mut(),
+            "# Edited\n"
+        ));
+
+        // The text of an imported document needs a file of its own; the user gives it none.
+        rig.services.answer(DialogKind::SaveFile, Answer::Cancel);
+        rig.run(CommandId::FileShare);
+        assert!(shared.borrow().is_empty(), "the Word file is not the text");
+
+        let target = work.join("report.md");
+        rig.answer_save(&target);
+        rig.run(CommandId::FileShare);
+        let shared = shared.borrow();
+        assert_eq!(shared.len(), 1);
+        let (file, _, text) = &shared[0];
+        assert_eq!(file.file_name(), target.file_name());
+        assert_eq!(text, "# Edited\n");
+    });
+}
+
+#[test]
 fn sharing_saves_unsaved_changes_first_and_shares_the_file() {
     with_rig("{}", |rig, work| {
         let shared = Rc::new(RefCell::new(Vec::new()));

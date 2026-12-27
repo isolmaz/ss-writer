@@ -413,8 +413,8 @@ impl Highlighter {
     }
 }
 
-/// Token colors derived from the theme tokens (callout and accent colors are tuned for contrast
-/// on the surface in every theme); high contrast uses the text color for everything but
+/// Token colors derived from the theme tokens (the callout icon and link colors are readable on
+/// the surface and the code background); high contrast uses the text color for everything but
 /// comments. [`SyntaxColors::calm`] is the quieter variant for whole documents.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyntaxColors {
@@ -449,19 +449,19 @@ impl SyntaxColors {
         Self {
             text: tokens.text,
             muted: tokens.text_muted,
-            keyword: callout.important.bar,
-            type_: callout.note.bar,
-            constant: callout.warning.bar,
-            function: tokens.accent,
-            string: callout.tip.bar,
-            escape: callout.caution.bar,
-            property: callout.note.bar,
-            tag: callout.important.bar,
-            attribute: callout.warning.bar,
-            variable: tokens.accent,
+            keyword: callout.important.icon,
+            type_: callout.note.icon,
+            constant: callout.warning.icon,
+            function: tokens.link,
+            string: callout.tip.icon,
+            escape: callout.caution.icon,
+            property: callout.note.icon,
+            tag: callout.important.icon,
+            attribute: callout.warning.icon,
+            variable: tokens.link,
             added: tokens.success,
             removed: tokens.error,
-            heading: tokens.accent,
+            heading: tokens.link,
             colored: theme.mode != ThemeMode::HighContrast,
             calm: false,
         }

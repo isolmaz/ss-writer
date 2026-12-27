@@ -92,7 +92,24 @@ pub(super) struct HelpState {
     updater: RefCell<UpdaterSeam>,
     offer: RefCell<Offer>,
     download: RefCell<Download>,
+    /// How far the download was when the windows last showed it, in steps of
+    /// [`PROGRESS_STEP`].
+    shown_progress: Cell<u64>,
     generation: Cell<u64>,
+}
+
+/// The bytes after which the text of the download banner changes: a tenth of a megabyte.
+const PROGRESS_STEP: u64 = (1 << 20) / 10;
+
+impl HelpState {
+    /// Whether the running download got further since the last call.
+    fn progressed(&self) -> bool {
+        let steps = match &*self.download.borrow() {
+            Download::Running(progress) => progress.done.load(Ordering::Relaxed) / PROGRESS_STEP,
+            Download::Idle | Download::Ready(_) => 0,
+        };
+        self.shown_progress.replace(steps) != steps
+    }
 }
 
 impl Default for HelpState {
@@ -106,6 +123,7 @@ impl Default for HelpState {
             }),
             offer: RefCell::default(),
             download: RefCell::default(),
+            shown_progress: Cell::new(0),
             generation: Cell::new(0),
         }
     }
@@ -482,8 +500,14 @@ impl Controller {
                     &self.i18n.text("help-update-download"),
                 );
             }
-            Download::Idle | Download::Ready(_) => {}
+            Download::Idle | Download::Ready(_) => return,
         }
+        view.requests_mut().invalidate_all();
+    }
+
+    /// Whether the windows have to show that the update download got further.
+    pub(super) fn update_progressed(&self) -> bool {
+        self.help.progressed()
     }
 
     /// The Download button of the update banner: downloads the installer on a worker while the
@@ -659,6 +683,18 @@ mod tests {
         fn chord_text(&self, _chord: KeyChord) -> String {
             "a|b`c".to_owned()
         }
+    }
+
+    #[test]
+    fn a_running_download_is_news_every_tenth_of_a_megabyte() {
+        let help = HelpState::default();
+        assert!(!help.progressed());
+        let progress = Arc::new(DownloadProgress::default());
+        *help.download.borrow_mut() = Download::Running(Arc::clone(&progress));
+        progress.done.store(PROGRESS_STEP, Ordering::Relaxed);
+        assert!(help.progressed());
+        progress.done.store(PROGRESS_STEP + 1, Ordering::Relaxed);
+        assert!(!help.progressed(), "the text of the banner is the same");
     }
 
     #[test]

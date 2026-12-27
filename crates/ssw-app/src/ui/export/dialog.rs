@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use ssw_core::i18n::Localizer;
 use ssw_core::settings::ExportSettings;
-use ssw_ui::access::AccessTree;
+use ssw_ui::access::{AccessAction, AccessTree};
 use ssw_ui::canvas::Canvas;
 use ssw_ui::geometry::Rect;
 use ssw_ui::input::Event;
@@ -128,6 +128,30 @@ impl ExportHost {
             return EventResult::ignored();
         };
         let result = route(dialog, event, env);
+        self.settle();
+        match event {
+            Event::Timer(_) | Event::AnimationFrame(_) => result,
+            Event::Focus(_) => EventResult::ignored(),
+            _ => EventResult::handled(),
+        }
+    }
+
+    /// Carries out an access action on the control of the open dialog that `cx` is for. Returns
+    /// whether there is one that took it.
+    pub fn perform(&mut self, cx: &mut EventCx, action: &AccessAction) -> bool {
+        let performed = self
+            .dialog
+            .as_mut()
+            .is_some_and(|dialog| dialog.perform(cx, action));
+        self.settle();
+        performed
+    }
+
+    /// Remembers what the dialog was told to export and drops a dialog that ended.
+    fn settle(&mut self) {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
         for ended in dialog.take_events() {
             match ended {
                 ExportEvent::Export(request) => self.request = Some(request),
@@ -137,11 +161,6 @@ impl ExportHost {
         if !dialog.is_open() {
             self.dialog = None;
             self.refocus = true;
-        }
-        match event {
-            Event::Timer(_) | Event::AnimationFrame(_) => result,
-            Event::Focus(_) => EventResult::ignored(),
-            _ => EventResult::handled(),
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::edit::{Assoc, Edit, Selection, Transaction};
 use crate::markdown::ast::{
     self, BlockKind, HighlightColor, Inline, InlineKind, LinkKind, NodeRef, iter_inlines,
 };
+use crate::markdown::unescape_markdown;
 use crate::text::TextRange;
 
 use super::{Ctx, list_marker_len};
@@ -35,7 +36,7 @@ impl InlineStyle {
                 | (InlineStyle::Strikethrough, InlineKind::Strikethrough)
                 | (InlineStyle::Highlight(_), InlineKind::Highlight { .. })
                 | (InlineStyle::Code, InlineKind::Code { .. })
-                | (InlineStyle::Math, InlineKind::InlineMath)
+                | (InlineStyle::Math, InlineKind::InlineMath { .. })
         )
     }
 
@@ -120,7 +121,7 @@ fn styled_node_at(ast: &ast::Document, style: InlineStyle, range: TextRange) -> 
 fn is_atomic(node: &Inline) -> bool {
     match &node.kind {
         InlineKind::Code { .. }
-        | InlineKind::InlineMath
+        | InlineKind::InlineMath { .. }
         | InlineKind::Image(_)
         | InlineKind::WikiLink(_)
         | InlineKind::FootnoteRef { .. }
@@ -257,6 +258,42 @@ pub fn toggle_inline(ctx: Ctx<'_>, style: InlineStyle) -> Option<Transaction> {
 /// Whether the caret (or the whole selection) is inside an element of `style`.
 pub fn is_style_active(ctx: Ctx<'_>, style: InlineStyle) -> bool {
     styled_node_at(ctx.ast, style, ctx.selection.range()).is_some()
+        || (ctx.selection.is_caret() && empty_pair(ctx, style, ctx.selection.head).is_some())
+}
+
+/// The markers of an empty pair of `style` around `caret` (`**‸**`), which are plain text to the
+/// parser. `None` in code and other places where the characters are no markers.
+fn empty_pair(ctx: Ctx<'_>, style: InlineStyle, caret: usize) -> Option<[TextRange; 2]> {
+    if ctx.in_verbatim_block(caret)
+        || snap_endpoint(ctx.ast, caret, false, TextRange::at(caret)) != caret
+    {
+        return None;
+    }
+    let line = ctx.line_range(ctx.line_of(caret));
+    let before = ctx.slice(TextRange::new(line.start, caret));
+    let after = ctx.slice(TextRange::new(caret, line.end));
+    let run = |marker: char| {
+        let left = before.chars().rev().take_while(|c| *c == marker).count();
+        left.min(after.chars().take_while(|c| *c == marker).count())
+    };
+    let (open, close) = match style {
+        InlineStyle::Bold if run('*') >= 2 => (2, 2),
+        InlineStyle::Italic if run('*') % 2 == 1 => (1, 1),
+        InlineStyle::Underline if run('~') == 1 => (1, 1),
+        InlineStyle::Strikethrough if run('~') == 2 => (2, 2),
+        InlineStyle::Code if run('`') == 1 => (1, 1),
+        InlineStyle::Math if run('$') == 1 => (1, 1),
+        InlineStyle::Highlight(_) if after.starts_with("==") => {
+            let colors = HighlightColor::ALL.map(Some);
+            let mut opens = colors.into_iter().chain([None]).map(highlight_open);
+            (opens.find(|open| before.ends_with(open))?.len(), 2)
+        }
+        _ => return None,
+    };
+    Some([
+        TextRange::new(caret - open, caret),
+        TextRange::new(caret, caret + close),
+    ])
 }
 
 fn toggle_at_caret(ctx: Ctx<'_>, style: InlineStyle) -> Option<Transaction> {
@@ -280,8 +317,25 @@ fn toggle_at_caret(ctx: Ctx<'_>, style: InlineStyle) -> Option<Transaction> {
     if ctx.in_verbatim_block(caret) {
         return None;
     }
-    let at = snap_endpoint(ctx.ast, caret, false, TextRange::at(caret));
     let (open, close) = style.markers("");
+    if let Some([left, right]) = empty_pair(ctx, style, caret) {
+        // A highlight of another color changes its color, everything else goes away.
+        let recolors = matches!(style, InlineStyle::Highlight(_)) && ctx.slice(left) != open;
+        let edits = if recolors {
+            vec![Edit::replace(left, open)]
+        } else {
+            vec![Edit::delete(left), Edit::delete(right)]
+        };
+        return Some(ctx.transaction_mapped(edits));
+    }
+    if let Some([left, right]) = style
+        .tilde_sibling()
+        .and_then(|sibling| empty_pair(ctx, sibling, caret))
+    {
+        let edits = vec![Edit::replace(left, open), Edit::replace(right, close)];
+        return Some(ctx.transaction_mapped(edits));
+    }
+    let at = snap_endpoint(ctx.ast, caret, false, TextRange::at(caret));
     let inside = at + open.len();
     let edit = Edit::insert(at, format!("{open}{close}"));
     Some(ctx.transaction(vec![edit], Selection::caret(inside)))
@@ -329,8 +383,7 @@ fn toggle_over_selection(ctx: Ctx<'_>, style: InlineStyle) -> Option<Transaction
     if all_covered {
         return Some(unwrap_or_recolor(ctx, style, &covering));
     }
-    let ranges: Vec<TextRange> = segments.iter().map(|(s, _)| *s).collect();
-    Some(wrap_segments(ctx, style, &ranges, &all_regions))
+    Some(wrap_segments(ctx, style, &segments))
 }
 
 /// Removes the markers of `nodes`, or changes their highlight color when `style` asks for a
@@ -353,20 +406,19 @@ fn unwrap_or_recolor(ctx: Ctx<'_>, style: InlineStyle, nodes: &[&Inline]) -> Tra
 }
 
 /// Wraps every segment in the style markers, first removing markers of the same style (and of
-/// the tilde style it cannot nest with) inside a segment.
+/// the tilde style it cannot nest with) inside the segment. Each segment comes with its region.
 fn wrap_segments(
     ctx: Ctx<'_>,
     style: InlineStyle,
-    segments: &[TextRange],
-    regions: &[Region<'_>],
+    segments: &[(TextRange, &Region<'_>)],
 ) -> Transaction {
     let mut edits = Vec::new();
-    for segment in segments {
+    for (segment, region) in segments {
         let (open, close) = style.markers(&ctx.slice(*segment));
         edits.push(Edit::insert(segment.start, open));
         edits.push(Edit::insert(segment.end, close));
         let mut last_removed: Option<TextRange> = None;
-        for node in regions.iter().flat_map(|r| iter_inlines(r.inlines)) {
+        for node in iter_inlines(region.inlines) {
             let nested = last_removed.is_some_and(|r| r.contains_range(node.range));
             if segment.contains_range(node.range) && style.displaces(&node.kind) && !nested {
                 edits.extend(node.markers.iter().map(|m| Edit::delete(*m)));
@@ -376,8 +428,8 @@ fn wrap_segments(
     }
     edits.sort_by_key(|e| (e.range.start, e.range.end));
     let draft = Transaction::new(edits, ctx.selection, ctx.selection);
-    let first = segments[0];
-    let last = segments[segments.len() - 1];
+    let (first, _) = segments[0];
+    let (last, _) = segments[segments.len() - 1];
     let start = draft.map_offset(first.start, Assoc::After);
     let end = draft.map_offset(last.end, Assoc::Before);
     let after = if ctx.selection.is_reversed() {
@@ -457,39 +509,68 @@ pub fn insert_image(ctx: Ctx<'_>, alt: &str, dest: &str) -> Transaction {
     ctx.transaction(vec![Edit::replace(range, image)], Selection::caret(caret))
 }
 
-/// Escapes `[` and `]` with backslashes when they are not balanced in `text`.
+/// Escapes `[` and `]` with backslashes when they are not balanced in `text`, and a backslash at
+/// the end, which would escape the bracket behind the text. Escapes in `text` stay as they are.
 pub fn escape_brackets(text: &str) -> Cow<'_, str> {
     let mut depth = 0i32;
     let mut balanced = true;
-    for ch in text.chars() {
+    let mut escaped = false;
+    let mut brackets = Vec::new();
+    for (at, ch) in text.char_indices() {
         match ch {
-            '[' => depth += 1,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => {
+                depth += 1;
+                brackets.push(at);
+            }
             ']' => {
                 depth -= 1;
                 balanced &= depth >= 0;
+                brackets.push(at);
             }
             _ => {}
         }
     }
     if balanced && depth == 0 {
+        brackets.clear();
+    }
+    if escaped {
+        brackets.push(text.len());
+    }
+    if brackets.is_empty() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(text.replace('[', "\\[").replace(']', "\\]"))
+    let mut out = String::with_capacity(text.len() + brackets.len());
+    let mut from = 0;
+    for at in brackets {
+        out.push_str(&text[from..at]);
+        out.push('\\');
+        from = at;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
-/// A link destination: bare when it is safe, otherwise in angle brackets.
+/// A link destination that resolves to `url`: bare when that is safe, otherwise in angle
+/// brackets.
 pub fn link_destination(url: &str) -> Cow<'_, str> {
     let plain = !url.is_empty()
         && !url
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'));
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>'))
+        && unescape_markdown(url) == url;
     if plain {
         return Cow::Borrowed(url);
     }
-    let escaped = url
+    let mut escaped = url
         .replace('\\', "\\\\")
         .replace('<', "\\<")
         .replace('>', "\\>");
+    if unescape_markdown(&escaped) != url {
+        // Part of the URL reads as a character reference.
+        escaped = escaped.replace('&', "&amp;");
+    }
     Cow::Owned(format!("<{escaped}>"))
 }
 
@@ -608,6 +689,48 @@ mod tests {
         ] {
             check("a ‸ b", after, style(s));
         }
+    }
+
+    #[test]
+    fn toggling_again_inside_an_empty_pair_removes_it() {
+        for s in [
+            InlineStyle::Bold,
+            InlineStyle::Italic,
+            InlineStyle::Underline,
+            InlineStyle::Strikethrough,
+            InlineStyle::Code,
+            InlineStyle::Math,
+            InlineStyle::Highlight(None),
+            InlineStyle::Highlight(Some(HighlightColor::Green)),
+        ] {
+            let pair = run("a ‸ b", style(s)).expect("inserts a pair");
+            assert!(ctx_with(&pair, |c| is_style_active(c, s)), "{pair}");
+            check(&pair, "a ‸ b", style(s));
+        }
+        // A pair alone on its line, also where the parser sees a thematic break.
+        check("**‸**", "‸", style(InlineStyle::Bold));
+        // Bold and italic share their marker.
+        check("a **‸** b", "a ***‸*** b", style(InlineStyle::Italic));
+        check("a ***‸*** b", "a *‸* b", style(InlineStyle::Bold));
+        check("a ***‸*** b", "a **‸** b", style(InlineStyle::Italic));
+        // The tilde styles replace each other and colors change.
+        check("a ~‸~ b", "a ~~‸~~ b", style(InlineStyle::Strikethrough));
+        check("a ~~‸~~ b", "a ~‸~ b", style(InlineStyle::Underline));
+        for before in ["a ==‸== b", "a =={red}‸== b"] {
+            check(
+                before,
+                "a =={blue}‸== b",
+                style(InlineStyle::Highlight(Some(HighlightColor::Blue))),
+            );
+        }
+        // Not a pair: something else in front, or characters of a code block.
+        check(
+            "a b‸== c",
+            "a b==‸==== c",
+            style(InlineStyle::Highlight(None)),
+        );
+        check_none("```\n**‸**\n```", style(InlineStyle::Bold));
+        check("`**‸**`", "`****`**‸**", style(InlineStyle::Bold));
     }
 
     #[test]
@@ -795,6 +918,11 @@ mod tests {
             Some(set_link(c, "a]b", "a b<c>"))
         });
         check("‸", "[[x]](<>)‸", |c| Some(set_link(c, "[x]", "")));
+        // Only the URL of a link with an escaped bracket in its text is edited.
+        check("[a\\]b‸](u)", "[a\\]b](v)‸", |c| {
+            let text = link_at(c).expect("a link").text;
+            Some(set_link(c, &text, "v"))
+        });
     }
 
     #[test]
@@ -815,6 +943,29 @@ mod tests {
         assert_eq!(escape_brackets("[a]"), "[a]");
         assert_eq!(escape_brackets("a]["), "a\\]\\[");
         assert_eq!(escape_brackets("[a"), "\\[a");
+        assert_eq!(escape_brackets("a\\]"), "a\\]", "already escaped");
+        assert_eq!(
+            escape_brackets("a\\\\]"),
+            "a\\\\\\]",
+            "an escaped backslash"
+        );
+        assert_eq!(escape_brackets("C:\\x\\"), "C:\\x\\\\");
+        assert_eq!(escape_brackets("\\\\"), "\\\\");
+    }
+
+    #[test]
+    fn written_destinations_resolve_to_the_url() {
+        for (url, written) in [
+            (r"..\img\a.png", r"..\img\a.png"),
+            (r"..\_img\a.png", r"<..\\_img\\a.png>"),
+            ("u?a=1&copy=2", "u?a=1&copy=2"),
+            ("u?a=1&copy;=2", "<u?a=1&amp;copy;=2>"),
+            ("a b&lt;", "<a b&amp;lt;>"),
+        ] {
+            assert_eq!(link_destination(url), written);
+            let link = ctx_with(&format!("[x‸]({written})"), link_at).expect("a link");
+            assert_eq!(link.url, url);
+        }
     }
 
     #[test]

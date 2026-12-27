@@ -48,12 +48,13 @@ use ssw_convert::rtf::markdown_to_rtf;
 use ssw_convert::txt::markdown_to_text;
 use ssw_core::command::CommandId;
 use ssw_core::keymap::vk;
-use ssw_core::links::{eq_ordinal_ignore_case, percent_decode};
+use ssw_core::links::{eq_ordinal_ignore_case, percent_decode, readable_file};
 use ssw_core::ops::format::{escape_brackets, link_destination};
 use ssw_core::settings::{AttachmentLocation, Attachments};
 use ssw_io::fileops::{NameStyle, free_name, validate_name};
 use ssw_io::fs::{FileSystem, FsError};
 use ssw_ui::editor::EditorView;
+use ssw_ui::geometry::Point;
 use ssw_ui::input::KeyEvent;
 use ssw_ui::services::{
     Clipboard, ClipboardContent, ClipboardFormat, FileFilter, MessageBoxButtons, MessageBoxIcon,
@@ -228,9 +229,8 @@ impl AssetProvider for LocalImages<'_> {
         let decoded = percent_decode(path);
         // A destination is written raw (`<a b.png>`) by the editor and percent-encoded by
         // other tools.
-        let bytes = self
-            .read(&base.join(path))
-            .or_else(|| self.read(&base.join(&decoded)))?;
+        let read = |name: &str| self.read(&readable_file(base, name)?);
+        let bytes = read(path).or_else(|| read(&decoded))?;
         let mime = sniff_image_mime(&bytes).or_else(|| image_mime_for_path(&decoded))?;
         Some((bytes, mime))
     }
@@ -711,9 +711,7 @@ impl Controller {
         }
     }
 
-    /// Pastes copied files: pictures as images (copied into the attachment folder unless they
-    /// already lie inside the document's folder or the workspace), other files as links to
-    /// where they are.
+    /// Pastes copied files (see [`Self::file_links`]).
     fn paste_files(
         &self,
         cell: &Rc<WindowCell>,
@@ -721,6 +719,54 @@ impl Controller {
         workspace: Option<&Path>,
         files: &[PathBuf],
     ) -> bool {
+        let Some(markdown) = self.file_links(entry, workspace, files) else {
+            return true;
+        };
+        self.edit(cell, |editor| {
+            editor.paste_markdown(&markdown);
+            true
+        })
+    }
+
+    /// The sidebar entry `path` was dropped at `at` (window DIPs): a link to it goes to that
+    /// place in the text, a picture as an image (spec §5). Nothing happens outside of the text,
+    /// in a document that takes no Markdown or cannot be changed, and for a folder, which no
+    /// link opens.
+    pub(super) fn link_dropped_entry(&self, cell: &Rc<WindowCell>, path: &Path, at: Point) {
+        let fs = Arc::clone(&self.docs().env().fs);
+        if !fs.metadata(path).is_ok_and(|meta| !meta.is_dir()) {
+            return;
+        }
+        let context = {
+            let mut view = cell.view.borrow_mut();
+            let over_text = view.is_over_text(at);
+            view.active_tab_mut().and_then(|tab| {
+                // Asked before a picture is copied: a refused drop must leave no file behind.
+                let takes_links = over_text
+                    && !tab.is_read_only()
+                    && tab.entry.mode() == DocMode::Markdown
+                    && tab.editor.set_drop_caret(Some(at));
+                tab.editor.set_drop_caret(None);
+                takes_links.then(|| (Rc::clone(&tab.entry), tab.workspace.clone()))
+            })
+        };
+        let Some((entry, workspace)) = context else {
+            return;
+        };
+        if let Some(link) = self.file_links(&entry, workspace.as_deref(), &[path.to_path_buf()]) {
+            self.edit(cell, |editor| editor.drop_text(at, &link));
+        }
+    }
+
+    /// The Markdown for `files`: pictures as images (copied into the attachment folder unless
+    /// they already lie inside the document's folder or the workspace), other files as links to
+    /// where they are. `None` when a picture could not be copied, which the user is told.
+    fn file_links(
+        &self,
+        entry: &DocEntry,
+        workspace: Option<&Path>,
+        files: &[PathBuf],
+    ) -> Option<String> {
         let fs = Arc::clone(&self.docs().env().fs);
         let target = entry
             .path()
@@ -743,7 +789,7 @@ impl Controller {
                     Err(error) => {
                         remove_files(fs.as_ref(), &copies);
                         self.report(&DocError::Fs(error));
-                        return true;
+                        return None;
                     }
                 },
             };
@@ -761,11 +807,7 @@ impl Controller {
                 )
             });
         }
-        let markdown = pieces.join("\n\n");
-        self.edit(cell, |editor| {
-            editor.paste_markdown(&markdown);
-            true
-        })
+        Some(pieces.join("\n\n"))
     }
 
     /// Saves `pictures` (extension, bytes) in the attachment folder of `entry` and returns their

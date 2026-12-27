@@ -51,6 +51,16 @@ fn wxs_sources(installer_dir: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(sources)
 }
 
+/// Whether `binary` imports the Visual C++ runtime (the name stands in its import table).
+/// Windows does not bring that DLL along: a program that needs it does not start on a PC where
+/// nothing else installed it, and every PC with a compiler has it.
+fn needs_vc_runtime(binary: &[u8]) -> bool {
+    const NAME: &[u8] = b"VCRUNTIME140";
+    binary
+        .windows(NAME.len())
+        .any(|name| name.eq_ignore_ascii_case(NAME))
+}
+
 /// Builds everything. Steps run in dependency order and stop at the first failure.
 pub fn run(workspace: &Workspace, args: &DistArgs) -> Result<(), Error> {
     let version = ReleaseVersion::parse(&workspace.version()?)?;
@@ -72,10 +82,21 @@ pub fn run(workspace: &Workspace, args: &DistArgs) -> Result<(), Error> {
             "-p",
             "ssw-preview",
         ])
+        // The shipped binaries carry the C runtime. This variable wins over every other source
+        // of compiler flags.
+        .env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-feature=+crt-static")
         .current_dir(&workspace.root);
     run::run(&mut build)?;
     let release_dir = metadata.target_directory.join("release");
     let exe = release_dir.join("SSWriter.exe");
+    for binary in [&exe, &release_dir.join("ssw_preview.dll")] {
+        if needs_vc_runtime(&fsx::read_bytes(binary)?) {
+            return Err(Error::Invalid(format!(
+                "{} needs the Visual C++ runtime, which Windows does not include",
+                binary.display()
+            )));
+        }
+    }
 
     let dist = workspace.path("dist");
     fsx::create_dir(&dist)?;
@@ -178,4 +199,20 @@ pub fn run(workspace: &Workspace, args: &DistArgs) -> Result<(), Error> {
         println!("dist: {}", manifest.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_vc_runtime;
+
+    #[test]
+    fn a_binary_that_needs_the_vc_runtime_is_recognized_by_its_import() {
+        assert!(needs_vc_runtime(b"ext\0VCRUNTIME140.dll\0\0\xBF\0"));
+        assert!(needs_vc_runtime(b"vcruntime140_1.dll\0"));
+        // The universal C runtime is a part of Windows.
+        assert!(!needs_vc_runtime(
+            b"KERNEL32.dll\0api-ms-win-crt-heap-l1-1-0.dll\0"
+        ));
+        assert!(!needs_vc_runtime(b""));
+    }
 }

@@ -14,7 +14,7 @@ use super::anim::Motion;
 use super::scroll::{Axis, BAR_WIDTH, ScrollBar, scroll_info};
 use super::{
     CONTROL_HEIGHT, Control, FONT_SIZE, TypeAhead, control_state, draw_left_centered, focus_ring,
-    layout_line, perform_focus,
+    layout_line, perform_focus, text_on_fill,
 };
 
 /// Height of one row.
@@ -402,6 +402,12 @@ impl ListView {
         node
     }
 
+    /// The row whose access node has id `item`.
+    #[must_use]
+    pub fn index_of(&self, item: WidgetId) -> Option<usize> {
+        self.item_ids.iter().position(|id| *id == item)
+    }
+
     /// Carries out `action` on the row whose access node has id `item`. Returns whether the
     /// row exists and supports the action.
     pub fn perform_item(
@@ -410,16 +416,17 @@ impl ListView {
         item: WidgetId,
         action: &AccessAction,
     ) -> bool {
-        let Some(index) = self.item_ids.iter().position(|id| *id == item) else {
+        let Some(index) = self.index_of(item) else {
             return false;
         };
         if !self.enabled {
             return false;
         }
         match action {
-            AccessAction::Select => {
+            AccessAction::Select | AccessAction::Focus => {
                 self.go(index, crate::input::Modifiers::NONE);
-                cx.focus_self();
+                let id = self.id;
+                cx.for_widget(id).focus_self();
                 cx.invalidate(self.bounds);
                 true
             }
@@ -495,10 +502,12 @@ impl Widget for ListView {
             } else if self.hover == Some(index) && self.enabled {
                 canvas.fill_rounded_rect(pill, CornerRadii::uniform(radius), tokens.hover_bg);
             }
-            let color = if self.enabled {
-                tokens.text
-            } else {
+            let color = if !self.enabled {
                 tokens.text_disabled
+            } else if selected || self.hover == Some(index) {
+                text_on_fill(cx.theme, tokens.text)
+            } else {
+                tokens.text
             };
             let text = layout_line(cx.text, cx.theme, &self.items[index], FONT_SIZE);
             draw_left_centered(canvas, text.as_ref(), row.x + TEXT_INSET, row, color);
@@ -600,7 +609,7 @@ mod tests {
     use super::*;
     use crate::canvas::DrawOp;
     use crate::input::{Modifiers, PointerType};
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     fn names(count: usize) -> Vec<String> {
         (0..count).map(|index| format!("Item {index}")).collect()
@@ -633,6 +642,39 @@ mod tests {
                 mods,
             }),
         );
+    }
+
+    #[test]
+    fn kit_list_selected_and_hovered_rows_are_readable_in_high_contrast() {
+        let (mut harness, mut list) = setup(SelectionMode::Single);
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        list.select(0);
+        let hovered = list.row_rect(1).center();
+        harness.hover(&mut list, hovered);
+        let colors: Vec<_> = harness
+            .paint(&list)
+            .ops()
+            .filter_map(|op| match op {
+                DrawOp::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![tokens.hover_text, tokens.hover_text, tokens.text]
+        );
+    }
+
+    #[test]
+    fn kit_list_focusing_a_row_makes_it_current_and_focuses_the_list() {
+        let (mut harness, mut list) = setup(SelectionMode::Single);
+        let row = list.item_ids[2];
+        // The caller addresses the row, not the list.
+        let mut cx = harness.event_cx(row);
+        assert!(list.perform_item(&mut cx, row, &AccessAction::Focus));
+        assert_eq!((list.current(), list.selected()), (Some(2), vec![2]));
+        assert_eq!(harness.focus.focused(), Some(list.id()));
     }
 
     #[test]

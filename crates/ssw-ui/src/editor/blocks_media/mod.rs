@@ -137,6 +137,9 @@ impl Default for MediaStrings {
     }
 }
 
+/// Side of the icon of an attachment chip, in DIPs.
+pub const ATTACHMENT_ICON: f32 = 32.0;
+
 /// What the attachment chip shows about a local file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachmentInfo {
@@ -153,6 +156,10 @@ pub struct AttachmentInfo {
 /// Supplies the data of attachment chips: the app resolves the link destination against the
 /// document folder, checks that it is a local file that is not an image, and reads its name,
 /// type, size and date through the shell.
+///
+/// The question comes from a layout, so the answer is what the app knows already. Call
+/// [`EditorView::invalidate_objects`](crate::editor::EditorView::invalidate_objects) when it
+/// knows more.
 pub trait AttachmentProvider {
     /// The chip data for the link destination `dest`, or `None` when it is not a local
     /// non-image file (the link is then an ordinary link).

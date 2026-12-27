@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ssw_core::i18n::{Arg, Localizer};
 use ssw_io::diff::{DEFAULT_CONTEXT, Hunk, LineOp, diff_lines};
-use ssw_ui::access::AccessTree;
+use ssw_ui::access::{AccessAction, AccessTree};
 use ssw_ui::canvas::Canvas;
 use ssw_ui::geometry::Rect;
 use ssw_ui::input::{Event, PointerEvent, PointerEventKind};
@@ -26,7 +26,7 @@ use ssw_ui::shell::history::{
 use ssw_ui::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use ssw_ui::widgets::Control;
 use ssw_ui::widgets::anim::Motion;
-use ssw_win::locale::Locale;
+use ssw_win::locale::{Locale, local_date_time};
 
 use super::controller::{Controller, WindowCell};
 use super::overlays::OverlayEnv;
@@ -188,10 +188,29 @@ impl HistoryHost {
         })
     }
 
+    /// Carries out an access action on the control of the open panel that `cx` is for. Returns
+    /// whether there is one that took it.
+    pub fn perform(&mut self, cx: &mut EventCx, action: &AccessAction) -> bool {
+        self.panel
+            .as_mut()
+            .is_some_and(|panel| panel.perform(cx, action))
+    }
+
+    /// Whether `id` is the open panel or one of its controls.
+    #[must_use]
+    pub fn owns(&self, id: WidgetId) -> bool {
+        self.panel.as_ref().is_some_and(|panel| panel.owns(id))
+    }
+
+    /// The control of the open panel that takes the keyboard in place of the covered editor.
+    #[must_use]
+    pub fn focus_id(&self) -> Option<WidgetId> {
+        self.panel.as_ref().map(HistoryPanel::focus_id)
+    }
+
     /// Routes `event` to the open panel. Pointer events count when they are over the panel (or
-    /// the panel captured the pointer); keys and text are the panel's alone while it is open,
-    /// so nothing typed reaches the editor underneath. Timers and animation frames are offered
-    /// without being consumed.
+    /// the panel captured the pointer); keys and text when the panel has the keyboard or nothing
+    /// has it. Timers and animation frames are offered without being consumed.
     pub fn event(&mut self, event: &Event, env: &mut OverlayEnv<'_>) -> EventResult {
         let Some(panel) = self.panel.as_mut() else {
             return EventResult::ignored();
@@ -202,11 +221,10 @@ impl HistoryHost {
         let captured = env.capture.owner().is_some_and(|id| panel.owns(id));
         let wanted = match event {
             Event::Pointer(_) | Event::Wheel(_) => inside || captured,
-            Event::Key(_)
-            | Event::Text(_)
-            | Event::Ime(_)
-            | Event::Timer(_)
-            | Event::AnimationFrame(_) => true,
+            Event::Key(_) | Event::Text(_) | Event::Ime(_) => {
+                env.focus.focused().is_none_or(|id| panel.owns(id))
+            }
+            Event::Timer(_) | Event::AnimationFrame(_) => true,
             Event::Focus(_) => false,
         };
         if !wanted {
@@ -278,46 +296,15 @@ fn panel_hunk(hunk: Hunk) -> DiffHunk {
     }
 }
 
-/// The calendar date and the time of day (UTC) of `unix_seconds`:
-/// `(year, month, day, hour, minute)`.
-fn civil_utc(unix_seconds: i64) -> (i64, u16, u16, u16, u16) {
-    let days = unix_seconds.div_euclid(86_400);
-    let seconds = unix_seconds.rem_euclid(86_400);
-    // Howard Hinnant's `civil_from_days`.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    // Every value is below its modulus, so the narrowing cannot fail.
-    let narrow = |value: i64| u16::try_from(value).unwrap_or(u16::MAX);
-    (
-        year,
-        narrow(month),
-        narrow(day),
-        narrow(seconds / 3600),
-        narrow(seconds % 3600 / 60),
-    )
-}
-
-/// The time of a snapshot as the list shows it: the short date of `locale` and the time of day
-/// in UTC (`10/10/2026 14:05 UTC`).
+/// The time of a snapshot as the list shows it: the short date of `locale` and the time of day,
+/// both in the local time zone (`10/10/2026 14:05`).
 #[must_use]
 pub fn snapshot_time(locale: &Locale, i18n: &Localizer, unix_seconds: i64) -> String {
-    let (year, month, day, hour, minute) = civil_utc(unix_seconds);
-    let date = u16::try_from(year)
-        .ok()
-        .and_then(|year| locale.format_date_short(year, month, day))
-        .unwrap_or_else(|| format!("{year:04}-{month:02}-{day:02}"));
+    // Snapshots are stamped by the clock of Windows, whose times all have a date.
+    let (year, month, day, hour, minute) = local_date_time(unix_seconds).unwrap_or_default();
+    let date = locale
+        .format_date_short(year, month, day)
+        .unwrap_or_default();
     i18n.format(
         "flows-history-time",
         &[
@@ -354,6 +341,8 @@ impl Controller {
         {
             let mut view = cell.view.borrow_mut();
             view.history_mut().open(entry, entries, compare_with_disk);
+            // They would edit the text that is covered now.
+            view.overlays_mut().close_text_popups();
             view.requests_mut().invalidate_all();
         }
         cell.dirty.set(true);
@@ -516,27 +505,6 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn civil_utc_follows_the_calendar() {
-        assert_eq!(civil_utc(0), (1970, 1, 1, 0, 0));
-        // 2026-10-10 14:05:59 UTC.
-        assert_eq!(civil_utc(1_791_641_159), (2026, 10, 10, 14, 5));
-        // A leap day, and the second before a day ends.
-        assert_eq!(civil_utc(951_782_400 + 86_399), (2000, 2, 29, 23, 59));
-        // Before the epoch.
-        assert_eq!(civil_utc(-1), (1969, 12, 31, 23, 59));
-    }
-
-    #[test]
-    fn a_year_the_date_format_cannot_show_is_written_in_iso_order() {
-        let i18n = crate::i18n::localizer_for("en");
-        // 100000-01-01 00:00:00 UTC: the year does not fit the 16 bits of a short date.
-        assert_eq!(
-            snapshot_time(&Locale::user_default(), &i18n, 3_093_527_980_800),
-            "100000-01-01 00:00 UTC"
-        );
-    }
 
     #[test]
     fn diff_hunks_mark_added_and_removed_lines() {

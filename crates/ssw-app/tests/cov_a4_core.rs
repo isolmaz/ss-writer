@@ -18,7 +18,8 @@ use ssw_io::encoding::TextFormat;
 use ssw_io::fs::RealFs;
 use ssw_io::paths::Environment;
 use ssw_io::recovery::{RecoveryDoc, RecoveryKind, RecoveryStore};
-use ssw_io::session::Session;
+use ssw_io::session::{Session, SessionTab, SessionWindow, TabDocument, WindowPlacement};
+use ssw_io::store::Store;
 use ssw_win::gfx::Driver;
 use ssw_win::window::OsVersion;
 
@@ -83,6 +84,27 @@ fn a_folder_that_vanished_cannot_be_watched_and_the_pump_says_so() {
 }
 
 #[test]
+fn the_pump_reports_a_change_of_another_program_instead_of_writing_over_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut core, clock) = core_in(tmp.path());
+    let file = tmp.path().join("a.md");
+    std::fs::write(&file, "base\n").unwrap();
+    let entry = core.docs.open(&file).unwrap();
+    assert!(replace_text(&mut entry.document().borrow_mut(), "mine\n"));
+    core.pump();
+    std::fs::write(&file, "theirs, longer\n").unwrap();
+    clock.advance(Duration::from_secs(5));
+
+    let report = core.pump();
+
+    // Found by the watcher or, when its event is not there yet, by the autosave that was due.
+    assert_eq!(report.external.len(), 1);
+    assert!(Rc::ptr_eq(&report.external[0].entry, &entry));
+    assert!(report.tick.saved.is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs, longer\n");
+}
+
+#[test]
 fn a_history_purge_the_database_refuses_is_logged_and_the_pump_goes_on() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut core, clock) = core_in(tmp.path());
@@ -134,6 +156,76 @@ fn a_session_the_database_refuses_leaves_the_backups_of_this_run_for_the_next_st
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].kind, RecoveryKind::Untitled);
     assert_eq!(store.restore(&left[0].id).unwrap().text, "new words");
+}
+
+#[test]
+fn the_crash_copy_of_a_buffer_the_session_restores_is_not_replaced_by_the_backup_of_its_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("local").join("SS Writer");
+    // The session stored each buffer; the crash handler kept what was typed since.
+    let mut db = Store::open(&data.join("state.db")).unwrap();
+    let buffers = ["newer", "same", "broken"];
+    for id in buffers {
+        db.untitled_put(id, "stored", 1).unwrap();
+    }
+    db.save_session(&Session {
+        windows: vec![SessionWindow {
+            placement: WindowPlacement {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                maximized: false,
+            },
+            tabs: buffers
+                .map(|id| SessionTab {
+                    document: TabDocument::Untitled(id.to_owned()),
+                    workspace: None,
+                })
+                .to_vec(),
+            active_tab: Some(0),
+        }],
+        active_window: Some(0),
+    })
+    .unwrap();
+    drop(db);
+    let store = RecoveryStore::new(Arc::new(RealFs), data.join("recovery"));
+    let copies = [
+        ("newer", "typed before the crash"),
+        ("same", "stored"),
+        ("broken", "unreadable"),
+        ("other", "of no tab"),
+    ];
+    for (id, text) in copies {
+        let copy = RecoveryDoc {
+            id,
+            kind: RecoveryKind::Untitled,
+            original_path: None,
+            display_name: "Untitled",
+            text,
+            format: TextFormat::default(),
+        };
+        store.backup(&copy, 5).unwrap();
+    }
+    std::fs::remove_file(store.dir().join("broken.txt")).unwrap();
+
+    let (mut core, _) = core_in(tmp.path());
+
+    // The tab has the text of the copy "same": there is nothing to offer.
+    let offered: Vec<&str> = core.recoverable.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(offered, ["newer", "broken", "other"]);
+    assert!(store.restore("same").is_err(), "dropped");
+
+    // The tab is restored and backed up, and the application left, without an answer.
+    let tab = core.docs.restore_untitled("newer", "stored");
+    core.pump();
+    let backup = core.docs.recovery_id(&tab);
+    assert_eq!(store.restore(&backup).unwrap().text, "stored");
+    assert!(core.shutdown(&Session::default()));
+    assert!(store.restore(&backup).is_err(), "a clean exit");
+    let kept = store.restore("newer").unwrap();
+    assert_eq!(kept.text, "typed before the crash");
+    assert_eq!(kept.entry.saved_at_ms, 5);
 }
 
 #[test]

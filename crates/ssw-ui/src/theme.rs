@@ -115,7 +115,8 @@ impl CalloutKind {
     ];
 }
 
-/// Colors of one callout kind: left bar, tinted background, icon (and title).
+/// Colors of one callout kind: left bar, tinted background, and the bar color as it is readable
+/// on the background and in code (icon, title, syntax tokens).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CalloutStyle {
     pub bar: Color,
@@ -243,7 +244,7 @@ pub struct ThemeTokens {
     pub highlight: HighlightPalette,
     /// Callout colors.
     pub callout: CalloutPalette,
-    /// Link text; at least 4.5:1 on `surface`.
+    /// Link text and other accent-colored text; at least 4.5:1 on `surface` and `code_bg`.
     pub link: Color,
     pub error: Color,
     pub success: Color,
@@ -291,14 +292,8 @@ impl Theme {
     #[must_use]
     pub fn light(accent: Color) -> Theme {
         let surface = rgb(0xFFFFFF);
-        let callout = |bar: u32| {
-            let bar = rgb(bar);
-            CalloutStyle {
-                bar,
-                background: surface.lerp(bar, 0.10),
-                icon: bar,
-            }
-        };
+        let code_bg = rgb(0xF3F4F6);
+        let callout = |bar: u32| callout_style(rgb(bar), surface, 0.10, Color::BLACK);
         let highlight = |background: u32, text: u32| HighlightStyle {
             background: rgb(background),
             text: rgb(text),
@@ -310,16 +305,16 @@ impl Theme {
                 surface,
                 sidebar_bg: rgb(0xF7F7F7),
                 text: rgb(0x444444),
-                text_muted: rgb(0x888888),
+                text_muted: rgb(0x6B6B6B),
                 text_disabled: rgb(0xA6A6A6),
-                marker: rgb(0xB0B0B0),
+                marker: rgb(0x6E6E6E),
                 accent,
                 accent_text_on: readable_on(accent),
                 selection_bg: surface.lerp(accent, 0.30),
                 selection_text: rgb(0x444444),
                 selection_inactive_bg: rgb(0xD6E5FA),
                 caret: rgb(0x222222),
-                code_bg: rgb(0xF3F4F6),
+                code_bg,
                 table_border: rgb(0xDCDFE3),
                 table_zebra: rgb(0xF8F9FA),
                 hairline: rgb(0xE3E3E3),
@@ -341,7 +336,7 @@ impl Theme {
                     warning: callout(0x9A6700),
                     caution: callout(0xCF222E),
                 },
-                link: ensure_contrast(accent, surface, TEXT_CONTRAST, Color::BLACK),
+                link: ensure_contrast(accent, code_bg, TEXT_CONTRAST, Color::BLACK),
                 error: rgb(0xC42B1C),
                 success: rgb(0x0F7B0F),
                 warning: rgb(0x9D5D00),
@@ -360,14 +355,8 @@ impl Theme {
     #[must_use]
     pub fn dark(accent: Color) -> Theme {
         let surface = rgb(0x272727);
-        let callout = |bar: u32| {
-            let bar = rgb(bar);
-            CalloutStyle {
-                bar,
-                background: surface.lerp(bar, 0.16),
-                icon: bar,
-            }
-        };
+        let code_bg = rgb(0x303134);
+        let callout = |bar: u32| callout_style(rgb(bar), surface, 0.16, Color::WHITE);
         let highlight = |background: u32, text: u32| HighlightStyle {
             background: rgb(background),
             text: rgb(text),
@@ -381,14 +370,14 @@ impl Theme {
                 text: rgb(0xE4E4E4),
                 text_muted: rgb(0x9E9E9E),
                 text_disabled: rgb(0x6B6B6B),
-                marker: rgb(0x707070),
+                marker: rgb(0x9A9A9A),
                 accent,
                 accent_text_on: readable_on(accent),
                 selection_bg: surface.lerp(accent, 0.45),
                 selection_text: rgb(0xE4E4E4),
                 selection_inactive_bg: rgb(0x3A4656),
                 caret: rgb(0xFFFFFF),
-                code_bg: rgb(0x303134),
+                code_bg,
                 table_border: rgb(0x3D4045),
                 table_zebra: rgb(0x2C2C2C),
                 hairline: rgb(0x3A3A3A),
@@ -410,7 +399,7 @@ impl Theme {
                     warning: callout(0xD29922),
                     caution: callout(0xF85149),
                 },
-                link: ensure_contrast(accent, surface, TEXT_CONTRAST, Color::WHITE),
+                link: ensure_contrast(accent, code_bg, TEXT_CONTRAST, Color::WHITE),
                 error: rgb(0xFF99A4),
                 success: rgb(0x6CCB5F),
                 warning: rgb(0xFCE100),
@@ -478,6 +467,17 @@ impl Theme {
     }
 }
 
+/// A callout of the color `bar`, its background tinted over `surface` by `tint`. The icon and
+/// title color moves towards `toward` until it is readable on the background.
+fn callout_style(bar: Color, surface: Color, tint: f32, toward: Color) -> CalloutStyle {
+    let background = surface.lerp(bar, tint);
+    CalloutStyle {
+        bar,
+        background,
+        icon: ensure_contrast(bar, background, TEXT_CONTRAST, toward),
+    }
+}
+
 /// White or black, whichever contrasts more with `background`.
 fn readable_on(background: Color) -> Color {
     if Color::WHITE.contrast_ratio(background) >= Color::BLACK.contrast_ratio(background) {
@@ -523,7 +523,7 @@ mod tests {
         assert_eq!(t.mode, ThemeMode::Light);
         let tokens = t.tokens;
         assert_eq!(tokens.text, hex("#444444"));
-        assert_eq!(tokens.text_muted, hex("#888888"));
+        assert_eq!(tokens.text_muted, hex("#6B6B6B"));
         assert_eq!(tokens.accent, hex("#1874D3"));
         assert_eq!(tokens.selection_inactive_bg, hex("#D6E5FA"));
         assert_eq!(tokens.code_bg, hex("#F3F4F6"));
@@ -573,7 +573,19 @@ mod tests {
                 on(t.selection_text, t.selection_inactive_bg) >= 4.5,
                 "{mode:?} inactive"
             );
-            assert!(on(t.link, t.surface) >= 4.5, "{mode:?} link");
+            for (name, color) in [
+                ("link", t.link),
+                ("muted", t.text_muted),
+                ("marker", t.marker),
+            ] {
+                assert!(on(color, t.surface) >= 4.5, "{mode:?} {name}/surface");
+                assert!(on(color, t.code_bg) >= 4.5, "{mode:?} {name}/code");
+            }
+            for kind in CalloutKind::ALL {
+                let style = t.callout.get(kind);
+                assert!(on(style.icon, style.background) >= 4.5, "{mode:?} {kind:?}");
+                assert!(on(style.icon, t.code_bg) >= 4.5, "{mode:?} {kind:?}/code");
+            }
             assert!(
                 on(t.accent_text_on, t.accent) >= 4.5,
                 "{mode:?} accent text"
@@ -584,7 +596,6 @@ mod tests {
             assert!(on(t.warning, t.surface) >= 4.5, "{mode:?} warning");
             assert!(on(t.tooltip_text, t.tooltip_bg) >= 4.5, "{mode:?} tooltip");
             assert!(on(t.text, t.menu_bg) >= 4.5, "{mode:?} menu");
-            assert!(on(t.text_muted, t.surface) >= 3.0, "{mode:?} muted");
             for kind in HighlightColor::ALL {
                 let style = t.highlight.get(kind);
                 assert!(on(style.text, style.background) >= 4.5, "{mode:?} {kind:?}");
@@ -666,7 +677,10 @@ mod tests {
         // Callout backgrounds are a faint tint of the bar over the surface.
         let note = t.callout.note;
         assert!(note.background.relative_luminance() > note.bar.relative_luminance());
-        assert_eq!(note.icon, note.bar);
+        // The bar keeps the color of the kind; the title is darkened where it has to be.
+        assert_eq!(note.bar, hex("#0969DA"));
+        let warning = t.callout.warning;
+        assert!(warning.icon.relative_luminance() < warning.bar.relative_luminance());
     }
 
     #[test]

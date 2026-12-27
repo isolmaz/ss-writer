@@ -23,7 +23,7 @@ use ssw_win::theme::{Win32Settings, read_system_theme};
 use ssw_win::wic::DecodedImage;
 use windows::Win32::Foundation::{
     COLORREF, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, E_UNEXPECTED, ERROR_ALREADY_INITIALIZED,
-    HWND, RECT, S_FALSE,
+    HWND, RECT, S_FALSE, S_OK,
 };
 use windows::Win32::Graphics::Gdi::LOGFONTW;
 use windows::Win32::System::Com::IStream;
@@ -45,7 +45,7 @@ use crate::appearance::Visuals;
 use crate::content::PreviewContent;
 use crate::fault;
 use crate::notice;
-use crate::server::ObjectToken;
+use crate::server::{ObjectToken, keep_loaded};
 use crate::source::{MAX_PREVIEW_BYTES, decode_text, is_mermaid_name, read_stream, stream_name};
 use crate::window::PreviewWindow;
 
@@ -204,6 +204,7 @@ impl IPreviewHandler_Impl for PreviewHandler_Impl {
             let parent = state.parent.ok_or_else(|| Error::from(E_UNEXPECTED))?;
             // A second `DoPreview` replaces the first preview.
             state.window = None;
+            keep_loaded();
             let content = {
                 let text = state
                     .text
@@ -251,15 +252,22 @@ impl IPreviewHandler_Impl for PreviewHandler_Impl {
         })
     }
 
-    /// Offers a key to the host's frame (the pane's own accelerators).
+    /// Offers a key to the host's frame (the pane's own accelerators) and answers what the frame
+    /// answers: with `S_FALSE` the key is still the host's to handle.
     fn TranslateAccelerator(&self, pmsg: *const MSG) -> Result<()> {
         guarded(|| {
             let frame = self.state()?.frame();
-            match frame {
-                // SAFETY: `pmsg` is the message the host passed to this call; it is handed on
-                // unchanged.
-                Some(frame) => unsafe { frame.TranslateAccelerator(pmsg) },
-                None => Err(Error::from(S_FALSE)),
+            // The projected method turns `S_FALSE` into `Ok`, so the vtable is called directly.
+            let answer = frame.map_or(S_FALSE, |frame| {
+                let translate = Interface::vtable(&frame).TranslateAccelerator;
+                // SAFETY: `frame` is alive during the call; `pmsg` is the message the host passed
+                // to this call, handed on unchanged.
+                unsafe { translate(frame.as_raw(), pmsg) }
+            });
+            if answer == S_OK {
+                Ok(())
+            } else {
+                Err(Error::from(answer))
             }
         })
     }

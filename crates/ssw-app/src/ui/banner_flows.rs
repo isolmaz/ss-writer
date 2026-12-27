@@ -1,15 +1,15 @@
 //! What the banners of a window do (spec §3.3, §4.1, §4.3, §4.6).
 //!
 //! [`Controller::sync_banners`] decides which banners the active document needs (read-only,
-//! conflict, import loss, remote images) and the window the recovery offer was made in. A banner
-//! the user closed stays closed for that document ([`FlowState`]); it comes back only when the
-//! reason for it ended and returned. The actions of the banners are carried out here too:
-//! Allow editing, Keep mine / Load theirs / Compare (the diff against the file on disk is the
-//! history panel, see [`super::history`]), Don't load remote images, and the recovery offer's
-//! Restore / Discard. [`Controller::check_external_changes`] is the window activation check:
-//! files that another program changed meanwhile reload (or raise the conflict banner). A reload
-//! that fails, found by that check or by a watcher, is reported once per document, until a check
-//! of the document gets through again.
+//! conflict, import loss and mixed line endings, remote images) and which window shows the
+//! recovery offer. A banner the user closed stays closed for that document ([`FlowState`]); it
+//! comes back only when the reason for it ended and returned. The actions of the banners are
+//! carried out here too: Allow editing, Keep mine / Load theirs / Compare (the diff against the
+//! file on disk is the history panel, see [`super::history`]), Don't load remote images, and the
+//! recovery offer's Restore / Discard. [`Controller::check_external_changes`] is the window
+//! activation check: files that another program changed meanwhile reload (or raise the conflict
+//! banner). A reload that fails, found by that check or by a watcher, is reported once per
+//! document, until a check of the document gets through again.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +24,7 @@ use ssw_ui::services::{MessageBoxButtons, MessageBoxIcon, MessageBoxOptions, Mes
 use ssw_ui::shell::banners::{BannerAction, BannerHost, BannerKind};
 
 use super::controller::{Controller, WindowCell};
+use super::inspector::line_ending_id;
 use super::remote_images::is_remote;
 use super::shell_view::ShellView;
 use crate::documents::{
@@ -164,12 +165,19 @@ impl Controller {
             BannerHost::show_conflict,
         );
         let losses = entry.losses();
+        let format = entry.format();
         self.sync_one(
             doc,
             BannerKind::ImportLoss,
-            !losses.is_empty(),
+            !losses.is_empty() || format.had_mixed_endings,
             banners,
             |banners| {
+                // The user is told that saving gives every line the same ending (spec §4.2).
+                let mixed_endings = format.had_mixed_endings.then(|| {
+                    let style = self.i18n().text(line_ending_id(format.line_ending));
+                    self.i18n()
+                        .format("flows-mixed-line-endings", &[("style", Arg::Str(&style))])
+                });
                 let items = losses
                     .iter()
                     .map(|loss| {
@@ -179,6 +187,7 @@ impl Controller {
                             None => what,
                         }
                     })
+                    .chain(mixed_endings)
                     .collect();
                 banners.show_import_loss(items, self.i18n());
             },
@@ -223,9 +232,15 @@ impl Controller {
         let offered = self
             .flows
             .recovery
-            .borrow()
-            .as_ref()
-            .is_some_and(|offer| offer.window == window);
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|offer| {
+                // The window that showed the offer is gone: this one shows it.
+                if self.window(offer.window).is_none() {
+                    offer.window = window;
+                }
+                offer.window == window
+            });
         if !offered {
             banners.dismiss(BannerKind::Recovery);
         } else if !banners.contains(BannerKind::Recovery) {
@@ -297,6 +312,9 @@ impl Controller {
     fn resolve_conflict(&self, cell: &Rc<WindowCell>, entry: &DocEntry, resolution: Resolution) {
         match self.docs().resolve_conflict(entry, resolution) {
             Ok(()) => {
+                if resolution == Resolution::LoadTheirs {
+                    self.forget_title(entry.id());
+                }
                 let comparing = cell.view.borrow().history().disk_text().is_some();
                 if comparing {
                     self.close_history(cell);
@@ -353,7 +371,11 @@ impl Controller {
     /// and closing the box activates the window, which checks again. Any other outcome ends the
     /// failure, so the next one is news.
     pub(super) fn note_reload(&self, doc: DocId, outcome: Option<&ExternalOutcome>) {
-        match outcome.map(|outcome| &outcome.action) {
+        let action = outcome.map(|outcome| &outcome.action);
+        if matches!(action, Some(ExternalAction::Reloaded)) {
+            self.forget_title(doc);
+        }
+        match action {
             Some(ExternalAction::ReloadFailed(error)) => {
                 if self.flows.reload_failed.borrow_mut().insert(doc) {
                     self.report(error);

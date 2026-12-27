@@ -44,7 +44,7 @@ use ssw_ui::access::{AccessNode, AccessTree, Role};
 use ssw_ui::canvas::RecordingCanvas;
 use ssw_ui::editor::EditorEvent;
 use ssw_ui::editor::blocks_media::MediaEvent;
-use ssw_ui::geometry::{Point, Rect};
+use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{
     Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
     TextInput, vk,
@@ -663,9 +663,6 @@ impl FileSystem for LosingFs {
     fn is_writable(&self, path: &Path) -> Result<bool, FsError> {
         RealFs.is_writable(path)
     }
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), FsError> {
-        RealFs.recycle(paths)
-    }
 }
 
 #[test]
@@ -780,6 +777,33 @@ fn nothing_is_offered_while_no_window_exists() {
                 2,
                 "the documents stay for the next window"
             );
+        },
+    );
+}
+
+#[test]
+fn the_recovery_offer_moves_on_when_its_window_closes() {
+    with_rig(
+        NO_AUTOSAVE,
+        &[("notes.md", "notes on disk\n")],
+        unoffered_recovery,
+        |rig| {
+            let listed = rig.controller.docs().env().recovery.list().unwrap();
+            rig.controller.core().borrow_mut().recoverable = listed;
+            rig.controller.open_plan(&StartupPlan::default());
+            assert_eq!(rig.banners(), [BannerKind::Recovery]);
+
+            let other = rig
+                .controller
+                .create_window(None, Size::new(800.0, 600.0), 1.0);
+            rig.controller.new_untitled(&other);
+            rig.controller.refresh_all();
+            assert!(other.view.borrow_mut().banners_mut().kinds().is_empty());
+
+            rig.controller.close_window(rig.id());
+            rig.controller.refresh_all();
+            assert_eq!(rig.id(), other.id);
+            assert_eq!(rig.banners(), [BannerKind::Recovery]);
         },
     );
 }
@@ -1047,7 +1071,7 @@ fn an_index_that_cannot_be_asked_lists_no_backlinks() {
 }
 
 #[test]
-fn no_index_job_is_queued_for_a_window_that_is_closing() {
+fn only_the_index_which_is_for_every_window_is_made_for_one_that_is_closing() {
     with_rig(NO_AUTOSAVE, &[("notes.md", "# One\n")], nothing, |rig| {
         let id = rig.id();
         let work = rig.path().parent().unwrap().to_path_buf();
@@ -1056,7 +1080,12 @@ fn no_index_job_is_queued_for_a_window_that_is_closing() {
         rig.controller
             .run_command(id, CommandId::ViewToggleInspector);
         rig.controller.refresh_all();
-        assert_eq!(rig.controller.core().borrow().workers.pending(), 0);
+        assert_eq!(rig.controller.core().borrow().workers.pending(), 1);
+        rig.settle();
+        let store = rig.controller.docs().env().store.borrow();
+        let files = store.index_files(&work).unwrap();
+        let names: Vec<&str> = files.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(names, ["notes.md"]);
     });
 }
 
@@ -1139,4 +1168,18 @@ fn popup_choices_that_act_on_the_active_document_do_nothing_without_one() {
             assert_eq!(entry.document().borrow().text(), text);
         },
     );
+}
+
+#[test]
+fn a_file_with_mixed_line_endings_says_so_until_it_is_saved() {
+    let mixed = [("notes.md", "a\r\nb\r\nc\n")];
+    with_rig(NO_AUTOSAVE, &mixed, nothing, |rig| {
+        assert_eq!(rig.banners(), [BannerKind::ImportLoss]);
+        assert!(replace_text(
+            &mut rig.active().document().borrow_mut(),
+            "changed\n"
+        ));
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        assert!(rig.banners().is_empty());
+    });
 }

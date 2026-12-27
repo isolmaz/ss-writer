@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use ssw_core::settings::{Settings, SettingsError};
 use thiserror::Error;
 
+use crate::fs::{FileSystem, FsError, RealFs};
+use crate::save::{ThreadSleeper, with_retry};
+
 /// Failure to read or write the settings file.
 #[derive(Debug, Error)]
 pub enum SettingsFileError {
@@ -48,21 +51,17 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Read the settings at `path`. A missing or empty file yields the defaults; a file that is not
 /// valid UTF-8 / JSON of the settings shape is moved to `<path>.bak` (replacing an older
 /// backup) and the defaults are returned with [`LoadedSettings::backup`] set. A leading byte
-/// order mark is ignored.
+/// order mark is ignored. A file another program holds is tried again for a moment: the defaults
+/// a caller falls back to would replace the user's settings with the next save.
 ///
 /// # Errors
 /// [`SettingsFileError::Io`] when the file cannot be read (other than missing) or a corrupt file
 /// cannot be moved aside.
 pub fn load_settings(path: &Path) -> Result<LoadedSettings, SettingsFileError> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match with_retry(&ThreadSleeper, || RealFs.read(path)) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(source) => {
-            return Err(SettingsFileError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+        Err(FsError::NotFound(_)) => Vec::new(),
+        Err(error) => return Err(io_error(path)(io::Error::other(error))),
     };
     let parsed = std::str::from_utf8(&bytes)
         .ok()

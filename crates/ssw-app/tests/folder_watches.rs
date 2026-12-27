@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use ssw_app::documents::FolderWatches;
 use ssw_app::workers::Waker;
-use ssw_io::watch::{FsEvent, path_key};
+use ssw_io::watch::{FsEvent, FsEventKind, path_key};
 
 #[derive(Debug)]
 struct NoWaker;
@@ -99,6 +99,40 @@ fn drain_until(watches: &FolderWatches, done: impl Fn(&[FsEvent]) -> bool) -> Ve
 
 fn mentions(events: &[FsEvent], path: &Path) -> bool {
     events.iter().any(|e| path_key(&e.path) == path_key(path))
+}
+
+#[test]
+fn a_watch_that_broke_is_started_again_after_the_back_off_with_a_rescan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("watched");
+    std::fs::create_dir(&folder).unwrap();
+    let wanted = [folder.clone()];
+    let mut watches = folder_watches(false);
+    assert!(watches.sync(&wanted, Duration::ZERO).is_empty());
+    assert!(watches.drain().is_empty(), "a new watch missed nothing");
+
+    // The folder goes away under its watch, which reports that and ends.
+    std::fs::remove_dir(&folder).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !watches.folders().is_empty() {
+        assert!(Instant::now() < deadline, "the watch did not end");
+        let _ = watches.drain();
+        assert!(watches.sync(&wanted, Duration::ZERO).is_empty());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // It is back, as a share is after an outage: what changed meanwhile had no event.
+    std::fs::create_dir(&folder).unwrap();
+    assert!(watches.sync(&wanted, BACK_OFF - A_MOMENT).is_empty());
+    assert!(watches.folders().is_empty());
+    assert!(watches.sync(&wanted, BACK_OFF).is_empty());
+    assert_eq!(watches.folders(), std::slice::from_ref(&folder));
+    let rescan = FsEvent {
+        path: folder,
+        kind: FsEventKind::Rescan,
+    };
+    assert_eq!(watches.drain(), [rescan]);
+    assert!(watches.drain().is_empty(), "the rescan is reported once");
 }
 
 #[test]

@@ -22,7 +22,7 @@ use ssw_core::links::RelPath;
 use ssw_core::settings::ExportSettings;
 use ssw_core::text::TextRange;
 use ssw_core::toc::Toc;
-use ssw_ui::access::AccessTree;
+use ssw_ui::access::{AccessAction, AccessTree};
 use ssw_ui::canvas::Canvas;
 use ssw_ui::editor::{DocumentKind, EditorEvent, EditorView};
 use ssw_ui::geometry::{Point, Rect};
@@ -157,6 +157,9 @@ pub struct Overlays {
     quick: QuickOpen,
     folder: FolderSearchPanel,
     folder_visible: bool,
+    /// The last layout placed the folder search panel: it is open and the sidebar it covers is
+    /// shown. Only then does it take input.
+    folder_shown: bool,
     link: LinkEditPopup,
     wikilink: WikilinkCompletion,
     heading: HeadingLevelMenu,
@@ -209,6 +212,7 @@ impl Overlays {
             quick: QuickOpen::new(Rc::clone(localizer), shortcuts, clipboard),
             folder: FolderSearchPanel::new(Rc::clone(localizer), clipboard),
             folder_visible: false,
+            folder_shown: false,
             link: LinkEditPopup::new(localizer, clipboard),
             wikilink: WikilinkCompletion::new(Rc::clone(localizer)),
             heading: HeadingLevelMenu::new(Rc::clone(localizer), shortcuts),
@@ -241,6 +245,12 @@ impl Overlays {
     pub fn set_document(&mut self, doc: &SharedDocument) {
         self.find.set_document(Rc::clone(doc));
         self.goto.set_document(Rc::clone(doc));
+        self.close_text_popups();
+    }
+
+    /// Closes the popups that belong to a place in the text and edit it there: the link editor,
+    /// the `[[` completion and the selection toolbar.
+    pub fn close_text_popups(&mut self) {
         self.link = LinkEditPopup::new(&self.localizer, &self.clipboard);
         self.wikilink.close();
         self.wiki_start = None;
@@ -320,14 +330,31 @@ impl Overlays {
         self.export.dialog()
     }
 
-    /// Describes the export dialog when it is shown; returns its node id.
-    pub fn export_access(&self, cx: &AccessCx, out: &mut AccessTree) -> Option<WidgetId> {
-        self.export.access(cx, out)
+    /// Describes the overlays that are on screen; returns their ids.
+    pub fn shown_access(&self, cx: &AccessCx, out: &mut AccessTree) -> Vec<WidgetId> {
+        let overlays: [(bool, &dyn Control); 8] = [
+            (self.find.is_visible(), &self.find),
+            (self.goto.is_visible(), &self.goto),
+            (self.folder_shown, &self.folder),
+            (self.quick.is_visible(), &self.quick),
+            (self.link.is_visible(), &self.link),
+            (self.wikilink.is_visible(), &self.wikilink),
+            (self.toolbar.is_visible(), &self.toolbar),
+            (self.heading.is_open(), &self.heading),
+        ];
+        let mut ids = Vec::new();
+        for (_, control) in overlays.into_iter().filter(|(shown, _)| *shown) {
+            control.access(&cx.for_widget(control.id()), out);
+            ids.push(control.id());
+        }
+        ids.extend(self.export.access(cx, out));
+        ids
     }
 
     /// Hides the folder search panel (the sidebar shows the tree again).
     pub fn close_folder_search(&mut self) {
         self.folder_visible = false;
+        self.folder_shown = false;
         self.refocus = true;
     }
 
@@ -521,6 +548,26 @@ impl Overlays {
             || self.quick.is_visible()
     }
 
+    /// Whether an open overlay takes the pointer at `point` from the text behind it, as
+    /// [`Overlays::event`] routes it: the export dialog and an open menu take it everywhere, the
+    /// others on their panel. The folder search lies over the sidebar and covers no text.
+    #[must_use]
+    pub fn covers_text(&self, point: Point) -> bool {
+        // The panel of a closed overlay is empty.
+        let panels = [
+            self.toolbar.bounds(),
+            self.link.bounds(),
+            self.wikilink.bounds(),
+            self.quick.panel(),
+            self.goto.panel(),
+            self.find.panel(),
+        ];
+        self.export.is_open()
+            || self.heading.is_open()
+            || self.toolbar.is_menu_open()
+            || panels.iter().any(|panel| panel.contains(point))
+    }
+
     // ----- layout, paint, accessibility ----------------------------------------------------
 
     /// Places the visible overlays.
@@ -529,6 +576,7 @@ impl Overlays {
         self.find.arrange(&mut cx.for_widget(id), rects.editor);
         let id = self.goto.id();
         self.goto.arrange(&mut cx.for_widget(id), rects.editor);
+        self.folder_shown = self.folder_visible && rects.sidebar.is_some();
         if let (true, Some(sidebar)) = (self.folder_visible, rects.sidebar) {
             let id = self.folder.id();
             self.folder.arrange(&mut cx.for_widget(id), sidebar);
@@ -673,7 +721,7 @@ impl Overlays {
                 return EventResult::handled();
             }
         }
-        if self.folder_visible {
+        if self.folder_shown {
             let escape = matches!(event, Event::Key(key) if key.is_down
                 && key.vk == vk::ESCAPE
                 && key.mods.is_empty());
@@ -685,6 +733,29 @@ impl Overlays {
             result = result.or(route(&mut self.folder, event, env));
         }
         result
+    }
+
+    /// Carries out an access action on the control of a shown overlay whose access node has id
+    /// `item`. Returns whether there is one that took it.
+    pub fn perform_item(
+        &mut self,
+        cx: &mut EventCx,
+        item: WidgetId,
+        action: &AccessAction,
+    ) -> bool {
+        let performed = self.export.perform(cx, action)
+            || self.heading.perform_item(cx, item, action)
+            || self.toolbar.perform_child(cx, item, action)
+            || self.link.perform_child(cx, item, action)
+            || (self.wikilink.is_visible() && self.wikilink.perform_item(item, action))
+            || self.quick.perform_child(cx, item, action)
+            || self.goto.perform_child(cx, item, action)
+            || self.find.perform_child(cx, item, action)
+            || (self.folder_shown && self.folder.perform_child(cx, item, action));
+        if performed {
+            cx.invalidate_all();
+        }
+        performed
     }
 
     /// Opens what the editor asked for (the heading menu needs an event context).
@@ -732,12 +803,16 @@ impl Overlays {
         }
     }
 
-    /// Opens, moves or closes the `[[` completion for the caret of `editor`.
+    /// Opens, moves or closes the `[[` completion for the caret of `editor`. Only Markdown text
+    /// has wikilinks: in a plain-text file and in a code block `[[` is code (a shell test).
     fn update_wikilink(&mut self, editor: &EditorView) {
         let (start, query) = {
             let doc = editor.document().borrow();
             let selection = doc.primary_selection();
-            if !selection.is_caret() {
+            if !selection.is_caret()
+                || editor.config().document_kind != DocumentKind::Markdown
+                || doc.ctx().in_verbatim_block(selection.head)
+            {
                 self.wikilink.close();
                 self.wiki_start = None;
                 return;
@@ -803,19 +878,21 @@ impl Overlays {
         for event in self.quick.take_events() {
             match event {
                 QuickOpenEvent::OpenFile { path } => {
-                    self.actions.push(OverlayAction::OpenFile(path))
+                    self.actions.push(OverlayAction::OpenFile(path));
                 }
                 QuickOpenEvent::GoToHeading { range, .. } => {
                     if let Some(editor) = editor.as_mut() {
                         editor.go_to(Selection::caret(range.start));
                     }
-                    self.refocus = true;
                 }
                 QuickOpenEvent::RunCommand(command) => {
                     self.actions.push(OverlayAction::RunCommand(command));
                 }
-                QuickOpenEvent::Closed => self.refocus = true,
+                QuickOpenEvent::Closed => {}
             }
+            // Every event follows the overlay closing. A command that opens another panel asks
+            // for the focus itself.
+            self.refocus = true;
         }
         for event in self.folder.take_events() {
             self.actions.push(match event {

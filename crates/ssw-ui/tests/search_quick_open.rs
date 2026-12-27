@@ -267,6 +267,20 @@ fn up_and_down_move_the_selection_wrapping_and_enter_opens_the_file() {
 }
 
 #[test]
+fn a_low_window_shows_fewer_rows_and_keeps_the_selected_one_in_view() {
+    let many: Vec<String> = (0..30).map(|index| format!("f{index:02}.md")).collect();
+    let (mut host, mut quick) = setup_with(many, Vec::new(), QuickOpenMode::Files);
+    host.layout(&mut quick, Rect::new(0.0, 0.0, 480.0, 320.0));
+    // Eight rows would end at 352 DIPs; six fit above the bottom of the window.
+    assert_eq!(quick.list().visible(), 0..6);
+    for _ in 0..7 {
+        host.key(&mut quick, vk::DOWN);
+    }
+    assert_eq!(quick.list().selected(), Some(7));
+    assert_eq!(quick.list().visible(), 2..8);
+}
+
+#[test]
 fn long_lists_scroll_with_the_selection_pages_and_the_wheel() {
     let many: Vec<String> = (0..30).map(|index| format!("f{index:02}.md")).collect();
     let (mut host, mut quick) = setup_with(many, Vec::new(), QuickOpenMode::Files);

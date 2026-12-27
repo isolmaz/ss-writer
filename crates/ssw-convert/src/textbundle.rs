@@ -4,8 +4,8 @@
 //! refers to assets as `assets/<name>`. A pack is the same layout zipped, optionally inside one
 //! top-level folder.
 
-use std::collections::HashMap;
-use std::io::{Cursor, Read, Seek, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, ErrorKind, Read, Seek, Write};
 use std::path::Path;
 
 use crate::fault;
@@ -27,6 +27,9 @@ const TEXT_NAMES: [&str; 6] = [
     "text.mkd",
     "text.txt",
 ];
+
+/// The text file [`write_dir`] and [`write_pack`] write.
+const TEXT_NAME: &str = "text.markdown";
 
 /// Contents of `info.json` written by [`write_dir`] and [`write_pack`].
 pub const INFO_JSON: &str = "{\n  \"version\": 2,\n  \"type\": \"net.daringfireball.markdown\",\n  \"transient\": false,\n  \"creatorIdentifier\": \"app.sswriter\"\n}\n";
@@ -56,6 +59,11 @@ fn decode_text(bytes: &[u8]) -> String {
     encoding_rs::UTF_8.decode(bytes).0.into_owned()
 }
 
+/// Whether a file called `name` is a text file of the bundle it lies in: `text.*`.
+fn is_text_name(name: &str) -> bool {
+    name.len() > 5 && name.as_bytes()[..5].eq_ignore_ascii_case(b"text.")
+}
+
 /// Picks the text file among `names` (file names inside one folder).
 fn pick_text_name<'a>(names: &[&'a str]) -> Option<&'a str> {
     for wanted in TEXT_NAMES {
@@ -67,11 +75,7 @@ fn pick_text_name<'a>(names: &[&'a str]) -> Option<&'a str> {
             return Some(n);
         }
     }
-    let mut others: Vec<&str> = names
-        .iter()
-        .copied()
-        .filter(|n| n.len() > 5 && n.as_bytes()[..5].eq_ignore_ascii_case(b"text."))
-        .collect();
+    let mut others: Vec<&str> = names.iter().copied().filter(|n| is_text_name(n)).collect();
     others.sort_unstable();
     others.first().copied()
 }
@@ -79,7 +83,7 @@ fn pick_text_name<'a>(names: &[&'a str]) -> Option<&'a str> {
 fn check_asset_path(path: &str) -> Result<(), TextBundleError> {
     let ok = path.strip_prefix("assets/").is_some_and(|rest| {
         !rest.is_empty()
-            && !path.contains(['\\', ':', '\0'])
+            && !path.contains(['\\', '\0'])
             && rest
                 .split('/')
                 .all(|c| !c.is_empty() && c != "." && c != "..")
@@ -96,11 +100,8 @@ pub fn read_dir(dir: &Path) -> Result<TextBundle, TextBundleError> {
     read_dir_limited(dir, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES)
 }
 
-fn read_dir_limited(
-    dir: &Path,
-    max_entry: u64,
-    max_total: u64,
-) -> Result<TextBundle, TextBundleError> {
+/// The names of the files in the folder `dir`.
+fn file_names(dir: &Path) -> Result<Vec<String>, TextBundleError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = fault::io(entry)?;
@@ -108,6 +109,15 @@ fn read_dir_limited(
             files.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
+    Ok(files)
+}
+
+fn read_dir_limited(
+    dir: &Path,
+    max_entry: u64,
+    max_total: u64,
+) -> Result<TextBundle, TextBundleError> {
+    let files = file_names(dir)?;
     let names: Vec<&str> = files.iter().map(String::as_str).collect();
     let text_name = pick_text_name(&names).ok_or(TextBundleError::MissingText)?;
     let text = decode_text(&std::fs::read(dir.join(text_name))?);
@@ -116,8 +126,15 @@ fn read_dir_limited(
     let mut total = 0u64;
     let mut stack = vec![(dir.join("assets"), "assets".to_string())];
     while let Some((path, rel)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            continue;
+        let entries = match fault::io(std::fs::read_dir(&path)) {
+            Ok(entries) => entries,
+            // A bundle without pictures needs no folder for them.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         for entry in entries {
             let entry = fault::io(entry)?;
@@ -143,69 +160,115 @@ fn read_dir_limited(
     Ok(TextBundle { text, assets })
 }
 
+/// An archive path with `/` between its parts and without `.` and `..`; `None` when it leads out
+/// of the archive or holds a NUL. The names stay as they are: a colon, which no Windows file name
+/// can have, is common in packs made on a Mac.
+fn entry_path(name: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in name.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    (!name.contains('\0')).then(|| parts.join("/"))
+}
+
 /// Splits an archive path into its folder (empty at the root) and its file name.
 fn split_folder(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-/// Reads a `.textpack` archive.
-pub fn read_pack(bytes: &[u8]) -> Result<TextBundle, TextBundleError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+/// Where the bundle lies in a `.textpack` archive.
+struct PackLayout {
+    /// The archive index and the cleaned path ([`entry_path`]) of every file. Of files with the
+    /// same path only the first one is here.
+    files: Vec<(usize, String)>,
+    /// The other ones.
+    repeated: Vec<(usize, String)>,
+    /// The position of the text file in `files`.
+    text: usize,
+    /// The folder of the bundle with a `/` at the end; empty at the root of the archive.
+    root: String,
+}
+
+fn pack_layout(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+) -> Result<PackLayout, TextBundleError> {
     if archive.len() > MAX_ENTRIES {
         return Err(TextBundleError::TooLarge(format!(
             "{} entries (limit {MAX_ENTRIES})",
             archive.len()
         )));
     }
-    let mut entries: Vec<(usize, String)> = Vec::new();
+    let mut files: Vec<(usize, String)> = Vec::new();
+    let mut repeated = Vec::new();
+    let mut seen = HashSet::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i)?;
         if file.is_dir() {
             continue;
         }
-        let Some(path) = file.enclosed_name() else {
+        let Some(path) = file.name().ok().and_then(|name| entry_path(&name)) else {
             continue;
         };
-        let name = path
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        entries.push((i, name));
-    }
-    let mut folders: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (_, name) in &entries {
-        let (dir, file) = split_folder(name);
-        folders.entry(dir).or_default().push(file);
-    }
-    let text_names: HashMap<&str, &str> = folders
-        .iter()
-        .filter_map(|(dir, files)| Some((*dir, pick_text_name(files)?)))
-        .collect();
-    // The text file closest to the root decides the bundle folder.
-    // (depth, archive index of the text file, its folder)
-    let mut best: Option<(usize, usize, &str)> = None;
-    for (index, name) in &entries {
-        let (dir, file) = split_folder(name);
-        if text_names.get(dir) == Some(&file) {
-            let depth = name.matches('/').count();
-            if best.is_none_or(|(d, ..)| depth < d) {
-                best = Some((depth, *index, dir));
-            }
+        if seen.insert(path.clone()) {
+            files.push((i, path));
+        } else {
+            repeated.push((i, path));
         }
     }
-    let (_, text_index, root) = best.ok_or(TextBundleError::MissingText)?;
-    let prefix = if root.is_empty() {
-        String::new()
-    } else {
-        format!("{root}/")
+    let (text, root) = {
+        let mut folders: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (_, name) in &files {
+            let (dir, file) = split_folder(name);
+            folders.entry(dir).or_default().push(file);
+        }
+        let text_names: HashMap<&str, &str> = folders
+            .iter()
+            .filter_map(|(dir, files)| Some((*dir, pick_text_name(files)?)))
+            .collect();
+        // The text file closest to the root decides the bundle folder.
+        // (depth, position of the text file, its folder)
+        let mut best: Option<(usize, usize, &str)> = None;
+        for (position, (_, name)) in files.iter().enumerate() {
+            let (dir, file) = split_folder(name);
+            if text_names.get(dir) == Some(&file) {
+                let depth = name.matches('/').count();
+                if best.is_none_or(|(d, ..)| depth < d) {
+                    best = Some((depth, position, dir));
+                }
+            }
+        }
+        let (_, text, root) = best.ok_or(TextBundleError::MissingText)?;
+        let root = if root.is_empty() {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        (text, root)
     };
-    let text = decode_text(&read_entry(&mut archive, text_index, 0)?.0);
+    Ok(PackLayout {
+        files,
+        repeated,
+        text,
+        root,
+    })
+}
 
-    let assets_prefix = format!("{prefix}assets/");
+/// Reads a `.textpack` archive.
+pub fn read_pack(bytes: &[u8]) -> Result<TextBundle, TextBundleError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let layout = pack_layout(&mut archive)?;
+    let text = decode_text(&read_entry(&mut archive, layout.files[layout.text].0, 0)?.0);
+
+    let assets_prefix = format!("{}assets/", layout.root);
     let mut assets = Vec::new();
     let mut total = 0u64;
-    for (i, name) in &entries {
+    for (i, name) in &layout.files {
         let Some(rest) = name.strip_prefix(assets_prefix.as_str()) else {
             continue;
         };
@@ -238,19 +301,29 @@ fn read_entry(
 }
 
 /// Writes a `.textbundle` directory at `dir` (created when missing; existing files are
-/// overwritten).
+/// overwritten, and the text file of a bundle that was there goes).
 pub fn write_dir(dir: &Path, text: &str, assets: &[Asset]) -> Result<(), TextBundleError> {
     for a in assets {
         check_asset_path(&a.relative_path)?;
+        // In a folder a colon would name a drive or a stream of another file.
+        if a.relative_path.contains(':') {
+            return Err(TextBundleError::InvalidAssetPath(a.relative_path.clone()));
+        }
     }
     std::fs::create_dir_all(dir.join("assets"))?;
     std::fs::write(dir.join("info.json"), INFO_JSON)?;
-    std::fs::write(dir.join("text.markdown"), text)?;
+    // The pictures go first: when one fails, the text that names them is not there.
     for a in assets {
         let target = dir.join(&a.relative_path);
         // a validated asset path always has at least the `assets` folder above it
         std::fs::create_dir_all(target.parent().unwrap_or(dir))?;
         std::fs::write(target, &a.bytes)?;
+    }
+    std::fs::write(dir.join(TEXT_NAME), text)?;
+    for name in file_names(dir)? {
+        if is_text_name(&name) && !name.eq_ignore_ascii_case(TEXT_NAME) {
+            std::fs::remove_file(dir.join(name))?;
+        }
     }
     Ok(())
 }
@@ -263,26 +336,86 @@ pub fn write_pack(text: &str, assets: &[Asset]) -> Result<Vec<u8>, TextBundleErr
     zip_into(Cursor::new(Vec::new()), text, assets).map(Cursor::into_inner)
 }
 
-/// Zips the bundle into `sink`.
-fn zip_into<W: Write + Seek>(sink: W, text: &str, assets: &[Asset]) -> Result<W, TextBundleError> {
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+/// Puts `text` and `assets` into `pack`, a `.textpack` archive, in place of its own. Everything
+/// else stays as it is: the name of the text file, `info.json` with the data other applications
+/// keep in it, and their files.
+pub fn update_pack(pack: &[u8], text: &str, assets: &[Asset]) -> Result<Vec<u8>, TextBundleError> {
+    for a in assets {
+        check_asset_path(&a.relative_path)?;
+    }
+    update_into(Cursor::new(Vec::new()), pack, text, assets).map(Cursor::into_inner)
+}
+
+/// Writes the archive of [`update_pack`] into `sink`.
+fn update_into<W: Write + Seek>(
+    sink: W,
+    pack: &[u8],
+    text: &str,
+    assets: &[Asset],
+) -> Result<W, TextBundleError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(pack))?;
+    let PackLayout {
+        files,
+        repeated,
+        text: text_position,
+        root,
+    } = pack_layout(&mut archive)?;
+    let (text_index, text_path) = &files[text_position];
+    let assets_prefix = format!("{root}assets/");
+    let replaced: HashSet<usize> = files
+        .iter()
+        .chain(&repeated)
+        .filter(|(_, path)| path == text_path || path.starts_with(&assets_prefix))
+        .map(|(index, _)| *index)
+        .collect();
     let mut zip = zip::ZipWriter::new(sink);
-    let entries = [
-        ("info.json", INFO_JSON.as_bytes()),
-        ("text.markdown", text.as_bytes()),
-    ]
-    .into_iter()
-    .chain(
-        assets
-            .iter()
-            .map(|a| (a.relative_path.as_str(), a.bytes.as_slice())),
-    );
-    for (name, bytes) in entries {
-        zip.start_file(name, options)?;
-        zip.write_all(bytes)?;
+    let info_path = format!("{root}info.json");
+    if !files
+        .iter()
+        .any(|(_, path)| path.eq_ignore_ascii_case(&info_path))
+    {
+        add_file(&mut zip, &info_path, INFO_JSON.as_bytes())?;
+    }
+    for index in 0..archive.len() {
+        if index == *text_index {
+            // In its old place: of two bundles in one archive, `pack_layout` takes the first.
+            add_file(&mut zip, text_path, text.as_bytes())?;
+        } else if !replaced.contains(&index) {
+            let file = fault::io(archive.by_index_raw(index))?;
+            let modified = file.last_modified().unwrap_or_default();
+            // Not `raw_copy_file`: it fails for the user and group ids `zip` on a Mac stores.
+            zip.raw_copy_file_touch(file, modified, None)?;
+        }
+    }
+    for asset in assets {
+        let path = format!("{root}{}", asset.relative_path);
+        add_file(&mut zip, &path, &asset.bytes)?;
     }
     Ok(zip.finish()?)
+}
+
+/// Zips a new bundle into `sink`.
+fn zip_into<W: Write + Seek>(sink: W, text: &str, assets: &[Asset]) -> Result<W, TextBundleError> {
+    let mut zip = zip::ZipWriter::new(sink);
+    add_file(&mut zip, "info.json", INFO_JSON.as_bytes())?;
+    add_file(&mut zip, TEXT_NAME, text.as_bytes())?;
+    for asset in assets {
+        add_file(&mut zip, &asset.relative_path, &asset.bytes)?;
+    }
+    Ok(zip.finish()?)
+}
+
+/// Adds the file `name` to `zip`.
+fn add_file<W: Write + Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), TextBundleError> {
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zip.start_file(name, options)?;
+    zip.write_all(bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -417,6 +550,190 @@ mod tests {
         }
     }
 
+    /// The entries of `pack` in the order of the archive: names and contents.
+    fn entries_of(pack: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(pack)).unwrap();
+        (0..archive.len())
+            .map(|index| {
+                let mut file = archive.by_index(index).unwrap();
+                let name = file.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// A pack with data of another application, in a folder of its own.
+    fn foreign_pack() -> Vec<u8> {
+        zip_of(&[
+            ("My.textbundle/", b""),
+            (
+                "My.textbundle/info.json",
+                b"{\"com.example.app\":{\"id\":7}}",
+            ),
+            ("My.textbundle/text.md", b"old"),
+            ("My.textbundle/assets/", b""),
+            ("My.textbundle/assets/gone.png", b"G"),
+            ("My.textbundle/assets/kept.png", b"K"),
+            ("My.textbundle/notes/extra.txt", b"extra"),
+            ("other/text.txt", b"other"),
+        ])
+    }
+
+    #[test]
+    fn updating_a_pack_replaces_only_its_text_and_its_assets() {
+        let assets = [
+            asset("assets/kept.png", b"K2"),
+            asset("assets/new.png", b"N"),
+        ];
+        let updated = update_pack(&foreign_pack(), "new ü", &assets).unwrap();
+        let expected: [(&str, &[u8]); 8] = [
+            ("My.textbundle/", b""),
+            (
+                "My.textbundle/info.json",
+                b"{\"com.example.app\":{\"id\":7}}",
+            ),
+            ("My.textbundle/text.md", "new ü".as_bytes()),
+            ("My.textbundle/assets/", b""),
+            ("My.textbundle/notes/extra.txt", b"extra"),
+            ("other/text.txt", b"other"),
+            ("My.textbundle/assets/kept.png", b"K2"),
+            ("My.textbundle/assets/new.png", b"N"),
+        ];
+        assert_eq!(
+            entries_of(&updated),
+            expected.map(|(name, bytes)| (name.to_owned(), bytes.to_vec()))
+        );
+        let back = read_pack(&updated).unwrap();
+        assert_eq!(back.text, "new ü");
+        assert_eq!(back.assets, assets);
+        // A bundle needs its `info.json`.
+        let updated = update_pack(&zip_of(&[("text.txt", b"old")]), "new", &[]).unwrap();
+        assert_eq!(
+            entries_of(&updated),
+            [
+                ("info.json".to_owned(), INFO_JSON.as_bytes().to_vec()),
+                ("text.txt".to_owned(), b"new".to_vec())
+            ]
+        );
+    }
+
+    /// An archive of empty files with the user and group ids that `zip` on a Mac stores.
+    fn zip_from_a_mac(names: &[&str]) -> Vec<u8> {
+        let ids = b"ux\x0b\0\x01\x04\xf5\x01\0\0\x04\x14\0\0\0";
+        let mut files: Vec<u8> = Vec::new();
+        let mut directory: Vec<u8> = Vec::new();
+        for name in names {
+            let offset = files.len() as u32;
+            // Version, flags, method, time, date (1980-01-01); checksum and sizes; lengths.
+            let mut header: Vec<u8> = vec![10, 0, 0, 0, 0, 0, 0, 0, 0x21, 0];
+            header.extend([0; 12]);
+            header.extend((name.len() as u16).to_le_bytes());
+            header.extend((ids.len() as u16).to_le_bytes());
+            files.extend(b"PK\x03\x04");
+            files.extend(&header);
+            files.extend(name.as_bytes());
+            files.extend(ids);
+            directory.extend(b"PK\x01\x02\x1e\x03");
+            directory.extend(&header);
+            directory.extend([0; 10]);
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+            directory.extend(ids);
+        }
+        let start = files.len() as u32;
+        files.extend(&directory);
+        files.extend(b"PK\x05\x06\0\0\0\0");
+        files.extend((names.len() as u16).to_le_bytes());
+        files.extend((names.len() as u16).to_le_bytes());
+        files.extend((directory.len() as u32).to_le_bytes());
+        files.extend(start.to_le_bytes());
+        files.extend([0; 2]);
+        files
+    }
+
+    #[test]
+    fn a_pack_made_on_a_mac_can_be_updated() {
+        let pack = zip_from_a_mac(&["info.json", "text.md", "extra.txt"]);
+        let updated = update_pack(&pack, "new", &[]).unwrap();
+        assert_eq!(
+            entries_of(&updated),
+            [("info.json", ""), ("text.md", "new"), ("extra.txt", "")]
+                .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        );
+    }
+
+    /// The error of an update into a sink that has room for everything.
+    fn update_error(pack: &[u8]) -> String {
+        let sink = Limited {
+            inner: Cursor::new(Vec::new()),
+            budget: u64::MAX,
+        };
+        update_into(sink, pack, "t", &[]).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn what_is_no_pack_cannot_be_updated() {
+        for (pack, message) in [
+            (b"not a zip".to_vec(), "zip error: "),
+            (
+                zip_of(&[("info.json", b"{}")]),
+                "the bundle has no text file",
+            ),
+        ] {
+            let error = update_pack(&pack, "t", &[]).unwrap_err().to_string();
+            assert!(error.starts_with(message), "{error}");
+            assert_eq!(update_error(&pack), error, "whatever the sink is");
+        }
+    }
+
+    #[test]
+    fn a_sink_that_gives_out_at_any_byte_fails_the_update() {
+        let pack = foreign_pack();
+        let assets = sample_assets();
+        let full = update_pack(&pack, "text ü", &assets).unwrap();
+        for budget in 0..full.len() as u64 {
+            let sink = Limited {
+                inner: Cursor::new(Vec::new()),
+                budget,
+            };
+            let err = update_into(sink, &pack, "text ü", &assets)
+                .expect_err(&format!("a budget of {budget} bytes cannot hold the pack"));
+            assert!(err.to_string().contains("sink is full"), "{budget}: {err}");
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn an_entry_that_cannot_be_copied_fails_the_update() {
+        crate::fault::arm(0);
+        let message = update_error(&foreign_pack());
+        crate::fault::disarm();
+        assert!(message.contains(crate::fault::INJECTED), "{message}");
+    }
+
+    #[test]
+    fn a_bundle_written_over_another_one_has_one_text_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for name in ["TEXT.md", "text.txt", "texture.md", "notes.md"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        write_dir(dir, "new", &[]).unwrap();
+        let mut files = file_names(dir).unwrap();
+        files.sort_unstable();
+        assert_eq!(
+            files,
+            ["info.json", "notes.md", "text.markdown", "texture.md"]
+        );
+        assert_eq!(read_dir(dir).unwrap().text, "new");
+        // The same name in another case is the same file.
+        std::fs::rename(dir.join("text.markdown"), dir.join("Text.Markdown")).unwrap();
+        write_dir(dir, "newer", &[]).unwrap();
+        assert_eq!(read_dir(dir).unwrap().text, "newer");
+    }
+
     #[test]
     fn missing_text_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -500,7 +817,7 @@ mod tests {
             "assets//x",
             "assets/./x",
             "assets\\x",
-            "assets/c:x",
+            "assets/x\0",
             "/assets/x",
         ] {
             let assets = [asset(bad, b"x")];
@@ -509,6 +826,44 @@ mod tests {
             assert_eq!(from_dir.to_string(), expected, "{bad}");
             let from_pack = write_pack("t", &assets).unwrap_err();
             assert_eq!(from_pack.to_string(), expected, "{bad}");
+            let from_update = update_pack(&foreign_pack(), "t", &assets).unwrap_err();
+            assert_eq!(from_update.to_string(), expected, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pack_keeps_names_a_windows_folder_cannot_have() {
+        let assets = [
+            asset("assets/a:b.png", b"1"),
+            asset("assets/shot 10:30.png", b"2"),
+        ];
+        let pack = write_pack("t", &assets).unwrap();
+        assert_eq!(read_pack(&pack).unwrap().assets, assets);
+        let tmp = tempfile::tempdir().unwrap();
+        for one in assets {
+            let expected = TextBundleError::InvalidAssetPath(one.relative_path.clone()).to_string();
+            let error = write_dir(&tmp.path().join("b"), "t", &[one]).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        assert!(!tmp.path().join("b").exists());
+    }
+
+    #[test]
+    fn archive_paths_are_cleaned() {
+        let table = [
+            ("assets/a.png", Some("assets/a.png")),
+            (
+                "My.textbundle\\assets\\a.png",
+                Some("My.textbundle/assets/a.png"),
+            ),
+            ("/x/./assets//a.png", Some("x/assets/a.png")),
+            ("x/../text.md", Some("text.md")),
+            ("../text.md", None),
+            ("x/../../text.md", None),
+            ("a\0b", None),
+        ];
+        for (name, path) in table {
+            assert_eq!(entry_path(name).as_deref(), path, "{name:?}");
         }
     }
 
@@ -597,6 +952,38 @@ mod tests {
     }
 
     #[test]
+    fn a_path_that_a_pack_repeats_in_another_spelling_is_one_file() {
+        let pack = zip_of(&[
+            ("info.json", b"{}"),
+            ("text.md", b"first"),
+            ("x/../text.md", b"second"),
+            ("assets/a.png", b"1"),
+            ("./assets//a.png", b"2"),
+            ("../outside.txt", b"o"),
+            ("notes/n.txt", b"n1"),
+            ("notes//n.txt", b"n2"),
+        ]);
+        let bundle = read_pack(&pack).unwrap();
+        assert_eq!(bundle.text, "first");
+        assert_eq!(bundle.assets, [asset("assets/a.png", b"1")]);
+        // The old text must not come back, the pack can be saved, and the files of other
+        // applications stay as they are.
+        let updated = update_pack(&pack, "new", &bundle.assets).unwrap();
+        let expected: [(&str, &[u8]); 6] = [
+            ("info.json", b"{}"),
+            ("text.md", b"new"),
+            ("../outside.txt", b"o"),
+            ("notes/n.txt", b"n1"),
+            ("notes//n.txt", b"n2"),
+            ("assets/a.png", b"1"),
+        ];
+        assert_eq!(
+            entries_of(&updated),
+            expected.map(|(name, bytes)| (name.to_owned(), bytes.to_vec()))
+        );
+    }
+
+    #[test]
     fn assets_that_share_a_path_cannot_be_packed() {
         let assets = [asset("assets/a.png", b"1"), asset("assets/a.png", b"2")];
         let message = write_pack("t", &assets).unwrap_err().to_string();
@@ -604,27 +991,36 @@ mod tests {
         assert!(message.contains("Duplicate filename"), "{message}");
     }
 
+    /// Asserts that `write` reports every sink too small for `full` and fills one of its size
+    /// with it.
+    fn assert_needs_every_byte(
+        full: &[u8],
+        write: impl Fn(Limited) -> Result<Limited, TextBundleError>,
+    ) {
+        let sink = |budget| Limited {
+            inner: Cursor::new(Vec::new()),
+            budget,
+        };
+        // The failure lands in a header, in the data of an entry or in the central directory,
+        // depending on the budget; every one of them is reported.
+        for budget in 0..full.len() as u64 {
+            let err = write(sink(budget))
+                .expect_err(&format!("a budget of {budget} bytes cannot hold the pack"));
+            assert!(err.to_string().contains("sink is full"), "{budget}: {err}");
+        }
+        let written = write(sink(full.len() as u64)).unwrap();
+        assert_eq!(written.inner.into_inner(), full);
+    }
+
     #[test]
     fn a_sink_that_gives_out_at_any_byte_fails_the_pack() {
         let assets = sample_assets();
         let full = write_pack("text ü", &assets).unwrap();
-        // The failure lands in a header, in the data of an entry or in the central directory,
-        // depending on the budget; every one of them is reported.
-        for budget in 0..full.len() as u64 {
-            let sink = Limited {
-                inner: Cursor::new(Vec::new()),
-                budget,
-            };
-            let err = zip_into(sink, "text ü", &assets)
-                .expect_err(&format!("a budget of {budget} bytes cannot hold the pack"));
-            assert!(err.to_string().contains("sink is full"), "{budget}: {err}");
-        }
-        let sink = Limited {
-            inner: Cursor::new(Vec::new()),
-            budget: full.len() as u64,
-        };
-        let written = zip_into(sink, "text ü", &assets).unwrap();
-        assert_eq!(written.inner.into_inner(), full);
+        assert_needs_every_byte(&full, |sink| zip_into(sink, "text ü", &assets));
+        // An update adds the missing `info.json` and copies the file of another application.
+        let old = zip_of(&[("text.md", b"old"), ("notes.txt", b"kept")]);
+        let full = update_pack(&old, "text ü", &assets).unwrap();
+        assert_needs_every_byte(&full, |sink| update_into(sink, &old, "text ü", &assets));
     }
 
     #[test]
@@ -680,6 +1076,7 @@ mod tests {
         let dir = tmp.path().join("blocked-asset");
         std::fs::create_dir_all(dir.join("assets").join("a.bin")).unwrap();
         assert_io_failure(write_dir(&dir, "t", &[asset("assets/a.bin", b"1")]));
+        assert!(!dir.join(TEXT_NAME).exists(), "the text goes last");
     }
 
     /// Holds `path` open without sharing, so that nobody else can read it.
@@ -691,6 +1088,29 @@ mod tests {
             .share_mode(0)
             .open(path)
             .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_old_text_file_that_cannot_be_removed_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("text.md");
+        std::fs::write(&old, "old").unwrap();
+        let guard = lock(&old);
+        assert_io_failure(write_dir(tmp.path(), "new", &[]));
+        drop(guard);
+        write_dir(tmp.path(), "new", &[]).unwrap();
+        assert!(!old.exists());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_bundle_whose_folder_cannot_be_listed_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::fault::arm(0);
+        let result = write_dir(tmp.path(), "new", &[]);
+        crate::fault::disarm();
+        assert_io_failure(result);
     }
 
     #[cfg(windows)]

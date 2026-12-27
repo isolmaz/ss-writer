@@ -4,23 +4,24 @@
 
 mod editor_common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use editor_common::{Harness, KEY_A, KEY_C, KEY_V, KEY_X, KEY_Z, TOP, close};
+use editor_common::{ADVANCE, Harness, KEY_A, KEY_C, KEY_V, KEY_X, KEY_Z, LINE, TOP, close};
 use ssw_core::command::CommandId;
-use ssw_core::edit::Selection;
-use ssw_core::markdown::ast::{Alignment, BlockKind};
+use ssw_core::edit::{Edit, Selection, Transaction};
+use ssw_core::markdown::ast::{Alignment, Block, BlockKind};
 use ssw_core::ops::format::InlineStyle;
 use ssw_core::settings::ListIndent;
 use ssw_core::text::TextRange;
-use ssw_ui::canvas::{DrawOp, RecordingCanvas};
+use ssw_ui::canvas::{Canvas, DrawOp, RecordingCanvas};
+use ssw_ui::editor::block::{BlockClass, BlockCx, BlockLayout, BlockPaintCx, BlockRenderer};
 use ssw_ui::editor::{DocumentKind, EditorEvent, EditorStrings, EditorView};
 use ssw_ui::geometry::{Point, Rect};
 use ssw_ui::input::{
-    Cursor, Event, ImeEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind, WheelEvent,
-    vk,
+    Cursor, Event, FocusEvent, ImeEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
+    WheelEvent, vk,
 };
 use ssw_ui::services::{ClipboardContent, MemoryClipboard, TimerId};
 use ssw_ui::widget::{LayoutCx, PaintCx, TimerRequest, Widget};
@@ -1226,4 +1227,266 @@ fn pasting_needs_a_clipboard_with_text() {
     let _clip = clipboard(&mut h);
     assert!(!h.view.execute(CommandId::EditPaste), "an empty clipboard");
     assert_eq!(h.text(), "abc");
+}
+
+// ----- moving between lines ---------------------------------------------------------------------
+
+#[test]
+fn up_and_down_cross_the_padding_of_a_heading() {
+    let mut h = Harness::new("one\n\n# Title\n\ntwo\n");
+    let heading = 5..=12;
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(4), "the blank line");
+    h.press(vk::DOWN);
+    assert!(heading.contains(&h.selection().head), "the heading");
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(13), "the blank line below");
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(14), "the last paragraph");
+    h.press(vk::UP);
+    h.press(vk::UP);
+    assert!(heading.contains(&h.selection().head), "the heading again");
+    h.press(vk::UP);
+    assert_eq!(h.selection(), Selection::caret(4), "the blank line above");
+}
+
+/// A block with a line of text at its top and one below a picture 4 000 DIPs tall, which answers
+/// with the line above it; counts how often it is asked for the text at a point.
+struct Tall {
+    range: TextRange,
+    asked: Rc<Cell<usize>>,
+}
+
+const SECOND_LINE: f32 = 4_000.0;
+
+impl BlockLayout for Tall {
+    fn height(&self) -> f32 {
+        SECOND_LINE + 100.0
+    }
+
+    fn paint(&self, _cx: &BlockPaintCx<'_>, _canvas: &mut dyn Canvas) {}
+
+    fn hit_test(&self, point: Point) -> usize {
+        self.asked.set(self.asked.get() + 1);
+        if point.y < SECOND_LINE {
+            self.range.start
+        } else {
+            self.range.end
+        }
+    }
+
+    fn caret_rect(&self, offset: usize) -> Rect {
+        let second = offset == self.range.end;
+        Rect::new(0.0, if second { SECOND_LINE } else { 0.0 }, 0.0, LINE)
+    }
+
+    fn selection_rects(&self, _range: TextRange) -> Vec<Rect> {
+        Vec::new()
+    }
+
+    fn line_range(&self, offset: usize) -> TextRange {
+        TextRange::at(offset)
+    }
+
+    fn access_label(&self, _strings: &EditorStrings) -> String {
+        String::new()
+    }
+}
+
+/// Lays dividers out as [`Tall`] blocks.
+struct TallRenderer(Rc<Cell<usize>>);
+
+impl BlockRenderer for TallRenderer {
+    fn measure(&self, _cx: &BlockCx<'_>, block: &Block) -> Box<dyn BlockLayout> {
+        Box::new(Tall {
+            range: block.range,
+            asked: Rc::clone(&self.0),
+        })
+    }
+}
+
+#[test]
+fn up_and_down_cross_a_tall_block_without_scanning_it() {
+    let mut h = Harness::new("one\n\n---\n\ntwo\n");
+    let asked = Rc::new(Cell::new(0));
+    h.view.registry_mut().register(
+        BlockClass::ThematicBreak,
+        Rc::new(TallRenderer(Rc::clone(&asked))),
+    );
+    h.arrange();
+    let mut press = |key: u16, expected: usize| {
+        h.arrange();
+        asked.set(0);
+        h.press(key);
+        assert_eq!(h.selection(), Selection::caret(expected));
+        assert!(asked.get() < 40, "asked {} times", asked.get());
+    };
+    press(vk::DOWN, 4);
+    press(vk::DOWN, 5);
+    press(vk::DOWN, 8);
+    press(vk::DOWN, 9);
+    press(vk::UP, 8);
+    press(vk::UP, 5);
+    press(vk::UP, 4);
+}
+
+/// A paragraph that wraps into 40 letters and a blank, 20 letters and a blank, and 40 letters.
+fn ragged() -> Harness {
+    let (a, b, c) = ("a".repeat(40), "b".repeat(20), "c".repeat(40));
+    Harness::new(&format!("{a} {b} {c}\n"))
+}
+
+fn caret_at(h: &Harness) -> Point {
+    h.paint();
+    let caret = h.view.caret_rect().expect("the caret is in view");
+    Point::new(caret.x, caret.y)
+}
+
+#[test]
+fn vertical_movement_stops_at_the_end_of_a_shorter_wrapped_line() {
+    let mut h = ragged();
+    h.set_caret(92);
+    // The second line ends left of the caret column: the caret goes to its end, which is the
+    // same source offset as the start of the third line.
+    h.press(vk::UP);
+    assert_eq!(h.selection(), Selection::caret(62));
+    let end = caret_at(&h);
+    assert!(close(end.y, TOP + LINE), "{end:?}");
+    assert!(close(end.x, h.left + 21.0 * ADVANCE), "{end:?}");
+    h.press(vk::UP);
+    assert_eq!(h.selection(), Selection::caret(30), "column 30 of line 1");
+    h.press(vk::DOWN);
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(92), "and all the way back");
+}
+
+#[test]
+fn end_stays_on_its_wrapped_line() {
+    let mut h = ragged();
+    h.set_caret(45);
+    for _ in 0..2 {
+        h.press(vk::END);
+        assert_eq!(h.selection(), Selection::caret(62));
+        assert!(close(caret_at(&h).y, TOP + LINE), "{:?}", caret_at(&h));
+    }
+    h.press(vk::HOME);
+    assert_eq!(h.selection(), Selection::caret(41), "the start of line 2");
+    // A composition that starts there is laid out on the next line, and so is its caret.
+    h.press(vk::END);
+    h.ime(ImeEvent::Update {
+        text: "x".to_owned(),
+        caret: 1,
+        attrs: Vec::new(),
+    });
+    let composing = caret_at(&h);
+    assert!(close(composing.y, TOP + 2.0 * LINE), "{composing:?}");
+    assert!(close(composing.x, h.left + ADVANCE), "{composing:?}");
+
+    // A blank line ends where it starts.
+    let mut h = Harness::new("a\n\n\nb\n");
+    h.set_caret(3);
+    h.press(vk::END);
+    assert_eq!(h.selection(), Selection::caret(3));
+}
+
+#[test]
+fn a_click_behind_a_wrapped_line_keeps_the_caret_on_that_line() {
+    let mut h = ragged();
+    let behind = Point::new(h.left + 300.0, TOP + 1.5 * LINE);
+    h.click(behind, 1, Modifiers::NONE);
+    assert_eq!(h.selection(), Selection::caret(62));
+    assert!(close(caret_at(&h).y, TOP + LINE), "{:?}", caret_at(&h));
+    // The start of the next line is the same offset, drawn there.
+    let start = Point::new(h.left + 1.0, TOP + 2.5 * LINE);
+    h.click(start, 1, Modifiers::NONE);
+    assert_eq!(h.selection(), Selection::caret(62));
+    let caret = caret_at(&h);
+    assert!(close(caret.y, TOP + 2.0 * LINE), "{caret:?}");
+    assert!(close(caret.x, h.left), "{caret:?}");
+}
+
+#[test]
+fn undoing_a_word_deletion_restores_the_caret() {
+    let mut h = Harness::new("one two");
+    h.set_caret(7);
+    h.key(vk::BACK, ctrl());
+    assert_eq!(h.text(), "one ");
+    h.key(KEY_Z, ctrl());
+    assert_eq!(h.text(), "one two");
+    assert_eq!(h.selection(), Selection::caret(7), "nothing is selected");
+}
+
+// ----- the caret and folds ----------------------------------------------------------------------
+
+fn unfold_requests(h: &mut Harness) -> Vec<TextRange> {
+    h.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            EditorEvent::UnfoldRequested { range } => Some(range),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn folding_the_section_around_the_caret_moves_it_to_the_heading() {
+    let mut h = Harness::new("# H\n\nbody");
+    h.set_caret(6);
+    h.view.set_folds(vec![TextRange::new(3, 9)], vec![0]);
+    h.arrange();
+    assert_eq!(h.selection(), Selection::caret(3));
+    assert!(h.view.caret_rect().is_some(), "the caret is visible");
+    assert!(
+        unfold_requests(&mut h).is_empty(),
+        "the section stays folded"
+    );
+}
+
+#[test]
+fn moving_the_caret_into_a_fold_asks_to_unfold_it() {
+    let mut h = Harness::new("# H\n\nbody");
+    h.view.set_folds(vec![TextRange::new(3, 9)], vec![0]);
+    h.arrange();
+    // Down from the last visible line ends at the heading; the fold is not entered.
+    h.press(vk::DOWN);
+    assert_eq!(h.selection(), Selection::caret(3));
+    // A selection that covers the whole section leaves it folded.
+    h.key(KEY_A, ctrl());
+    assert_eq!(h.selection(), Selection::new(0, 9));
+    assert!(unfold_requests(&mut h).is_empty());
+    h.set_caret(3);
+    h.press(vk::RIGHT);
+    assert_eq!(unfold_requests(&mut h), [TextRange::at(4)]);
+    h.key(vk::END, ctrl());
+    assert_eq!(unfold_requests(&mut h), [TextRange::at(9)]);
+}
+
+#[test]
+fn enter_behind_a_folded_heading_asks_to_unfold_the_new_line() {
+    let mut h = Harness::new("# H\n\nbody");
+    h.view.set_folds(vec![TextRange::new(3, 9)], vec![0]);
+    h.arrange();
+    h.set_caret(3);
+    h.type_text("i");
+    h.view.set_folds(vec![TextRange::new(4, 10)], vec![0]);
+    assert!(unfold_requests(&mut h).is_empty(), "typing in the heading");
+    h.press(vk::RETURN);
+    assert_eq!(h.text(), "# Hi\n\n\nbody");
+    // The app recomputes the folds after the edit: the new line belongs to the section.
+    h.view.set_folds(vec![TextRange::new(4, 11)], vec![0]);
+    assert_eq!(h.selection(), Selection::caret(5), "the caret stays there");
+    assert_eq!(unfold_requests(&mut h), [TextRange::at(5)]);
+
+    // An edit made elsewhere does not unfold a view that is not focused.
+    h.event(Event::Focus(FocusEvent::Lost));
+    h.doc
+        .borrow_mut()
+        .apply(Transaction::single(
+            Edit::insert(11, "!"),
+            Selection::caret(5),
+            Selection::caret(5),
+        ))
+        .expect("apply");
+    h.view.set_folds(vec![TextRange::new(4, 12)], vec![0]);
+    assert!(unfold_requests(&mut h).is_empty());
 }

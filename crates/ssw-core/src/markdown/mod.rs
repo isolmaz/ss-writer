@@ -20,6 +20,9 @@
 //!   dedicated nodes where CommonMark sees a paragraph, a block quote or an HTML block.
 //! * **Line endings:** only `\n` and `\r\n` end a line; a lone `\r` is an ordinary character.
 //! * Tables follow GFM; a table needs a pipe in its delimiter row or header row.
+//! * **Nesting is limited** to 100 levels of blocks (every quote, callout, footnote, list, list
+//!   item and open paragraph is one, so lists nest 50 deep), 100 inline elements and 32
+//!   parentheses in a link destination; deeper markers are text.
 
 pub mod ast;
 pub mod definitions;
@@ -28,4 +31,4 @@ pub mod incremental;
 mod parse;
 mod unicode_punct;
 
-pub use parse::{parse_document, unescape_markdown};
+pub use parse::{html_attribute, parse_document, unescape_markdown};

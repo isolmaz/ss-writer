@@ -232,7 +232,7 @@ fn position_is_raised_or_lowered(position: &str) -> bool {
 }
 
 /// The highlight color nearest to a background color, `None` for greys and white.
-pub(super) fn highlight_from_hex(hex: &str) -> Option<HighlightColor> {
+pub(crate) fn highlight_from_hex(hex: &str) -> Option<HighlightColor> {
     let digits = hex.strip_prefix('#')?;
     if digits.len() != 6 {
         return None;

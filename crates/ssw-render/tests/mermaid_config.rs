@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use ssw_render::mermaid::{MermaidOutcome, MermaidTheme, UnsupportedReason, render_mermaid_within};
+use ssw_render::mermaid::{
+    MAX_SOURCE_CHARS, MermaidOutcome, MermaidTheme, UnsupportedReason, render_mermaid_within,
+};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -80,6 +82,57 @@ fn click_links_keep_only_destinations_that_cannot_run_script() {
         assert_eq!(svg.contains(&format!("href=\"{url}\"")), kept, "{url}");
     }
     assert!(!svg.contains("alert"));
+}
+
+#[test]
+fn colors_and_fonts_cannot_smuggle_markup_into_the_svg() {
+    // Closes the attribute, adds an element and leaves the rest well-formed.
+    let payload = "#fff\"/><script>alert(1)</script><rect fill=\"#fff";
+    let variable = |name: &str| {
+        let value = payload.replace('"', "\\\"");
+        format!("%%{{init: {{\"themeVariables\": {{\"{name}\": \"{value}\"}}}}}}%%\n{FLOW}")
+    };
+    assert!(matches!(
+        reason_of(&variable("background")),
+        UnsupportedReason::Svg(_)
+    ));
+    for src in [
+        variable("fontFamily"),
+        variable("lineColor"),
+        format!("{FLOW}  style A fill:{payload}\n"),
+        format!("{FLOW}  classDef c stroke:{payload}\n  class A c\n"),
+        format!("{FLOW}  linkStyle 0 stroke:{payload}\n"),
+    ] {
+        match render_mermaid_within(&src, MermaidTheme::Light, LIMIT) {
+            MermaidOutcome::Diagram(_, svg) => assert!(!svg.contains("<script"), "{src}"),
+            MermaidOutcome::Unsupported { .. } => {}
+        }
+    }
+}
+
+#[test]
+fn oversized_diagrams_are_refused_before_any_work() {
+    let padded = |chars: usize| {
+        let mut src = format!("{FLOW}%% ");
+        src.extend(std::iter::repeat_n('ü', chars - src.chars().count()));
+        src
+    };
+    svg_of(&padded(MAX_SOURCE_CHARS), MermaidTheme::Light);
+    assert_eq!(
+        reason_of(&padded(MAX_SOURCE_CHARS + 1)),
+        UnsupportedReason::TooLarge
+    );
+}
+
+#[test]
+fn a_short_line_cannot_ask_for_millions_of_edges() {
+    let nodes = |prefix: &str| {
+        let ids: Vec<String> = (0..2_000).map(|i| format!("{prefix}{i}")).collect();
+        ids.join(" & ")
+    };
+    let src = format!("flowchart LR\n{} --> {}\n", nodes("a"), nodes("b"));
+    assert!(src.chars().count() < MAX_SOURCE_CHARS);
+    assert!(matches!(reason_of(&src), UnsupportedReason::Syntax(_)));
 }
 
 #[test]

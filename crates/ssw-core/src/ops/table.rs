@@ -366,6 +366,12 @@ fn is_line_break_tag(tag: &str) -> bool {
     tag.to_ascii_lowercase().trim_end_matches(['>', '/', ' ']) == "<br"
 }
 
+/// An equation as Markdown outside of a table, where no backslash escapes its pipes.
+fn math_source(buffer: &Buffer, node: &Inline, text: &str) -> String {
+    let marker = buffer.slice(node.markers[0]);
+    format!("{marker}{text}{marker}")
+}
+
 /// The text a reader sees: markers dropped, escapes and entities resolved, `<br>` a newline.
 fn inline_plain(buffer: &Buffer, inlines: &[Inline], out: &mut String) {
     for node in inlines {
@@ -376,6 +382,7 @@ fn inline_plain(buffer: &Buffer, inlines: &[Inline], out: &mut String) {
             }
             InlineKind::Entity { decoded } => out.push_str(decoded),
             InlineKind::Code { text } => out.push_str(text),
+            InlineKind::InlineMath { text } => out.push_str(&math_source(buffer, node, text)),
             InlineKind::Image(image) => out.push_str(&buffer.slice(image.alt)),
             InlineKind::RawHtml => {
                 if is_line_break_tag(&buffer.slice(node.range)) {
@@ -423,6 +430,7 @@ fn inline_html(buffer: &Buffer, inlines: &[Inline], out: &mut String) {
                 escape_html(text, out);
                 out.push_str("</code>");
             }
+            InlineKind::InlineMath { text } => escape_html(&math_source(buffer, node, text), out),
             InlineKind::Link(link) => {
                 out.push_str("<a");
                 push_attribute(out, "href", &link.dest);
@@ -987,6 +995,28 @@ mod tests {
         assert_eq!(
             t.to_csv(),
             "\"a,b\",\"\"\"q\"\"\"\r\nx,\"line1\nline2\"\r\nshort,"
+        );
+    }
+
+    #[test]
+    fn a_copied_footnote_reference_keeps_its_label() {
+        let table = grid_of("| x[^a<b] |\n|---|\n\n[^a<b]: note\n");
+        assert_eq!(table.to_csv(), "x[^a<b]");
+        assert_eq!(
+            table.to_html(),
+            "<table>\n<thead>\n<tr><th>x[^a&lt;b]</th></tr>\n</thead>\n</table>"
+        );
+    }
+
+    #[test]
+    fn a_copied_equation_has_no_backslashes_of_the_cell() {
+        // Outside of a table `\|` is a double bar.
+        let model = model("| $\\|x\\|$ | $$\\\\|y\\\\|$$ |\n|---|---|", 0);
+        let table = model.table();
+        assert_eq!(table.to_csv(), "$|x|$,$$\\|y\\|$$");
+        assert_eq!(
+            table.to_html(),
+            "<table>\n<thead>\n<tr><th>$|x|$</th><th>$$\\|y\\|$$</th></tr>\n</thead>\n</table>"
         );
     }
 

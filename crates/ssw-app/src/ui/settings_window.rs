@@ -734,6 +734,16 @@ impl Controller {
         new
     }
 
+    /// View → Status bar and View → Formatting pill: turns the appearance setting `shown` picks
+    /// on or off, in every window, in the open Settings window and for the next start.
+    pub(super) fn toggle_appearance(&self, shown: fn(&mut Appearance) -> &mut bool) {
+        let mut settings = self.settings.borrow().clone();
+        let shown = shown(&mut settings.appearance);
+        *shown = !*shown;
+        let installed = self.install_settings(settings, true);
+        self.show_in_window(&installed);
+    }
+
     fn apply_difference(&self, old: &Settings, new: &Settings) {
         if old.shortcuts != new.shortcuts {
             let keymap = new.keymap();
@@ -780,12 +790,18 @@ impl Controller {
                 check.set_enabled(new.editor.spell_check);
             }
         }
+        if old.advanced.index_max_files != new.advanced.index_max_files
+            || old.sidebar.show_hidden_items != new.sidebar.show_hidden_items
+        {
+            self.index_again();
+        }
         let config = EditorConfig::from_settings(new);
         let sidebar = sidebar_options(new);
         for cell in self.windows() {
             let mut view = cell.view.borrow_mut();
             view.set_editor_config(config.clone());
             view.set_sidebar_options(sidebar);
+            view.set_sidebar_font_size(new.appearance.sidebar_font_size);
             if old.appearance.show_status_bar != new.appearance.show_status_bar {
                 view.layout_mut()
                     .set_status_bar_visible(new.appearance.show_status_bar);
@@ -985,6 +1001,7 @@ impl Controller {
     fn save_settings_now(&self) -> Result<(), SettingsFileError> {
         self.settings_hub.due.set(None);
         let settings = self.settings.borrow().clone();
+        self.core().borrow().keep_unread_settings()?;
         let path = self.core().borrow().paths.settings_file();
         save_settings(&path, &settings)?;
         self.settings_hub.failed.set(false);

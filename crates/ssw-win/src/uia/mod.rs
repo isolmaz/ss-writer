@@ -8,6 +8,10 @@
 //! to an [`ActionSink`], which hands them to the UI thread (a channel plus `PostMessage` in the
 //! app) and reports whether the action is supported.
 //!
+//! The text of a document comes from its [`TextSource`]: a published [`text_pattern::Document`]
+//! answers everything about the text without the UI thread. Only the geometry of a range needs
+//! the layout; a source that asks the UI thread for it waits for a limited time.
+//!
 //! The window procedure answers `WM_GETOBJECT` with [`UiaBridge::handle_get_object`].
 //!
 //! # Modules
@@ -55,6 +59,7 @@ use ssw_ui::geometry::{Point, Rect};
 use ssw_ui::widget::WidgetId;
 
 use provider::ElementProvider;
+use text_pattern::Document;
 
 /// Failures of the UIA bridge.
 #[derive(Debug, Error)]
@@ -72,19 +77,18 @@ pub trait ActionSink: Send + Sync {
 }
 
 /// The text of a document node (the editor), for the Text pattern. Offsets are UTF-8 byte
-/// offsets; rectangles are in window DIPs. Called on UIA threads.
+/// offsets; rectangles are in window DIPs. Called on UIA threads, and on the UI thread when UIA
+/// asks from inside one of its calls: no method may wait without a time limit.
 pub trait TextSource: Send + Sync {
-    /// The whole document text.
-    fn text(&self) -> String;
+    /// The document as it was published last. Never waits.
+    fn document(&self) -> Arc<Document>;
     /// One rectangle per visual line covered by `range` (empty when the range is not visible).
     fn bounding_rects(&self, range: Range<usize>) -> Vec<Rect>;
     /// The offset of the character at the window point, if any.
     fn offset_from_point(&self, point: Point) -> Option<usize>;
-    /// The visual (soft-wrapped) line containing `offset`, including its line break.
-    fn line_range(&self, offset: usize) -> Range<usize>;
     /// Selects `range` in the editor.
     fn select(&self, range: Range<usize>);
-    /// Scrolls `range` into view.
+    /// Scrolls the start of `range` to the top of the view, or its end to the bottom.
     fn scroll_into_view(&self, range: Range<usize>, align_to_top: bool);
 }
 
@@ -318,6 +322,12 @@ impl UiaBridge {
     /// Registers the text of the document node `id` (the editor).
     pub fn set_text_source(&self, id: WidgetId, source: Arc<dyn TextSource>) {
         locked(&self.shared.text_sources).insert(id, source);
+    }
+
+    /// Takes the text of the document node `id` away (the editor is gone). Ranges a client
+    /// still holds keep reading the document as it was published last.
+    pub fn remove_text_source(&self, id: WidgetId) {
+        locked(&self.shared.text_sources).remove(&id);
     }
 
     /// The current snapshot.

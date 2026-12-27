@@ -29,9 +29,10 @@ use ssw_core::settings::Settings;
 use ssw_io::history::{SnapshotOutcome, SnapshotReason, should_snapshot};
 use ssw_io::recovery::{RecoveryDoc, RecoveryKind, UNTITLED_BACKUP_INTERVAL};
 use ssw_io::save::{SHARING_BACKOFF, SaveError, WriteAccess};
-use ssw_io::store::UnixSeconds;
 
-use crate::documents::{DocEntry, DocError, DocId, Documents, ExternalState, Saved, Source};
+use crate::documents::{
+    DocEntry, DocError, DocId, Documents, ExternalOutcome, ExternalState, Saved, Source,
+};
 use crate::emergency::{CachedDoc, EmergencyCache};
 
 /// How often the version history is purged of snapshots older than the retention while the
@@ -69,6 +70,9 @@ pub struct TickReport {
     /// Documents whose autosave failed for good (not retried until the text changes again) with
     /// a failure the user has not been told about yet ([`Autosave::is_new_failure`]).
     pub failed: Vec<(DocId, DocError)>,
+    /// Documents that were not written because another program changed their file and no event
+    /// had told of it yet.
+    pub external: Vec<ExternalOutcome>,
     /// Untitled buffers backed up.
     pub backed_up: Vec<DocId>,
     /// Periodic history snapshots stored (a snapshot identical to the newest one is not).
@@ -113,8 +117,6 @@ struct State {
 pub struct Autosave {
     docs: Rc<Documents>,
     emergency: Arc<EmergencyCache>,
-    /// When the scheduler (this run of the application) started.
-    run: UnixSeconds,
     state: RefCell<State>,
 }
 
@@ -127,7 +129,6 @@ impl Autosave {
         policy: AutosavePolicy,
     ) -> Self {
         Self {
-            run: docs.env().clock.unix_seconds(),
             docs,
             emergency,
             state: RefCell::new(State {
@@ -144,15 +145,6 @@ impl Autosave {
     #[must_use]
     pub fn emergency(&self) -> &Arc<EmergencyCache> {
         &self.emergency
-    }
-
-    /// The id of `entry` in the crash copy and the recovery folder. An untitled buffer has its
-    /// own id; a file's holds the start of this run, because document numbers begin at 1 in
-    /// every run while the recovery folder keeps what earlier runs left unrecovered.
-    pub fn recovery_id(&self, entry: &DocEntry) -> String {
-        entry
-            .untitled_id()
-            .unwrap_or_else(|| format!("doc-{}-{}", self.run, entry.id().0))
     }
 
     /// Applies new settings (autosave toggled, delay or history retention changed). A new
@@ -186,7 +178,7 @@ impl Autosave {
     }
 
     fn refresh_emergency(&self, entry: &DocEntry, version: u64) {
-        let id = self.recovery_id(entry);
+        let id = self.docs.recovery_id(entry);
         if self.emergency.version(&id) == Some(version) {
             return;
         }
@@ -214,13 +206,14 @@ impl Autosave {
         );
     }
 
-    fn back_up_untitled(&self, entry: &DocEntry, id: &str, i18n: &Localizer) -> bool {
+    /// Backs up `entry`, the untitled buffer `buffer`: in the recovery folder and for the session.
+    fn back_up_untitled(&self, entry: &DocEntry, buffer: &str, i18n: &Localizer) -> bool {
         let text = entry.document().borrow().text();
         let env = self.docs.env();
         let now = env.clock.unix_seconds();
         let title = entry.title(i18n);
         let backup = RecoveryDoc {
-            id,
+            id: &self.docs.recovery_id(entry),
             kind: RecoveryKind::Untitled,
             original_path: None,
             display_name: &title,
@@ -234,7 +227,7 @@ impl Autosave {
                 u64::try_from(now).unwrap_or(0).saturating_mul(1000),
             )
             .is_ok();
-        let stored = env.store.borrow().untitled_put(id, &text, now).is_ok();
+        let stored = env.store.borrow().untitled_put(buffer, &text, now).is_ok();
         recovered && stored
     }
 
@@ -324,7 +317,7 @@ impl Autosave {
             if dirty {
                 self.refresh_emergency(entry, version);
                 unsaved.push(entry.id());
-                crash_ids.push(self.recovery_id(entry));
+                crash_ids.push(self.docs.recovery_id(entry));
             }
             if dirty && policy.enabled && save_due && Self::autosavable(entry) {
                 self.write_for_tick(entry, version, retries, now, &mut report);
@@ -369,12 +362,19 @@ impl Autosave {
     /// its text changes, and the report gets the failure when it is news.
     fn write_for_tick(
         &self,
-        entry: &DocEntry,
+        entry: &Rc<DocEntry>,
         version: u64,
         retries: usize,
         now: Duration,
         report: &mut TickReport,
     ) {
+        if let Some(action) = self.docs.check_before_write(entry) {
+            report.external.push(ExternalOutcome {
+                entry: Rc::clone(entry),
+                action,
+            });
+            return;
+        }
         let Err(error) = self.docs.save_without_waiting(entry) else {
             report.saved.push(entry.id());
             self.written(entry);
@@ -412,14 +412,15 @@ impl Autosave {
 
     /// `entry` is on disk: it needs no crash copy and no failure counts as shown for it.
     fn written(&self, entry: &DocEntry) {
-        self.emergency.remove(&self.recovery_id(entry));
+        self.emergency.remove(&self.docs.recovery_id(entry));
         self.state.borrow_mut().reported.remove(&entry.id());
     }
 
     /// Saves `entry` now when autosave is on and it has unsaved changes: the close trigger; a
     /// file another program holds is tried again after 50 to 800 ms. `None`
-    /// when there is nothing to do (autosave off, clean, not autosavable). A failure is returned
-    /// as it is; whether it is news is [`Autosave::is_new_failure`].
+    /// when there is nothing to do (autosave off, clean, not autosavable) and when another program
+    /// changed the file: the document is in conflict then, and stays unsaved. A failure is
+    /// returned as it is; whether it is news is [`Autosave::is_new_failure`].
     pub fn flush(&self, entry: &DocEntry) -> Option<Result<Saved, DocError>> {
         self.flush_by(entry, Documents::save)
     }
@@ -442,7 +443,11 @@ impl Autosave {
         entry: &DocEntry,
         save: fn(&Documents, &DocEntry) -> Result<Saved, DocError>,
     ) -> Option<Result<Saved, DocError>> {
-        if !self.policy().enabled || !entry.is_dirty() || !Self::autosavable(entry) {
+        if !self.policy().enabled
+            || !entry.is_dirty()
+            || !Self::autosavable(entry)
+            || self.docs.check_before_write(entry).is_some()
+        {
             return None;
         }
         let result = save(&self.docs, entry);
@@ -743,10 +748,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_another_program_changed_without_an_event_is_not_overwritten() {
+        let rig = rig(true);
+        let (path, entry) = rig.file("a\n");
+        type_text(&entry, "mine\n");
+        rig.autosave.tick(&rig.i18n);
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        rig.advance(2000);
+        let report = rig.autosave.tick(&rig.i18n);
+        assert!(report.saved.is_empty() && report.failed.is_empty());
+        assert_eq!(report.external.len(), 1);
+        assert!(Rc::ptr_eq(&report.external[0].entry, &entry));
+        assert_eq!(entry.external(), ExternalState::Conflict);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+        assert!(entry.is_dirty());
+
+        // The other triggers hold the write back as well.
+        let other_path = rig.tmp.path().join("other.md");
+        std::fs::write(&other_path, "a\n").unwrap();
+        let other = rig.docs.open(&other_path).unwrap();
+        type_text(&other, "mine\n");
+        std::fs::write(&other_path, "theirs, longer\n").unwrap();
+        assert!(rig.autosave.flush(&other).is_none());
+        assert_eq!(other.external(), ExternalState::Conflict);
+        assert_eq!(
+            std::fs::read_to_string(&other_path).unwrap(),
+            "theirs, longer\n"
+        );
+    }
+
+    #[test]
     fn dirty_untitled_buffers_are_backed_up_every_thirty_seconds() {
         let rig = rig(true);
         let scratch = rig.docs.new_untitled();
         let id = scratch.untitled_id().unwrap();
+        let copy = rig.docs.recovery_id(&scratch);
         assert!(
             rig.autosave.tick(&rig.i18n).backed_up.is_empty(),
             "clean buffers are not backed up"
@@ -765,12 +801,15 @@ mod tests {
                 .as_deref(),
             Some("first")
         );
-        assert_eq!(rig.docs.env().recovery.restore(&id).unwrap().text, "first");
+        assert_eq!(
+            rig.docs.env().recovery.restore(&copy).unwrap().text,
+            "first"
+        );
         assert_eq!(
             rig.docs
                 .env()
                 .recovery
-                .restore(&id)
+                .restore(&copy)
                 .unwrap()
                 .entry
                 .display_name,
@@ -782,7 +821,7 @@ mod tests {
         rig.advance(20_000);
         assert_eq!(rig.autosave.tick(&rig.i18n).backed_up, [scratch.id()]);
         assert_eq!(
-            rig.docs.env().recovery.restore(&id).unwrap().text,
+            rig.docs.env().recovery.restore(&copy).unwrap().text,
             "first second"
         );
         assert_eq!(
@@ -1225,31 +1264,36 @@ mod tests {
     }
 
     #[test]
-    fn an_untitled_buffer_saved_under_a_name_leaves_no_crash_copy_under_its_old_id() {
+    fn an_untitled_buffer_saved_under_a_name_leaves_no_crash_copy_of_the_buffer() {
         let rig = rig(false);
         let scratch = rig.docs.new_untitled();
         type_text(&scratch, "words");
         rig.autosave.tick(&rig.i18n);
-        let old_id = scratch.untitled_id().unwrap();
-        assert!(rig.emergency.version(&old_id).is_some());
+        assert_eq!(rig.emergency.len(), 1);
 
         rig.docs
             .save_as(&scratch, &rig.tmp.path().join("named.md"))
             .unwrap();
         rig.autosave.tick(&rig.i18n);
         assert!(rig.emergency.is_empty(), "saved: nothing to recover");
+        let backups = rig.docs.env().recovery.list().unwrap();
+        assert!(backups.is_empty(), "{backups:?}");
 
         // Edited again, the crash copy belongs to the file.
         type_text(&scratch, " more");
         rig.autosave.tick(&rig.i18n);
-        assert_eq!(rig.emergency.len(), 1);
-        assert_eq!(rig.emergency.version(&old_id), None);
+        let recovery = RecoveryStore::new(Arc::new(RealFs), rig.tmp.path().join("crash"));
+        rig.emergency.save_all(&recovery, 1).unwrap();
+        let copies = recovery.list().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].kind, RecoveryKind::Dirty);
+        assert_eq!(copies[0].original_path, scratch.path());
     }
 
     #[test]
     fn crash_copies_of_two_runs_do_not_overwrite_each_other() {
         let rig = rig(false);
-        let (_, entry) = rig.file("a\n");
+        let (path, entry) = rig.file("a\n");
         let recovery = RecoveryStore::new(Arc::new(RealFs), rig.tmp.path().join("crash"));
 
         // One run crashes with its text of the document...
@@ -1259,13 +1303,12 @@ mod tests {
 
         // ...the next run, a minute later, numbers its documents from 1 again and crashes too.
         rig.advance(60_000);
+        let docs = Rc::new(Documents::new(rig.docs.env().clone()));
+        let again = docs.open(&path).unwrap();
+        assert_eq!(again.id(), entry.id());
         let cache = Arc::new(EmergencyCache::new());
-        let later = Autosave::new(
-            Rc::clone(&rig.docs),
-            Arc::clone(&cache),
-            rig.autosave.policy(),
-        );
-        type_text(&entry, "second run\n");
+        let later = Autosave::new(docs, Arc::clone(&cache), rig.autosave.policy());
+        type_text(&again, "second run\n");
         later.tick(&rig.i18n);
         cache.save_all(&recovery, 2).unwrap();
 
@@ -1278,9 +1321,6 @@ mod tests {
         assert_eq!(ids, [first, second]);
         assert!(saved.iter().all(|doc| doc.original_path == entry.path()));
         assert_eq!(recovery.restore(&ids[0]).unwrap().text, "a\nfirst run\n");
-        assert_eq!(
-            recovery.restore(&ids[1]).unwrap().text,
-            "a\nfirst run\nsecond run\n"
-        );
+        assert_eq!(recovery.restore(&ids[1]).unwrap().text, "a\nsecond run\n");
     }
 }

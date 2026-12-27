@@ -134,6 +134,49 @@ fn raw_changes_merge_into_one_event_per_path() {
             vec![ev("b", renamed("a")), ev("a", Created)],
         ),
         (
+            "a program that saves by moving the old version aside changed the file",
+            vec![
+                raw(Added, "a.tmp"),
+                raw(RenamedOld, "a"),
+                raw(RenamedNew, "a.bak"),
+                raw(RenamedOld, "a.tmp"),
+                raw(RenamedNew, "a"),
+                raw(Rem, "a.bak"),
+            ],
+            vec![ev("a", Created), ev("a.bak", Removed)],
+        ),
+        (
+            "a file renamed twice was renamed from its first name",
+            vec![
+                raw(RenamedOld, "a"),
+                raw(RenamedNew, "b"),
+                raw(RenamedOld, "b"),
+                raw(RenamedNew, "c"),
+            ],
+            vec![ev("c", renamed("a"))],
+        ),
+        (
+            "a file renamed away and back is at most modified",
+            vec![
+                raw(RenamedOld, "a"),
+                raw(RenamedNew, "b"),
+                raw(RenamedOld, "b"),
+                raw(RenamedNew, "a"),
+            ],
+            vec![ev("a", Modified)],
+        ),
+        (
+            "a file renamed twice does not take its reused first name away",
+            vec![
+                raw(RenamedOld, "a"),
+                raw(RenamedNew, "b"),
+                raw(Added, "a"),
+                raw(RenamedOld, "b"),
+                raw(RenamedNew, "c"),
+            ],
+            vec![ev("a", Created), ev("c", Created)],
+        ),
+        (
             "an old name without a new name left the tree",
             vec![raw(RenamedOld, "a")],
             vec![ev("a", Removed)],
@@ -264,14 +307,30 @@ fn take_all_releases_immediately_and_resets_the_window() {
 
 #[test]
 fn path_keys_ignore_case_separators_and_trailing_slashes() {
-    assert_eq!(path_key(Path::new("C:/Users/Alice/")), "c:\\users\\alice");
-    assert_eq!(
-        path_key(Path::new("C:\\Users\\ALICE\\\\")),
-        "c:\\users\\alice"
-    );
-    assert_eq!(path_key(Path::new("c:\\users\\alice")), "c:\\users\\alice");
-    assert_eq!(path_key(Path::new("C:\\")), "c:");
+    let key = path_key(Path::new("C:/Users/Alice/"));
+    assert_eq!(key, path_key(Path::new("C:\\Users\\ALICE\\\\")));
+    assert_eq!(key, path_key(Path::new("c:\\users\\alice")));
+    assert_eq!(path_key(Path::new("C:\\")), path_key(Path::new("c:")));
     assert_ne!(path_key(Path::new("C:\\a")), path_key(Path::new("C:\\b")));
+}
+
+#[test]
+fn path_keys_tell_apart_what_windows_keeps_as_two_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for (one, other) in [
+        ("ısı.md", "isi.md"),
+        ("İz.md", "iz.md"),
+        ("straße.md", "strasse.md"),
+        ("STRA\u{1E9E}E.md", "straße.md"),
+    ] {
+        let (one, other) = (dir.path().join(one), dir.path().join(other));
+        std::fs::write(&one, "1").unwrap();
+        std::fs::write(&other, "2").unwrap();
+        assert_eq!(std::fs::read(&one).unwrap(), b"1", "two files");
+        assert_ne!(path_key(&one), path_key(&other), "{one:?} {other:?}");
+    }
+    let small = path_key(Path::new("ağaç şükrü ö.md"));
+    assert_eq!(small, path_key(Path::new("AĞAÇ ŞÜKRÜ Ö.MD")));
 }
 
 /// Builds a `FILE_NOTIFY_INFORMATION` chain: `NextEntryOffset`, `Action`, `FileNameLength`, name.

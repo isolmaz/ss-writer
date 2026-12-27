@@ -26,6 +26,9 @@ pub const MAX_TOTAL_UNCOMPRESSED: u64 = 200 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 10_000;
 /// Maximum element nesting depth accepted by [`parse_xml`].
 pub const MAX_XML_DEPTH: usize = 128;
+/// Most elements and attributes accepted in one XML part: a tree takes many times the memory of
+/// its source, so the size limit of the package alone does not bound it.
+pub(crate) const MAX_XML_NODES: usize = 4_000_000;
 
 /// XML declaration written at the top of every generated part.
 pub const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
@@ -256,7 +259,7 @@ impl Element {
 fn start_to_element(ns: Ns, start: &BytesStart<'_>, resolver: &NamespaceResolver) -> Element {
     let name = start.local_name().into_inner().to_string();
     let mut attrs = Vec::new();
-    for attr in start.attributes().flatten() {
+    for attr in start.attributes().flatten().take(MAX_XML_NODES) {
         if attr.key.as_namespace_binding().is_some() {
             continue;
         }
@@ -294,23 +297,24 @@ fn push_text(stack: &mut [Element], text: &str) {
 /// Parses an XML part into a namespace-resolved tree. A leading UTF-8 BOM is accepted. Nesting
 /// deeper than [`MAX_XML_DEPTH`] is rejected so recursive consumers cannot overflow the stack.
 pub fn parse_xml(bytes: &[u8]) -> Result<Element, XmlError> {
-    parse_tree(bytes, false).map(|(root, _)| root)
+    parse_tree(bytes, false, MAX_XML_NODES).map(|(root, _)| root)
 }
 
 /// Like [`parse_xml`] but keeps what precedes a syntax error or a premature end of the input
 /// (truncated part): open elements are closed at that point. Returns the tree and whether the
 /// input was damaged; `None` when nothing usable (no root element, or nesting too deep).
 pub fn parse_xml_salvage(bytes: &[u8]) -> Option<(Element, bool)> {
-    parse_tree(bytes, true).ok()
+    parse_tree(bytes, true, MAX_XML_NODES).ok()
 }
 
-fn parse_tree(bytes: &[u8], lenient: bool) -> Result<(Element, bool), XmlError> {
+fn parse_tree(bytes: &[u8], lenient: bool, max_nodes: usize) -> Result<(Element, bool), XmlError> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
     let mut reader = NsReader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
     let mut damaged = false;
+    let mut nodes = 0;
     loop {
         buf.clear();
         let (ns, event) = match reader.read_resolved_event_into(&mut buf) {
@@ -326,11 +330,14 @@ fn parse_tree(bytes: &[u8], lenient: bool) -> Result<(Element, bool), XmlError> 
                 if stack.len() >= MAX_XML_DEPTH {
                     return Err(XmlError::TooDeep);
                 }
-                stack.push(start_to_element(ns, &start, reader.resolver()));
+                let element = start_to_element(ns, &start, reader.resolver());
+                nodes += 1 + element.attrs.len();
+                stack.push(element);
                 Ok(())
             }
             Event::Empty(start) => {
                 let element = start_to_element(ns, &start, reader.resolver());
+                nodes += 1 + element.attrs.len();
                 attach(&mut stack, &mut root, element)
             }
             // quick-xml itself rejects an end tag without a matching open element, so the stack is
@@ -361,6 +368,14 @@ fn parse_tree(bytes: &[u8], lenient: bool) -> Result<(Element, bool), XmlError> 
             Event::Eof => break,
             _ => Ok(()),
         };
+        let step = step.and_then(|()| {
+            if nodes > max_nodes {
+                return Err(XmlError::Malformed(format!(
+                    "more than {max_nodes} elements and attributes"
+                )));
+            }
+            Ok(())
+        });
         if let Err(e) = step {
             if !lenient {
                 return Err(e);
@@ -525,6 +540,8 @@ pub struct Relationship {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Relationships {
     items: Vec<Relationship>,
+    /// Index of the first item with each id.
+    by_id: HashMap<String, usize>,
 }
 
 impl Relationships {
@@ -532,10 +549,12 @@ impl Relationships {
     pub fn parse(bytes: &[u8]) -> Result<Relationships, XmlError> {
         let root = parse_xml(bytes)?;
         let mut items = Vec::new();
+        let mut by_id = HashMap::new();
         for e in root.elements().filter(|e| e.name == "Relationship") {
             let (Some(id), Some(target)) = (e.attr("Id"), e.attr("Target")) else {
                 continue;
             };
+            by_id.entry(id.to_string()).or_insert(items.len());
             items.push(Relationship {
                 id: id.to_string(),
                 kind: e.attr("Type").unwrap_or_default().to_string(),
@@ -545,12 +564,12 @@ impl Relationships {
                     .is_some_and(|m| m.eq_ignore_ascii_case("External")),
             });
         }
-        Ok(Relationships { items })
+        Ok(Relationships { items, by_id })
     }
 
     /// Relationship with the given id.
     pub fn get(&self, id: &str) -> Option<&Relationship> {
-        self.items.iter().find(|r| r.id == id)
+        self.by_id.get(id).map(|&index| &self.items[index])
     }
 
     /// All relationships whose type ends with `/<suffix>` (works for transitional and strict).
@@ -1028,6 +1047,22 @@ mod tests {
     }
 
     #[test]
+    fn a_part_with_too_many_elements_and_attributes_is_cut() {
+        // four nodes with the attribute; the fifth one exceeds the limit
+        let xml = b"<a><b/><c x=\"1\"/><d/><e/></a>";
+        assert!(!parse_tree(xml, true, 6).unwrap().1);
+        let (root, damaged) = parse_tree(xml, true, 4).unwrap();
+        let kept: Vec<&str> = root.elements().map(|e| e.name.as_str()).collect();
+        assert_eq!((kept, damaged), (vec!["b", "c", "d"], true));
+        assert_eq!(
+            parse_tree(xml, false, 4),
+            Err(XmlError::Malformed(
+                "more than 4 elements and attributes".into()
+            ))
+        );
+    }
+
+    #[test]
     fn on_off_follows_st_onoff() {
         assert!(on_off(None));
         for on in ["1", "true", "on", ""] {
@@ -1121,6 +1156,13 @@ mod tests {
         assert_eq!(rels.of_kind("styles").count(), 1);
         assert!(rels.get("rId3").is_none());
         assert!(Relationships::default().is_empty());
+        // the first of two relationships with one id counts
+        let twice = br#"<Relationships><Relationship Id="a" Target="1"/><Relationship Id="a" Target="2"/></Relationships>"#;
+        let rels = Relationships::parse(twice).unwrap();
+        assert_eq!(
+            (rels.len(), rels.get("a").unwrap().target.as_str()),
+            (2, "1")
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use ssw_core::markdown::ast::{
 use ssw_core::markdown::parse_document;
 use ssw_core::text::TextRange;
 
+use crate::encoding::{decode, system_tld_hint};
 use crate::store::{Store, StoreError, UnixSeconds, key_of, path_text, query_optional, query_rows};
 
 /// Markdown files larger than this are listed but not parsed.
@@ -36,6 +37,14 @@ const MARKDOWN_EXTENSIONS: [&str; 3] = ["md", "markdown", "mdx"];
 /// Steps written per transaction: few enough that the write lock is held for milliseconds, so
 /// the interface's own writes to the database never wait for an indexing run.
 const WRITE_CHUNK: usize = 256;
+
+/// The modification time stored for a Markdown file that could not be read (another program holds
+/// it): no file has it, so the next run takes the file for a changed one and reads it again.
+const UNREAD: i64 = -1;
+
+/// The index of a workspace that was not refreshed for this long is dropped when another one is:
+/// it is built again when the workspace is opened, and would only make the database grow.
+const ROOT_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 /// What to index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +95,8 @@ pub struct IndexedFile {
     /// Path relative to the root, `/` separated.
     pub rel: String,
     pub size: u64,
-    /// Modification time, milliseconds since the Unix epoch.
+    /// Modification time, milliseconds since the Unix epoch; -1 for a Markdown file that could
+    /// not be read.
     pub modified_ms: i64,
     pub markdown: bool,
     pub placeholder: bool,
@@ -98,7 +108,8 @@ pub struct IndexedHeading {
     pub level: u8,
     /// Plain text of the heading.
     pub text: String,
-    /// Byte offset of the heading in the file.
+    /// Byte offset of the heading in the text of the file as the editor holds it (UTF-8 with
+    /// `\n` line ends).
     pub offset: usize,
 }
 
@@ -113,7 +124,8 @@ pub struct LinkSite {
     pub target: String,
     /// The `#fragment` / `[[target#heading]]` part.
     pub heading: Option<String>,
-    /// Byte range of the target text in the source file (what a rename update rewrites).
+    /// Byte range of the target text in the text of the source file as the editor holds it
+    /// (UTF-8 with `\n` line ends).
     pub range: TextRange,
 }
 
@@ -289,11 +301,11 @@ fn plain_text(inlines: &[Inline], src: &str, out: &mut String) {
     for inline in inlines {
         match &inline.kind {
             InlineKind::Text => out.push_str(inline.range.get(src).unwrap_or_default()),
-            InlineKind::Escape | InlineKind::InlineMath | InlineKind::WikiLink(_) => {
+            InlineKind::Escape | InlineKind::WikiLink(_) => {
                 out.push_str(inline.content.get(src).unwrap_or_default());
             }
             InlineKind::Entity { decoded } => out.push_str(decoded),
-            InlineKind::Code { text } => out.push_str(text),
+            InlineKind::Code { text } | InlineKind::InlineMath { text } => out.push_str(text),
             InlineKind::SoftBreak | InlineKind::HardBreak => out.push(' '),
             InlineKind::Emphasis
             | InlineKind::Strong
@@ -447,15 +459,15 @@ fn gitignore_in(dir: &Path) -> Gitignore {
     builder.build().unwrap_or(Gitignore::empty())
 }
 
-/// Whether the walk of `root` would have listed the file `rel` (root-relative, `/` separated);
-/// used for single-path updates.
-fn is_included(root: &Path, rel: &str, opts: &IndexOptions) -> bool {
+/// Whether the walk of `root` would have listed the file `rel` (root-relative, `/` separated), or
+/// entered the folder `rel` when `folder`; used for single-path updates.
+fn is_included(root: &Path, rel: &str, folder: bool, opts: &IndexOptions) -> bool {
     let components: Vec<&str> = rel.split('/').collect();
     let mut dir = root.to_path_buf();
     let mut matchers = vec![gitignore_in(&dir)];
     for (index, component) in components.iter().enumerate() {
         let child = dir.join(component);
-        let is_dir = index + 1 < components.len();
+        let is_dir = folder || index + 1 < components.len();
         if *component == ".git" || (!opts.show_hidden && is_hidden_item(&child)) {
             return false;
         }
@@ -500,6 +512,19 @@ fn find_root(conn: &Connection, key: &str) -> Result<Option<Root>, StoreError> {
     Ok(row.map(|(id, text)| Root { id, text }))
 }
 
+/// Delete the root `id` with its files, a few at a time: the write lock is free in between.
+fn drop_root(conn: &Connection, id: i64) -> Result<(), StoreError> {
+    while conn.execute(
+        "DELETE FROM index_files WHERE id IN
+         (SELECT id FROM index_files WHERE root_id = ?1 LIMIT ?2)",
+        params![id, WRITE_CHUNK as i64],
+    )? > 0
+    {}
+    conn.execute("DELETE FROM index_roots WHERE id = ?1", [id])
+        .map(|_| ())
+        .map_err(StoreError::from)
+}
+
 /// Create the row of the root `key` or refresh its path and time; returns its id.
 fn upsert_root(
     conn: &Connection,
@@ -534,6 +559,12 @@ fn stored_files(
         .collect())
 }
 
+/// Deletes the files of the root ?1 with a key between ?2 and ?3, found through the index over the
+/// keys: a batch of removals that looked at every file for each would hold the write lock for
+/// seconds in a big workspace.
+const REMOVE_BETWEEN: &str =
+    "DELETE FROM index_files WHERE root_id = ?1 AND rel_key > ?2 AND rel_key < ?3";
+
 /// Delete the file `rel_key`; with `children` also everything below it (it was a folder).
 fn remove_path(
     tx: &Transaction<'_>,
@@ -546,19 +577,20 @@ fn remove_path(
         params![root_id, rel_key],
     )?;
     if children {
+        // `]` is the character after `\`: these keys enclose what starts with `rel_key\`.
         removed += tx.execute(
-            "DELETE FROM index_files WHERE root_id = ?1
-             AND substr(rel_key, 1, length(?2)) = ?2",
-            params![root_id, format!("{rel_key}\\")],
+            REMOVE_BETWEEN,
+            params![root_id, format!("{rel_key}\\"), format!("{rel_key}]")],
         )?;
     }
     Ok(removed)
 }
 
+/// The text of the file as the editor shows it: in the encoding it detects, with `\n` line ends.
 fn read_markdown(path: &Path) -> Option<String> {
     std::fs::read(path)
         .ok()
-        .map(|bytes| encoding_rs::UTF_8.decode(&bytes).0.into_owned())
+        .map(|bytes| decode(&bytes, system_tld_hint().as_deref()).text)
 }
 
 /// A file read and analysed before its rows are written, so that no transaction waits for the
@@ -570,10 +602,14 @@ struct Prepared {
     analysis: Option<Analysis>,
 }
 
-fn prepare(found: Found, placeholder: bool) -> Prepared {
+fn prepare(mut found: Found, placeholder: bool) -> Prepared {
     let analysis =
         if is_markdown_path(&found.rel) && !placeholder && (found.size as u64) <= MAX_PARSE_BYTES {
-            read_markdown(&found.path).map(|text| analyze(&text, &found.rel))
+            let text = read_markdown(&found.path);
+            if text.is_none() {
+                found.mtime = UNREAD;
+            }
+            text.map(|text| analyze(&text, &found.rel))
         } else {
             None
         };
@@ -699,11 +735,13 @@ impl Store {
     /// and parsed outside any transaction and written in short ones, so the rest of the
     /// application keeps writing to the database during a run. A failure or cancellation can
     /// leave the files written so far in the index; every file is stored whole and the next run
-    /// completes the rest.
+    /// completes the rest. The indexes of other workspaces that were not refreshed for a month
+    /// are dropped.
     ///
     /// # Errors
-    /// [`StoreError::Cancelled`] when `cancel` was set, [`StoreError::NonUnicodePath`] and
-    /// [`StoreError::Sqlite`].
+    /// [`StoreError::Io`] when `root` cannot be listed (a share that is offline: its index stays
+    /// as it is), [`StoreError::Cancelled`] when `cancel` was set,
+    /// [`StoreError::NonUnicodePath`] and [`StoreError::Sqlite`].
     pub fn index_workspace(
         &mut self,
         root: &Path,
@@ -713,6 +751,11 @@ impl Store {
         now: UnixSeconds,
     ) -> Result<IndexStats, StoreError> {
         let (root_text, root_key) = root_identity(root)?;
+        // The walk skips what it cannot read, the root included.
+        std::fs::read_dir(root).map_err(|source| StoreError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
         let (found, truncated) = walk(root, &root_text, opts, cancel)?;
         let existing = stored_files(&self.conn, &root_key)?;
         let mut stats = IndexStats {
@@ -752,9 +795,22 @@ impl Store {
                 Ok(removed)
             })?;
         }
-        // The count reads the table the statements above wrote, so it cannot fail where they
-        // succeeded; a failure would simply travel on.
-        count_files(&self.conn, root_id).map(|files| IndexStats { files, ..stats })
+        self.drop_stale_roots(now)
+            .and_then(|()| count_files(&self.conn, root_id))
+            .map(|files| IndexStats { files, ..stats })
+    }
+
+    /// Drop the indexes that were last refreshed more than [`ROOT_RETENTION_SECS`] before `now`.
+    fn drop_stale_roots(&self, now: UnixSeconds) -> Result<(), StoreError> {
+        let stale: Result<Vec<(i64,)>, StoreError> = query_rows(
+            &self.conn,
+            "SELECT id FROM index_roots WHERE indexed_at < ?1",
+            [now.saturating_sub(ROOT_RETENTION_SECS)],
+        );
+        stale.and_then(|ids| {
+            ids.into_iter()
+                .try_for_each(|(id,)| drop_root(&self.conn, id))
+        })
     }
 
     /// Write `files` and the row of their root in one transaction; returns how many were
@@ -794,6 +850,7 @@ impl Store {
             return Ok(IndexStats::default());
         };
         let root_id = found_root.id;
+        let root_path = Path::new(&found_root.text);
         let mut stats = IndexStats::default();
         let mut count = count_files(&self.conn, root_id)?;
         let mut steps = Vec::new();
@@ -808,8 +865,16 @@ impl Store {
             let Some(rel) = relative_path(&found_root.text, path_text(path)?) else {
                 continue;
             };
-            let metadata = match std::fs::metadata(path) {
-                Ok(metadata) if !removed => metadata,
+            // Like the walk, this neither follows a link nor enters a folder that is ignored or
+            // hidden, however much is in it.
+            let metadata = match std::fs::symlink_metadata(path) {
+                Ok(metadata)
+                    if !removed
+                        && !metadata.is_symlink()
+                        && (!metadata.is_dir() || is_included(root_path, &rel, true, opts)) =>
+                {
+                    metadata
+                }
                 _ => {
                     steps.push(Step::Remove {
                         key: key_of(&rel),
@@ -841,7 +906,7 @@ impl Store {
                 if steps.len() >= WRITE_CHUNK {
                     self.index_write(root_id, &mut steps, &mut count, &mut stats)?;
                 }
-                if is_included(Path::new(&found_root.text), &candidate.rel, opts) {
+                if is_included(root_path, &candidate.rel, false, opts) {
                     let key = key_of(&candidate.rel);
                     // Near the limit the pending steps decide whether a new file still fits:
                     // they are written first, so that a pending removal frees its room and a
@@ -902,6 +967,23 @@ impl Store {
                     stats.parsed += 1;
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// Keep the indexes of `roots`, the workspaces that are open at `now`, from counting as not
+    /// refreshed when [`Store::index_workspace`] drops old ones: an open workspace is walked only
+    /// once, however long it stays open. Roots without an index are left out.
+    ///
+    /// # Errors
+    /// [`StoreError::NonUnicodePath`] and [`StoreError::Sqlite`].
+    pub fn index_keep(&self, roots: &[PathBuf], now: UnixSeconds) -> Result<(), StoreError> {
+        roots.iter().try_for_each(|root| {
+            let (_, root_key) = root_identity(root)?;
+            self.conn.execute(
+                "UPDATE index_roots SET indexed_at = ?2 WHERE key = ?1",
+                params![root_key, now],
+            )?;
             Ok(())
         })
     }
@@ -1047,6 +1129,23 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_files_below_a_removed_folder_are_found_through_the_index_over_the_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let steps: Vec<(i64, i64, i64, String)> = query_rows(
+            &store.conn,
+            &format!("EXPLAIN QUERY PLAN {REMOVE_BETWEEN}"),
+            params![1, "A\\", "A]"],
+        )
+        .unwrap();
+        let files = &steps[0].3;
+        assert!(
+            files.starts_with("SEARCH index_files") && files.contains("rel_key>? AND rel_key<?"),
+            "{files}"
+        );
+    }
 
     #[test]
     fn plain_text_is_what_a_reader_sees_of_every_kind_of_inline() {

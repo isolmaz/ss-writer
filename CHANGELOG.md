@@ -6,6 +6,155 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- The first start creates `Documents\SS Writer` with a welcome document and opens it. A portable copy, a start that names a file or folder, and an existing profile get no such folder.
+- Typing in the sidebar selects the next entry that starts with the typed text.
+
+### Changed
+
+- The first start of this version upgrades the database; older versions of SS Writer cannot open it afterwards.
+- A file on an unplugged drive or an offline share is reported as not available, not as deleted, and stays on the recent list.
+- A new window opens a step beside the active one instead of always at the same place.
+- An export finishes even when its window closes or the app quits.
+- Muted text, links, callout titles and code colors have more contrast.
+- The index of a workspace not opened for a month is removed. The setting "Largest folder index" is called "Workspace index limit".
+
+### Fixed
+
+- A maximized window showed two sets of minimize, restore and close buttons, and its topmost pixels acted as a resize edge. In a window that is not maximized, the right edge of the Close button resized the window instead of closing it.
+- Opening a file could show the message "The file no longer exists" about another file, one from the last session. The tab of such a file is dropped without a message; a file you open yourself is still reported.
+
+#### Window and appearance
+
+- Full screen and Zen did not cover the whole monitor, and a full-screen window could be dragged by its title row.
+- Double-click did not select a word.
+- A drag of text, a tab, a splitter or a scroll bar got stuck when it left the window or another window took the mouse, and a cancelled press on Close could close the window later.
+- Alt and F10 could swallow the next key, Alt with a letter could beep, and AltGr alone, Alt+click and Alt+wheel opened the File menu.
+- With the theme set to Dark or Light, the title bar followed a theme change of Windows.
+- With a bar docked at the top or left of the screen, the window moved a little on every start. A window stored on a disconnected monitor opened out of reach; it opens on the nearest one.
+- After a graphics driver restart, new windows could not open, and a window whose graphics could not be rebuilt at once stayed blank until something else repainted it.
+- An image that could not be drawn, or with a side over 16384 pixels, froze the window. The first is left out, the second shows as failed.
+- High contrast themes made selected text, search matches, labels and the text of hovered or selected items hard to read.
+- In a small window, menus, link suggestions and Quick Open ran over the edge, the B I U pill covered the Help menu, status bar items overlapped, banner text ran under its buttons, and the buttons of the Shortcuts page were cut off.
+- Memory grew without limit while editing diagrams or browsing many images; closed windows and the images of an export stayed in memory.
+
+#### Editor
+
+- Chinese, Japanese and Korean input did not work in the find box, Quick Open and other text boxes of the window, and could land in the document behind them.
+- With the keyboard in such a text box, Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, Ctrl+Shift+V and the Edit menu changed the document. Undo, redo, cut, copy, paste and Select all act on the text box.
+- Text composed with an IME was invisible on empty list items, blank quote lines and in callout titles, some input methods did not replace the selected text, and some left the caret in front of the text they entered.
+- Up and Down got stuck at headings and code blocks and could skip lines when the caret was scrolled out of view, End or a click behind a wrapped line put the caret on the next line, and Page Up, Page Down and jumps in long documents could leave the caret out of view.
+- The caret ignored the blink rate set in Windows and blinked even with blinking turned off there.
+- The caret could hide in a folded section. Folding moves it to the heading, and moving or typing into a fold unfolds it.
+- Double-click on the last letter of a word could select the blank behind it, and a double-click on a checkbox also toggled the task that took its place.
+- Without word wrap, long lines did not scroll to their end in a wide window, could lose their right part, and did not scroll when a selection was dragged past the side.
+- Ctrl+wheel on a touchpad or a high-resolution wheel zoomed a full step at every tiny movement.
+- Spell check skipped lists, quotes, callouts, footnotes and tables, and changed spell-check languages applied only after a restart.
+- Numbered lists were renumbered at every keystroke. Nested content left its item when the number got wider, when the type or level of the list changed, or when a completed task moved.
+- Enter did not continue a list after trailing spaces and added a `>` in code. Pasting after a line that starts with a number indented the text, and turning a quote in a list into a callout split the list item.
+- List, heading and quote commands broke code, tables, math and HTML inside list items and quotes, and "Numbered list" counted on across a code block or table between two lists.
+- Pressing a format shortcut twice added more empty markers instead of removing them, and editing a link damaged brackets, backslashes and `&` in it.
+- Undoing Ctrl+Backspace or Ctrl+Delete selected the word instead of restoring the caret.
+- The selection toolbar stayed after the arrow keys, Delete or Backspace and could come back with an old menu open, and Tab did nothing in the link popup.
+- With display scaling above 100 %, the caret that shows where dragged text will land was drawn in the wrong place. The pointer promised a copy over the title bar, the panes and a read-only document, where text cannot be dropped. Text dropped on the find bar, Quick Open, the export dialog or another popup landed in the document behind it.
+- After a command from the palette, typing did not go to the document.
+- Files full of brackets, stars or backticks opened and edited with long pauses; selecting in a very long paragraph, typing in very long lists, and scrolling long lists and tables were slow.
+
+#### Markdown elements
+
+- Attachment chips never appeared. A link that stands alone in its paragraph and names a local file that is not a picture shows the icon, name, type, size and date of the file.
+- Resting the pointer on a footnote reference did not show the note, and text between two superscripts or footnote marks was drawn twice.
+- Extremely nested text crashed the app. Markers nested deeper than 100 levels are text.
+- A formula with endless macros or invalid commands hung or crashed the app, and an oversized Mermaid diagram could use up the memory. The formula shows an error, the diagram the "Unsupported diagram" note.
+- Links and images with an encoded path (`my%20file.md`) did not open, and `<img src="..\_img\a.png">` did not find its file.
+- `[[note\|alias]]` and `![x\|300](p)` did not work in tables, and a backslash before an escaped pipe, as in the code `` `a\\|b` ``, split the cell in two.
+- Links to headings with special characters did not resolve, and `[[` opened its completion in code and plain text.
+- Reference links did not match labels in every script regardless of case, and links with very long labels broke while typing.
+- `|::--|` made a table, and a lower-case `<![cdata[` an HTML block.
+- A web image that two open documents loaded at once failed in one of them.
+
+#### Files and saving
+
+- A document could make Windows send sign-in data to a foreign network share just by naming a picture on it. Pictures and linked files on other shares are not read any more, and exported or copied HTML does not contain the addresses of such pictures.
+- Saving overwrote a change another program had made a moment before, and a change made right after a save, right before a rename or inside an open TextBundle was missed. Save as onto the document's own file did the same. The file is compared before every save, also when a tab closes; the conflict banner asks what to do.
+- When another program saved through a backup copy or by replacing the file, the document followed the backup, missed the change or showed a false error. A file renamed twice quickly lost its tab.
+- The text in view jumped when another program changed the open file above it.
+- Autosave stayed off after a deleted or changed file was back as it was, and changes went unnoticed after a network share had been away.
+- After a crash, the newest text of an unsaved document could be lost while the recovery offer was open; so could unsaved text that could not be stored on exit, and earlier recovery copies while their list was locked. A recovered document whose file was gone lost its encoding and line endings.
+- Save as lost the pictures of a document saved as Word, OpenDocument or RTF in another folder, and those of a TextBundle saved in another format. After Save as to another folder, the editor still looked for pictures in the old one. A Word, OpenDocument, RTF or TextPack document saved as text could replace a picture of another document; its pictures get a folder of their own then. A Word or OpenDocument file with pictures could not be saved as TextBundle or TextPack. `data.json` was offered as `data.json.md`.
+- Files with very long paths or names, or with damaged characters in their name, could not be opened or saved.
+- Files whose names differ only in letters like ı/i or ß/ss shared version history, recent entries and links. Names are compared exactly as Windows does.
+- Moving a folder to another drive lost files when the connection broke while it was read, or when another program added or changed files meanwhile. A folder that became a link during the move was followed, which could copy or delete files outside of the moved folder.
+- Deleting where there is no Recycle Bin deleted for good without a question; Windows asks first.
+- Saving a file with mixed line endings gave every line the same one without a word; the import banner says so.
+- Damaged or hostile documents could use up the memory or crash the import. Script links in imported documents are dropped.
+- Word import lost or changed list numbers, table cells, linked pictures, notes and code, and equations lost binomials, unusual operators, accents and absolute values. Old `.doc` files showed wrong characters and list numbers.
+- OpenDocument import lost numbered paragraphs and text in controls, and mixed a list in a text box inside a list item into the list around it. RTF files lost list numbers, highlights, code, picture descriptions and footnotes when opened and saved.
+- After a Word import, links to headings with a picture or an equation led nowhere. After an OpenDocument import, links to headings in a text box became plain text. After both, a link could lead to the wrong one of several headings with the same title.
+- Some TextPacks, made on a Mac or listing a file twice, could not be saved, saving a TextPack dropped the data and files of other applications in it, and a TextBundle written over an existing one kept its old text file. Saving a TextPack as text failed when a picture in it had a name Windows does not allow; such a picture gets a valid name.
+
+#### Workspace, tabs and search
+
+- Files dragged from Explorer onto a sidebar folder were opened instead of copied or moved, and dragging from the sidebar into the text (a link) or to Explorer (a copy) did nothing.
+- A folder dropped on the window opens as a workspace, and the sidebar follows the workspace of the active tab.
+- Ctrl+N in a workspace opened an unsaved document and ignored the "New file location" setting; it creates `Untitled.md` there and starts the rename.
+- A new name typed in the sidebar was not saved after a click into the text or a switch to another window. Renaming a file dropped the heading part of some links, the recent list kept the old name, and renaming a large folder froze the window.
+- Renaming or moving a file onto the name of an open document whose own file was deleted let one overwrite the other; it is refused. Open documents did not follow a renamed folder when another program had changed the case of its name.
+- The sidebar showed the wrong kind when a folder replaced a file or the reverse, dropping a file on its own folder could rename it, and reserved names such as `COM¹` were accepted.
+- A tab dropped on the tab row of another window did not move there, and a tab moved to another window lost its read-only state, word wrap, typewriter and focus mode.
+- A dragged tab could not reach tabs scrolled out of view and was torn out in the middle of the drag, resizing the window could hide the active tab, cut-off titles had no tooltip, and the new-tab button ignored the keyboard.
+- Closing a background tab switched to another tab, the tab menu switched to the clicked tab, and Cancel did not stop "Close other tabs".
+- Closing a window forgot the caret and scroll position of its files. A OneDrive file could not be opened again when its window had closed during the download, and the recovery offer disappeared with its window.
+- Tab did not reach the buttons of the find bar, the find box had no width in a narrow window, and Find offered to replace in a read-only document.
+- Find next got stuck on empty matches such as `^`, Ctrl+H replaced a regular expression with its match, and Whole word refused commented regular expressions.
+- Search in folder did not end in a window without a workspace, never matched `^` and `$` at Windows line ends, downloaded cloud-only files, and took clicks while it was hidden. A match far into a long line was out of sight, and a click opened the start of the line.
+- A search result or wikilink that did not open moved the caret in another document, and result lists jumped back after they were scrolled and ignored small touchpad steps.
+- Backlinks missed Windows-1254 and UTF-16 files and files that were locked during indexing, and an offline share emptied its index.
+- Quick Open walked the whole folder every time, large ignored folders and the deletion of many files slowed the app down, and quitting waited for a running index.
+- Closing a window ended the first index run it had started, and the index ignored its file limit and "Show hidden items".
+
+#### Inspector and version history
+
+- The inspector and the version history showed UTC instead of local time, and the inspector did not refresh after a save, an encoding change or "Render as Markdown".
+- Page Up and Page Down did nothing on the Info tab, and a click in the inspector gave the keyboard to none of its controls.
+- Very large changes opened and scrolled slowly in the version history, and the keyboard could not scroll them.
+- While the version history was open, shortcuts, menu items and text dropped on it changed the document hidden under it, and the keys did nothing in the sidebar and the other panes. Commands that change the text are disabled until it closes, and dropped text is refused.
+
+#### Copy, export and print
+
+- PDF, image and print output showed empty boxes for Chinese, Japanese, Korean, Thai and emoji text.
+- A damaged or misnamed image, a very long link or a very large rotated photo made an export or a printout fail, and tall images were cut off.
+- Exports changed quotes, dots and numbers (`26\.` became a list), and code was hard to read with black text and on dark pages.
+- Word and OpenDocument export lost links, pictures, code and tables in footnotes, and described a picture by the Markdown source of its alternative text.
+- A picture written as an HTML tag on its own line was exported to RTF as its source, and left its quote, list item or footnote in Word, OpenDocument and RTF.
+- Links to headings did not work in exported HTML and across ePub chapters, and ePub files referred to missing files.
+- Mermaid diagrams could carry scripts into exported HTML.
+- Markdown export could overwrite a file of another document in `attachments`; it uses `attachments-2`. Markdown and TextBundle export left out pictures of `<img>` tags without quotes.
+- SS Writer never ended after quitting while a drive or network share did not answer, for example to an export or a picture. It gives an export up after 5 minutes and says so, and other work after 2 seconds.
+- Share sent the old file when saving the changes failed or was cancelled.
+- Pasting from some applications did not work, pasted HTML lost table captions, code lines and list numbers, and some pasted screenshots were shifted by three pixels.
+
+#### Settings and shortcuts
+
+- "Sync file name with first heading" and "Sidebar font size" did nothing. Sidebar names use the size of the setting, 13 by default instead of 14.
+- View → Status bar and Formatting pill changed one window until it closed. They switch the setting, in every window.
+- Settings were reset when another program held `settings.json` at startup; a file that stays unreadable is kept as `settings.json.bak`. A size outside the allowed range uses the nearest valid value, and Settings no longer accepts zoom values the editor cannot show.
+- Keys needed for typing, such as B, Space or a held Enter, could be assigned as shortcuts. A shortcut needs Ctrl, Alt or Win, except F1 to F24 without F10, which opens the menu.
+- A drop-down at the end of a settings page could not be scrolled into view, and changing the language moved the keyboard away from the control in use.
+
+#### Windows integration and distribution
+
+- SS Writer did not start on a PC without the Visual C++ runtime.
+- Narrator and other screen readers could not read, select or scroll the document text or tell that it is read-only. They could not use the find bar, open a result in Quick Open, or use dialogs, popups, drop-downs, the version history and most controls of the side panes, and announced hidden panes.
+- F6 and a click did not give the keyboard to the sidebar tree, and Tab did not move between the controls of a pane.
+- Explorer preview: double-click selects a word, a drag ends when another window takes the mouse and the next one can leave the pane again, the Copy button works, the wheel follows the "one screen at a time" setting, unused keys go back to Explorer, and closing a preview can no longer crash its host.
+- The Jump List lacked recent folders, and the bar of an update download did not move.
+- The database was not closed at exit, which left a `state.db-wal` file as large as the database.
+- The third-party notices name the license of every component.
+
 ## [0.1.8] - 2026-10-25
 
 ### Fixed
@@ -221,7 +370,8 @@ First release.
 
 - Scrolling very large documents (60 000 lines) at high speed does not yet keep up with a 144 Hz display: in the stress test a frame takes about 16 ms instead of 7 ms. See [docs/performance.md](docs/performance.md#known-issues).
 
-[Unreleased]: https://github.com/isolmaz/ss-writer/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/isolmaz/ss-writer/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/isolmaz/ss-writer/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/isolmaz/ss-writer/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/isolmaz/ss-writer/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/isolmaz/ss-writer/compare/v0.1.5...v0.1.6

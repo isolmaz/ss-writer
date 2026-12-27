@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::TextFormat;
 use crate::fs::{FileSystem, FsError};
-use crate::save::{SaveError, ThreadSleeper, save_atomic};
+use crate::save::{SaveError, ThreadSleeper, save_atomic, with_retry};
 
 /// Untitled buffers are backed up this often (the caller drives the tick).
 pub const UNTITLED_BACKUP_INTERVAL: Duration = Duration::from_secs(30);
@@ -184,7 +184,10 @@ impl RecoveryStore {
     }
 
     fn read_manifest(&self) -> Result<Vec<RecoveryEntry>, RecoveryError> {
-        let bytes = match self.fs.read(&self.manifest_path()) {
+        // A program that scans the folder can hold the file for a moment: giving up at once would
+        // make an emergency save start a new manifest without the earlier entries.
+        let path = self.manifest_path();
+        let bytes = match with_retry(&ThreadSleeper, || self.fs.read(&path)) {
             Ok(bytes) => bytes,
             Err(FsError::NotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),

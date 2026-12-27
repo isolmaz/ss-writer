@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -587,6 +589,11 @@ fn folder_events_cover_everything_below() {
     assert!(all.contains(&"moved/sub/b.md".to_owned()));
     assert!(!all.iter().any(|rel| rel.starts_with("extra")));
 
+    // Neighbors whose names start like the folder's are not below it.
+    for name in ["moved-too.md", "moved.md", "moved]x.md"] {
+        write(&fx.root, name, "# Neighbor\n");
+    }
+    assert_eq!(run(&mut fx.store, &fx.root, &opts).files, 9);
     std::fs::remove_dir_all(at("moved")).unwrap();
     let stats = fx
         .store
@@ -597,7 +604,7 @@ fn folder_events_cover_everything_below() {
             &no_placeholders,
         )
         .unwrap();
-    assert_eq!((stats.files, stats.removed), (4, 2));
+    assert_eq!((stats.files, stats.removed), (7, 2));
 }
 
 #[test]
@@ -893,16 +900,156 @@ fn oversized_and_unreadable_markdown_is_listed_without_being_parsed() {
 }
 
 #[test]
-fn invalid_utf8_markdown_is_decoded_leniently() {
-    let mut fx = workspace(&[]);
-    std::fs::write(path_of(&fx.root, "bad.md"), b"# Caf\xE9 title\n").unwrap();
-    let stats = run(&mut fx.store, &fx.root, &IndexOptions::default());
-    assert_eq!(stats.parsed, 1);
-    let headings = fx
-        .store
-        .index_headings(&fx.root, &path_of(&fx.root, "bad.md"))
+fn a_file_that_was_locked_is_read_by_the_next_run() {
+    let mut fx = workspace(&[("locked.md", "# Locked\n")]);
+    let locked = path_of(&fx.root, "locked.md");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
         .unwrap();
-    assert_eq!(headings[0].text, "Caf\u{FFFD} title");
+    let opts = IndexOptions::default();
+    assert_eq!(run(&mut fx.store, &fx.root, &opts).parsed, 0);
+    drop(held);
+    // The file itself did not change meanwhile.
+    assert_eq!(run(&mut fx.store, &fx.root, &opts).parsed, 1);
+    let headings = fx.store.index_headings(&fx.root, &locked).unwrap();
+    assert_eq!(headings[0].text, "Locked");
+    assert_eq!(run(&mut fx.store, &fx.root, &opts).parsed, 0);
+}
+
+#[test]
+fn markdown_in_a_legacy_encoding_is_read_like_the_editor_reads_it() {
+    let mut fx = workspace(&[("Café.md", "# Menu\n")]);
+    let legacy = path_of(&fx.root, "legacy.md");
+    let bytes = b"Un caf\xE9.\r\n\r\n# Caf\xE9 title\r\n\r\n[[Caf\xE9]]\r\n";
+    std::fs::write(&legacy, bytes).unwrap();
+    let wide: Vec<u8> = "\u{FEFF}see [[Café]]\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(path_of(&fx.root, "wide.md"), wide).unwrap();
+    let stats = run(&mut fx.store, &fx.root, &IndexOptions::default());
+    assert_eq!(stats.parsed, 3);
+    let headings = fx.store.index_headings(&fx.root, &legacy).unwrap();
+    // The offset is one of the text the editor holds: UTF-8 with `\n` line ends.
+    let text = "Un café.\n\n# Café title\n\n[[Café]]\n";
+    assert_eq!(headings[0].text, "Café title");
+    assert_eq!(headings[0].offset, text.find("# ").unwrap());
+    assert_eq!(
+        fx.store
+            .index_backlinks(&fx.root, &path_of(&fx.root, "Café.md"))
+            .unwrap(),
+        [legacy, path_of(&fx.root, "wide.md")]
+    );
+}
+
+#[test]
+fn names_that_only_a_unicode_uppercase_makes_equal_are_two_files() {
+    let mut fx = workspace(&[
+        ("ısı.md", "# Heat\n"),
+        ("isi.md", "# Isi\n"),
+        ("links.md", "[[ısı]]\n"),
+    ]);
+    let stats = run(&mut fx.store, &fx.root, &IndexOptions::default());
+    assert_eq!(stats.files, 3);
+    let heading = |rel: &str| {
+        let found = fx.store.index_headings(&fx.root, &path_of(&fx.root, rel));
+        found.unwrap()[0].text.clone()
+    };
+    assert_eq!(heading("ısı.md"), "Heat");
+    assert_eq!(heading("isi.md"), "Isi");
+    let linking = |rel: &str| {
+        let found = fx.store.index_backlinks(&fx.root, &path_of(&fx.root, rel));
+        found.unwrap().len()
+    };
+    assert_eq!((linking("ısı.md"), linking("isi.md")), (1, 0));
+}
+
+#[test]
+fn a_workspace_that_cannot_be_listed_keeps_its_index() {
+    let mut fx = standard();
+    let opts = IndexOptions::default();
+    run(&mut fx.store, &fx.root, &opts);
+    // An unreachable share looks like this: the folder is not there.
+    std::fs::rename(&fx.root, fx._tmp.path().join("away")).unwrap();
+    let error = fx
+        .store
+        .index_workspace(
+            &fx.root,
+            &opts,
+            &no_placeholders,
+            &AtomicBool::new(false),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(matches!(&error, StoreError::Io { path, .. } if *path == fx.root));
+    assert_eq!(rels(&fx.store, &fx.root).len(), 4);
+}
+
+#[test]
+fn indexes_nobody_refreshed_for_a_month_are_dropped() {
+    let mut fx = standard();
+    let opts = IndexOptions::default();
+    let day = 24 * 60 * 60;
+    let mut at = |name: &str, now: i64| {
+        let root = fx._tmp.path().join(name);
+        write(&root, "note.md", "# Note\n\n[[note]]\n");
+        fx.store
+            .index_workspace(&root, &opts, &no_placeholders, &AtomicBool::new(false), now)
+            .unwrap();
+        root
+    };
+    let old = at("old", NOW - 31 * day);
+    let recent = at("recent", NOW - 29 * day);
+    run(&mut fx.store, &fx.root, &opts);
+    assert!(rels(&fx.store, &old).is_empty());
+    assert_eq!(rels(&fx.store, &recent), ["note.md"]);
+    assert_eq!(rels(&fx.store, &fx.root).len(), 4);
+    assert_eq!(
+        link_rows(&fx),
+        6,
+        "one of `recent` and five of the workspace"
+    );
+}
+
+#[test]
+fn a_change_of_a_link_or_of_an_ignored_folder_adds_nothing() {
+    let mut fx = workspace(&[
+        ("top.md", "# Top\n"),
+        ("dir/a.md", "# A\n"),
+        ("dir/b.md", "# B\n"),
+    ]);
+    let opts = IndexOptions::default();
+    run(&mut fx.store, &fx.root, &opts);
+    // A junction back to the workspace: following it would list every file a second time.
+    let link = path_of(&fx.root, "loop");
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&fx.root)
+        .creation_flags(0x0800_0000)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J failed: {made:?}");
+    let changes = [IndexChange::Changed(link.clone())];
+    let stats = fx
+        .store
+        .index_apply_changes(&fx.root, &changes, &opts, &no_placeholders)
+        .unwrap();
+    // The junction goes first so that the cleanup of the folder never walks through it.
+    std::fs::remove_dir(&link).unwrap();
+    assert_eq!((stats.files, stats.parsed), (3, 0));
+
+    // A folder that became ignored leaves the index as a whole, with the files it lost since.
+    write(&fx.root, ".gitignore", "dir/\n");
+    std::fs::remove_file(path_of(&fx.root, "dir/b.md")).unwrap();
+    let changes = [IndexChange::Changed(path_of(&fx.root, "dir"))];
+    let stats = fx
+        .store
+        .index_apply_changes(&fx.root, &changes, &opts, &no_placeholders)
+        .unwrap();
+    assert_eq!((stats.files, stats.removed), (1, 2));
 }
 
 #[test]
@@ -1122,6 +1269,36 @@ fn forgetting_a_root_drops_its_index_only() {
 }
 
 #[test]
+fn the_index_of_an_open_workspace_does_not_grow_stale() {
+    let later = NOW + 31 * 24 * 60 * 60;
+    let mut fx = workspace(&[("a.md", "# A\n")]);
+    let opts = IndexOptions::default();
+    let closed = fx._tmp.path().join("closed");
+    write(&closed, "c.md", "# C\n");
+    let opened = fx._tmp.path().join("opened");
+    write(&opened, "o.md", "# O\n");
+    run(&mut fx.store, &fx.root, &opts);
+    run(&mut fx.store, &closed, &opts);
+
+    // The folder opened a month later has no index yet: there is nothing to keep.
+    let open = [fx.root.clone(), opened.clone()];
+    fx.store.index_keep(&open, later).unwrap();
+    fx.store
+        .index_workspace(
+            &opened,
+            &opts,
+            &no_placeholders,
+            &AtomicBool::new(false),
+            later,
+        )
+        .unwrap();
+
+    assert_eq!(rels(&fx.store, &fx.root), ["a.md"]);
+    assert_eq!(rels(&fx.store, &opened), ["o.md"]);
+    assert!(rels(&fx.store, &closed).is_empty(), "nobody had it open");
+}
+
+#[test]
 fn unrepresentable_paths_are_rejected_everywhere() {
     let mut fx = workspace(&[("a.md", "# A\n")]);
     run(&mut fx.store, &fx.root, &IndexOptions::default());
@@ -1151,6 +1328,11 @@ fn unrepresentable_paths_are_rejected_everywhere() {
             .unwrap_err()
     ));
     assert!(rejected(fx.store.index_forget(&bad).unwrap_err()));
+    assert!(rejected(
+        fx.store
+            .index_keep(std::slice::from_ref(&bad), NOW)
+            .unwrap_err()
+    ));
     assert!(rejected(fx.store.index_files(&bad).unwrap_err()));
     assert!(rejected(fx.store.index_headings(&bad, &good).unwrap_err()));
     assert!(rejected(

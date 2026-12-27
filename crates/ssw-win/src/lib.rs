@@ -22,7 +22,9 @@
 //! - [`print`]: pages as vectors through `ID2D1PrintControl`, the XPS file target and the print
 //!   dialog seam.
 //! - [`tsf`]: the Text Services Framework text store (IME, dictation, emoji panel, reconversion).
-//! - [`caret`]: the hidden system caret that tracks the drawn caret for accessibility tools.
+//! - [`caret`]: the hidden system caret that tracks the drawn caret for accessibility tools, and
+//!   the caret blink rate of the user.
+//! - [`file_icons`]: the icons Explorer shows for file types.
 //! - [`instance`], [`jumplist`], [`taskbar`], [`assoc`], [`menus`], [`spell`]: single instance,
 //!   Jump List, taskbar progress, file association queries, native popup menus and the spell
 //!   checker.
@@ -34,7 +36,8 @@
 //! - [`process`]: the bounded wait for another process to end (the updater waits for the
 //!   application).
 //! - `testing` (feature `test-support`): the private desktop tests show and raise real windows
-//!   on, so nothing of them reaches the user's screen or focus.
+//!   on, so nothing of them reaches the user's screen or focus. The feature also adds
+//!   `locale::in_time_zone`.
 
 pub mod assoc;
 pub mod canvas;
@@ -46,6 +49,7 @@ pub mod dpi;
 pub mod dragdrop;
 pub mod dwrite;
 pub mod fault;
+pub mod file_icons;
 pub mod fonts;
 pub mod gfx;
 pub mod instance;

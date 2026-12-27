@@ -561,10 +561,19 @@ impl View {
             .as_mut()
             .expect("edit_composition requires an active composition");
         comp.units.splice(range, text.iter().copied());
-        comp.selection = AcpSelection {
-            start: change.adjust(comp.selection.start, false),
-            end: change.adjust(comp.selection.end, true),
-            backward: comp.selection.backward,
+        let selection = comp.selection;
+        let inserted_at_caret = change.start == change.old_end
+            && (selection.start, selection.end) == (change.start, change.start);
+        // The caret goes behind what is inserted at it, as in the text of the host. Windows makes
+        // a composition of every write, also of a text service that never sets the selection.
+        comp.selection = if inserted_at_caret {
+            AcpSelection::caret(change.new_end)
+        } else {
+            AcpSelection {
+                start: change.adjust(selection.start, false),
+                end: change.adjust(selection.end, true),
+                backward: selection.backward,
+            }
         };
         comp.dirty = true;
         change
@@ -831,6 +840,24 @@ mod tests {
         assert_eq!(comp.selection, AcpSelection::caret(2));
         assert_eq!(comp.units, units("か"));
         assert!(comp.dirty);
+    }
+
+    #[test]
+    fn the_caret_goes_behind_what_a_composition_inserts_at_it() {
+        let mut view = view("ab");
+        begin(&mut view, 1, 1);
+        let mut insert = |at: usize, text: &str| {
+            view.edit_composition(at..at, &units(text));
+            view.composition().expect("composing").selection
+        };
+        assert_eq!(insert(0, "한글"), AcpSelection::caret(3));
+        assert_eq!(insert(2, "!"), AcpSelection::caret(4));
+        // In front of the caret and behind it.
+        assert_eq!(insert(0, "x"), AcpSelection::caret(5));
+        view.composition_mut().expect("composing").selection = AcpSelection::caret(2);
+        view.edit_composition(3..3, &units("y"));
+        let comp = view.composition().expect("composing");
+        assert_eq!(comp.selection, AcpSelection::caret(2));
     }
 
     #[test]

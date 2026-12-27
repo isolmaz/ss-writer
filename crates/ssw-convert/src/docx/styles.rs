@@ -10,7 +10,7 @@ use crate::ooxml::{Element, Ns, XML_DECL, on_off};
 use super::write::ExportOptions;
 
 /// Longest `basedOn` chain followed (guards against cycles).
-const MAX_CHAIN: usize = 24;
+pub(crate) const MAX_CHAIN: usize = 24;
 
 /// Heading style-name prefixes of the languages Word ships in (matched case-insensitively,
 /// followed by a level digit).
@@ -103,9 +103,14 @@ impl RunProps {
                     });
                 }
                 "shd" => {
-                    p.shaded = e.attr("fill").is_some_and(|v| {
-                        !v.eq_ignore_ascii_case("auto") && !v.eq_ignore_ascii_case("FFFFFF")
-                    });
+                    let fill = e.attr("fill").unwrap_or("auto");
+                    if fill.eq_ignore_ascii_case("FFC000") {
+                        // Word has no orange highlight: the exporter writes this shading for it
+                        p.highlight = Some(HighlightColor::Orange);
+                    } else {
+                        p.shaded = !fill.eq_ignore_ascii_case("auto")
+                            && !fill.eq_ignore_ascii_case("FFFFFF");
+                    }
                 }
                 "rFonts" => {
                     p.mono = ["ascii", "hAnsi", "cs"]
@@ -138,9 +143,17 @@ impl RunProps {
     }
 }
 
-fn is_mono_font(name: &str) -> bool {
+pub(crate) fn is_mono_font(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("mono") || MONO_FONTS.contains(&lower.as_str())
+}
+
+/// True for the names of block quote styles.
+pub(crate) fn is_quote_style(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "quote" | "intense quote" | "block text" | "blockquote" | "block quotation"
+    )
 }
 
 /// Nearest of the six highlight colors to a Word highlight name; `None` for "none".
@@ -332,12 +345,25 @@ impl Styles {
 
     /// True when the paragraph style (or an ancestor) is a block quote style.
     pub fn is_quote_paragraph(&self, id: &str) -> bool {
-        self.chain(id).iter().any(|s| {
-            matches!(
-                s.name.to_lowercase().as_str(),
-                "quote" | "intense quote" | "block text" | "blockquote" | "block quotation"
-            )
-        })
+        self.chain(id).iter().any(|s| is_quote_style(&s.name))
+    }
+
+    /// Nesting depth that the built-in styles `List Bullet 2`..`5` and `List Number 2`..`5` stand
+    /// for: each of them has a list of its own, whose first level it uses.
+    pub fn list_depth(&self, id: &str) -> u8 {
+        let name = self.name(id).to_lowercase();
+        ["list bullet ", "list number "]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix)?.parse::<u8>().ok())
+            .map_or(0, |n| n.clamp(1, 9) - 1)
+    }
+
+    /// True when the paragraph style (or an ancestor) is the one Word gives the paragraphs of a
+    /// list, numbered or not.
+    pub fn is_list_paragraph(&self, id: &str) -> bool {
+        self.chain(id)
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("list paragraph"))
     }
 
     /// Character formatting of a character style, ancestors first. The `Hyperlink` style
@@ -576,6 +602,11 @@ mod tests {
         );
         assert_eq!(r.underline, Some(false));
         assert!(!r.colored && !r.shaded && !r.mono);
+
+        // the exporter's orange highlight
+        let orange = rpr(r#"<w:shd w:val="clear" w:fill="ffc000"/>"#);
+        assert_eq!(orange.highlight, Some(HighlightColor::Orange));
+        assert!(!orange.shaded);
     }
 
     #[test]

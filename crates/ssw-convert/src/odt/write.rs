@@ -9,17 +9,18 @@ use std::collections::HashMap;
 use std::io::{Cursor, Seek, Write};
 
 use ssw_core::markdown::ast::{
-    Alignment, Block, BlockKind, CalloutKind, Inline, InlineKind, Table,
+    Alignment, Block, BlockKind, CalloutKind, Image, Inline, InlineKind, Table,
 };
 use ssw_core::markdown::definitions::normalize_label;
-use ssw_core::markdown::{parse_document, unescape_markdown};
+use ssw_core::markdown::parse_document;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::css::{ACCENT, highlight_hex};
 use crate::docx::{ExportOptions, Resources};
+use crate::txt;
 
-use super::slug::unique_slug;
+use super::slug::heading_anchors;
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 const MIME: &str = "application/vnd.oasis.opendocument.text";
@@ -81,6 +82,16 @@ fn esc(s: &str) -> String {
         }
     }
     out
+}
+
+/// A link target as `content.xml` writes it: a relative one starts inside the package, one level
+/// below the folder of the document (ODF 1.2 part 3, 3.7).
+fn from_inside_the_package(dest: &str) -> String {
+    if dest.is_empty() || dest.contains(':') || dest.starts_with(['/', '\\']) {
+        dest.to_string()
+    } else {
+        format!("../{dest}")
+    }
 }
 
 /// An attribute value: like [`esc`], with line breaks flattened.
@@ -250,12 +261,11 @@ fn inline_text(src: &str, inlines: &[Inline], out: &mut String) {
             InlineKind::Text | InlineKind::RawHtml => {
                 out.push_str(inline.range.get(src).unwrap_or(""))
             }
-            InlineKind::Escape => out.push_str(inline.content.get(src).unwrap_or("")),
-            InlineKind::Entity { decoded } => out.push_str(decoded),
-            InlineKind::Code { text } => out.push_str(text),
-            InlineKind::InlineMath | InlineKind::WikiLink(_) => {
+            InlineKind::Escape | InlineKind::WikiLink(_) => {
                 out.push_str(inline.content.get(src).unwrap_or(""))
             }
+            InlineKind::Entity { decoded } => out.push_str(decoded),
+            InlineKind::Code { text } | InlineKind::InlineMath { text } => out.push_str(text),
             InlineKind::SoftBreak | InlineKind::HardBreak => out.push(' '),
             InlineKind::Image(_) | InlineKind::FootnoteRef { .. } => {}
             _ => inline_text(src, &inline.children, out),
@@ -264,6 +274,13 @@ fn inline_text(src: &str, inlines: &[Inline], out: &mut String) {
 }
 
 fn block_text(src: &str, block: &Block) -> String {
+    if let BlockKind::CodeBlock(_)
+    | BlockKind::MathBlock(_)
+    | BlockKind::Table(_)
+    | BlockKind::HtmlBlock(_) = block.kind
+    {
+        return txt::block_text(block, src, false);
+    }
     let mut out = String::new();
     inline_text(src, &block.inlines, &mut out);
     for child in &block.children {
@@ -467,8 +484,8 @@ impl<'a, 'r> Writer<'a, 'r> {
         )
     }
 
-    fn image_run(&mut self, img: &ssw_core::markdown::ast::Image) -> String {
-        let alt = unescape_markdown(img.alt.get(self.src).unwrap_or(""));
+    fn image_run(&mut self, node: &Inline, img: &Image) -> String {
+        let alt = txt::alt_text(node, img, self.src);
         let label = if alt.is_empty() {
             img.dest.clone()
         } else {
@@ -522,12 +539,11 @@ impl<'a, 'r> Writer<'a, 'r> {
         let mut paragraphs = String::new();
         for child in &definition.children {
             self.prev_space = true;
-            let inner = match child.kind {
-                BlockKind::Paragraph => self.inlines(&child.inlines, RunFmt::default()),
-                _ => {
-                    let text = block_text(self.src, child);
-                    self.text_run(RunFmt::default(), &text)
-                }
+            let inner = if txt::is_paragraph(child) {
+                self.inlines(&child.inlines, RunFmt::default())
+            } else {
+                let text = block_text(self.src, child);
+                self.text_run(RunFmt::default(), &text)
             };
             paragraphs.push_str(&format!(
                 r#"<text:p text:style-name="Footnote">{inner}</text:p>"#
@@ -596,20 +612,17 @@ impl<'a, 'r> Writer<'a, 'r> {
                         "#{}",
                         self.anchors.get(anchor).map_or(anchor, String::as_str)
                     ),
-                    None => link.dest.clone(),
+                    None => from_inside_the_package(&link.dest),
                 };
                 format!(
                     r#"<text:a xlink:type="simple" xlink:href="{}" text:style-name="Internet_20_link">{inner}</text:a>"#,
                     attr(&target)
                 )
             }
-            InlineKind::Image(img) => self.image_run(img),
+            InlineKind::Image(img) => self.image_run(inline, img),
             InlineKind::WikiLink(_) => self.text_run(fmt, inline.content.get(src).unwrap_or("")),
             InlineKind::FootnoteRef { label } => self.footnote_ref(label),
-            InlineKind::InlineMath => {
-                let tex = inline.content.get(src).unwrap_or("").to_string();
-                self.math_run(&tex, false)
-            }
+            InlineKind::InlineMath { text } => self.math_run(text, false),
             InlineKind::HardBreak => self.line_break(),
             InlineKind::SoftBreak => self.text_run(fmt, " "),
             InlineKind::RawHtml => {
@@ -654,6 +667,18 @@ impl<'a, 'r> Writer<'a, 'r> {
         )
     }
 
+    /// A paragraph in the style of the quote or list it is in.
+    fn text_paragraph(&mut self, inlines: &[Inline], ctx: Ctx) {
+        let (parent, props) = if ctx.quote > 0 {
+            Self::quote_paragraph(ctx)
+        } else if ctx.in_list {
+            ("List_20_Contents", ParaProps::default())
+        } else {
+            ("Text_20_body", ParaProps::default())
+        };
+        self.paragraph(parent, props, inlines);
+    }
+
     fn block(&mut self, block: &'a Block, ctx: Ctx) {
         match &block.kind {
             BlockKind::Heading { level, .. } => {
@@ -674,16 +699,7 @@ impl<'a, 'r> Writer<'a, 'r> {
                     &inner,
                 );
             }
-            BlockKind::Paragraph => {
-                let (parent, props) = if ctx.quote > 0 {
-                    Self::quote_paragraph(ctx)
-                } else if ctx.in_list {
-                    ("List_20_Contents", ParaProps::default())
-                } else {
-                    ("Text_20_body", ParaProps::default())
-                };
-                self.paragraph(parent, props, &block.inlines);
-            }
+            BlockKind::Paragraph => self.text_paragraph(&block.inlines, ctx),
             BlockKind::List { ordered, start, .. } => self.list(block, *ordered, *start),
             BlockKind::BlockQuote => {
                 let inner = Ctx {
@@ -746,7 +762,7 @@ impl<'a, 'r> Writer<'a, 'r> {
                         self.element("text:p", "Text_20_body", ParaProps::default(), "", &run);
                     }
                 } else {
-                    self.paragraph("Text_20_body", ParaProps::default(), &block.inlines);
+                    self.text_paragraph(&block.inlines, ctx);
                 }
             }
             // list items are written by `list`; the rest is not part of the page
@@ -815,7 +831,7 @@ impl<'a, 'r> Writer<'a, 'r> {
             };
             let mut first = true;
             for child in &item.children {
-                if first && matches!(child.kind, BlockKind::Paragraph) {
+                if first && txt::is_paragraph(child) {
                     self.paragraph("List_20_Contents", ParaProps::default(), &child.inlines);
                 } else {
                     if first {
@@ -1105,17 +1121,10 @@ pub fn export_odt(
                 .or_insert(block);
         }
     }
-    let mut used: HashMap<String, usize> = HashMap::new();
-    for block in document.iter_blocks() {
-        if matches!(block.kind, BlockKind::Heading { .. }) {
-            let mut text = String::new();
-            inline_text(markdown, &block.inlines, &mut text);
-            let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let slug = unique_slug(&title, &mut used);
-            let name = format!("_ssw_h{}", writer.heading_bookmarks.len() + 1);
-            writer.anchors.insert(slug, name.clone());
-            writer.heading_bookmarks.insert(block.range.start, name);
-        }
+    for (index, (range, slug)) in heading_anchors(&document, markdown).into_iter().enumerate() {
+        let name = format!("_ssw_h{}", index + 1);
+        writer.anchors.insert(slug, name.clone());
+        writer.heading_bookmarks.insert(range.start, name);
     }
     writer.blocks(&document.blocks, Ctx::default());
     if writer.pending_break {
@@ -1657,13 +1666,18 @@ mod tests {
 
     #[test]
     fn links_use_bookmarks_for_headings() {
-        let xml = content("# One\n\n[a](https://e.com/x?a=1&b=2) [b](#one) [c](#nope)\n");
+        let xml = content(
+            "# One\n\n[a](https://e.com/x?a=1&b=2) [b](#one) [c](#nope) [d](sub/x.md) [e](/x.md) [f]()\n",
+        );
         assert_has(
             &xml,
             &[
                 r#"xlink:href="https://e.com/x?a=1&amp;b=2" text:style-name="Internet_20_link""#,
                 r##"xlink:href="#_ssw_h1""##,
                 r##"xlink:href="#nope""##,
+                r#"xlink:href="../sub/x.md""#,
+                r#"xlink:href="/x.md""#,
+                r#"xlink:href="" "#,
             ],
         );
     }
@@ -1724,6 +1738,8 @@ mod tests {
                 ">bad</text:span>",
             ],
         );
+        let cell = content("| $\\|bad\\|$ |\n| - |\n");
+        assert_has(&cell, &[">|bad|</text:span>"]);
     }
 
     #[test]
@@ -1796,6 +1812,29 @@ mod tests {
         let src = "- one\n- two\n";
         let document = parse_document(src);
         assert_eq!(block_text(src, &document.blocks[0]), "one two");
+    }
+
+    #[test]
+    fn heading_links_use_the_titles_of_the_outline() {
+        // alt text counts, repeated spaces do not
+        let xml = content("# ![Logo](x.png)  A   b\n\n[h](#logo-a-b)\n");
+        assert_has(&xml, &["xlink:href=\"#_ssw_h1\""]);
+    }
+
+    #[test]
+    fn footnotes_keep_the_text_of_code_math_and_tables() {
+        let xml = content(
+            "x[^1]\n\n[^1]: a\n\n    ```\n    one\n    two\n    ```\n\n    $$\n    q\n    $$\n\n    | h |\n    | - |\n    | c |\n\n    <p>tag</p>\n",
+        );
+        assert_has(
+            &xml,
+            &[
+                "one<text:line-break/>two</text:p>",
+                r#"<text:p text:style-name="Footnote">q</text:p>"#,
+                "h<text:line-break/>c",
+                "&lt;p&gt;tag&lt;/p&gt;",
+            ],
+        );
     }
 
     #[test]

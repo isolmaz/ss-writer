@@ -6,19 +6,30 @@
 //! indented by two spaces (a callout starts with its title); code and math keep their source
 //! lines; footnote references appear as `[label]` and each definition as `[label] text`.
 
-use ssw_core::markdown::ast::{Alignment, Block, BlockKind, Inline, InlineKind, Table};
+use ssw_core::markdown::ast::{Alignment, Block, BlockKind, Image, Inline, InlineKind, Table};
 use ssw_core::markdown::{parse_document, unescape_markdown};
 
 /// Plain-text rendering of Markdown source.
 pub fn markdown_to_text(src: &str) -> String {
     let doc = parse_document(src);
-    let body = join_blocks(&doc.blocks, src, "\n\n");
+    let body = join_blocks(&doc.blocks, src, "\n\n", true);
     let trimmed = body.trim_matches('\n');
     if trimmed.is_empty() {
         String::new()
     } else {
         format!("{trimmed}\n")
     }
+}
+
+/// The alternative text of the image `node`: the text of its inline content, which only an HTML
+/// `<img>` does not have.
+pub(crate) fn alt_text(node: &Inline, image: &Image, src: &str) -> String {
+    if node.children.is_empty() {
+        return unescape_markdown(image.alt.get(src).unwrap_or(""));
+    }
+    let mut alt = String::new();
+    inline_plain(&node.children, src, " ", false, &mut alt);
+    alt
 }
 
 /// Appends the reader-visible text of `inlines`; both kinds of line break become `soft`.
@@ -33,11 +44,11 @@ pub(crate) fn inline_plain(
     for n in inlines {
         match &n.kind {
             InlineKind::Text | InlineKind::RawHtml => out.push_str(n.range.get(src).unwrap_or("")),
-            InlineKind::Escape | InlineKind::InlineMath | InlineKind::WikiLink(_) => {
+            InlineKind::Escape | InlineKind::WikiLink(_) => {
                 out.push_str(n.content.get(src).unwrap_or(""));
             }
             InlineKind::Entity { decoded } => out.push_str(decoded),
-            InlineKind::Code { text } => out.push_str(text),
+            InlineKind::Code { text } | InlineKind::InlineMath { text } => out.push_str(text),
             InlineKind::Emphasis
             | InlineKind::Strong
             | InlineKind::Underline
@@ -70,10 +81,10 @@ fn plain(inlines: &[Inline], src: &str) -> String {
 }
 
 /// Renders each block and joins the non-empty results with `sep`.
-fn join_blocks(blocks: &[Block], src: &str, sep: &str) -> String {
+fn join_blocks(blocks: &[Block], src: &str, sep: &str, rules: bool) -> String {
     let parts: Vec<String> = blocks
         .iter()
-        .map(|b| block_text(b, src))
+        .map(|b| block_text(b, src, rules))
         .filter(|s| !s.is_empty())
         .collect();
     parts.join(sep)
@@ -95,7 +106,20 @@ fn prefix_lines(text: &str, first: &str, rest: &str) -> String {
     lines.join("\n")
 }
 
-fn block_text(b: &Block, src: &str) -> String {
+/// Whether a block is written like a paragraph: an HTML block that is a lone `<img>` tag is a
+/// picture.
+pub(crate) fn is_paragraph(b: &Block) -> bool {
+    match b.kind {
+        BlockKind::Paragraph => true,
+        BlockKind::HtmlBlock(_) => !b.inlines.is_empty(),
+        _ => false,
+    }
+}
+
+/// Plain text of one block and its children. `rules` draws thematic breaks and the line under a
+/// table header with dashes, for output that is nothing but text; in the text of a document they
+/// would read as words.
+pub(crate) fn block_text(b: &Block, src: &str, rules: bool) -> String {
     match &b.kind {
         BlockKind::Heading { .. } | BlockKind::Paragraph => plain(&b.inlines, src),
         BlockKind::List {
@@ -115,21 +139,21 @@ fn block_text(b: &Block, src: &str) -> String {
                 if let BlockKind::ListItem { task: Some(t), .. } = &item.kind {
                     marker.push_str(if t.checked { "[x] " } else { "[ ] " });
                 }
-                let body = join_blocks(&item.children, src, sep);
+                let body = join_blocks(&item.children, src, sep, rules);
                 let indent = " ".repeat(marker.chars().count());
                 items.push(prefix_lines(&body, &marker, &indent));
             }
             items.join(sep)
         }
         BlockKind::ListItem { .. } | BlockKind::BlockQuote => {
-            prefix_lines(&join_blocks(&b.children, src, "\n\n"), "  ", "  ")
+            prefix_lines(&join_blocks(&b.children, src, "\n\n", rules), "  ", "  ")
         }
         BlockKind::Callout { kind, title, .. } => {
             let head = match title.and_then(|t| t.get(src)) {
                 Some(t) => t.to_string(),
                 None => kind.keyword().to_string(),
             };
-            let body = join_blocks(&b.children, src, "\n\n");
+            let body = join_blocks(&b.children, src, "\n\n", rules);
             if body.is_empty() {
                 head
             } else {
@@ -138,8 +162,8 @@ fn block_text(b: &Block, src: &str) -> String {
         }
         BlockKind::CodeBlock(cb) => cb.text(src).trim_end_matches('\n').to_string(),
         BlockKind::MathBlock(m) => m.text(src),
-        BlockKind::Table(t) => table_text(t, src),
-        BlockKind::ThematicBreak => "---".to_string(),
+        BlockKind::Table(t) => table_text(t, src, rules),
+        BlockKind::ThematicBreak if rules => "---".to_string(),
         BlockKind::HtmlBlock(h) => {
             if b.inlines.is_empty() {
                 h.text(src).trim_end_matches('\n').to_string()
@@ -148,16 +172,17 @@ fn block_text(b: &Block, src: &str) -> String {
             }
         }
         BlockKind::FootnoteDefinition { label } => {
-            let body = join_blocks(&b.children, src, "\n\n");
+            let body = join_blocks(&b.children, src, "\n\n", rules);
             prefix_lines(&body, &format!("[{label}] "), "    ")
         }
         BlockKind::FrontMatter { .. }
         | BlockKind::LinkReferenceDefinition(_)
+        | BlockKind::ThematicBreak
         | BlockKind::PageBreak => String::new(),
     }
 }
 
-fn table_text(t: &Table, src: &str) -> String {
+fn table_text(t: &Table, src: &str, rules: bool) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for row in std::iter::once(&t.header).chain(t.rows.iter()) {
         rows.push(
@@ -208,7 +233,7 @@ fn table_text(t: &Table, src: &str) -> String {
     let mut lines = Vec::with_capacity(rows.len() + 1);
     for (i, row) in rows.iter().enumerate() {
         lines.push(format_row(row));
-        if i == 0 {
+        if i == 0 && rules {
             let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
             lines.push(rule.join("  "));
         }
@@ -259,13 +284,23 @@ mod tests {
         for (md, expected) in table {
             assert_eq!(markdown_to_text(md), *expected, "{md:?}");
         }
+        let cell = markdown_to_text("| $\\|x\\|$ |\n| - |\n");
+        assert_eq!(cell.lines().next(), Some("|x|"));
     }
 
     #[test]
     fn a_list_item_rendered_on_its_own_is_indented_like_a_quote() {
         let md = "- a\n- b";
         let doc = parse_document(md);
-        assert_eq!(block_text(&doc.blocks[0].children[1], md), "  b");
+        assert_eq!(block_text(&doc.blocks[0].children[1], md, true), "  b");
+    }
+
+    #[test]
+    fn text_without_rules_has_only_the_words_of_the_document() {
+        let md = "> | h |\n> |---|\n> | c |\n>\n> ---\n>\n> x";
+        let doc = parse_document(md);
+        assert_eq!(block_text(&doc.blocks[0], md, false), "  h\n  c\n\n  x");
+        assert_eq!(markdown_to_text(md), "  h\n  -\n  c\n\n  ---\n\n  x\n");
     }
 
     #[test]

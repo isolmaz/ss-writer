@@ -17,7 +17,9 @@ use crate::geometry::{CornerRadii, Insets, Point, Rect};
 use crate::input::{Cursor, KeyEvent, WheelEvent, vk};
 use crate::text::FontWeight;
 use crate::widget::{AccessCx, EventCx, PaintCx, WidgetId};
-use crate::widgets::{FONT_SIZE, ICON_SIZE, draw_left_centered, focus_ring, glyph, ui_style};
+use crate::widgets::{
+    FONT_SIZE, ICON_SIZE, draw_left_centered, focus_ring, glyph, text_on_fill, ui_style,
+};
 
 /// Height of one row.
 pub const ROW_HEIGHT: f32 = 32.0;
@@ -140,6 +142,8 @@ pub struct RowList {
     selected: Option<usize>,
     hover: Option<usize>,
     first: usize,
+    /// The part of a row the wheel turned beyond the last whole one.
+    wheel_rest: f32,
     max_rows: usize,
     bounds: Rect,
 }
@@ -156,6 +160,7 @@ impl RowList {
             selected: None,
             hover: None,
             first: 0,
+            wheel_rest: 0.0,
             max_rows,
             bounds: Rect::ZERO,
         }
@@ -229,10 +234,14 @@ impl RowList {
         self.rows.len().min(self.max_rows) as f32 * ROW_HEIGHT
     }
 
-    /// Assigns the final bounds and keeps the first row in view valid.
+    /// Assigns the final bounds. The selection is brought into view when the number of rows that
+    /// fit changed; otherwise the list stays where the wheel left it.
     pub fn arrange(&mut self, bounds: Rect) {
+        let capacity = self.capacity();
         self.bounds = bounds;
-        self.fit();
+        if self.capacity() != capacity {
+            self.fit();
+        }
     }
 
     /// Number of rows that fit in the bounds (at least one).
@@ -339,17 +348,22 @@ impl RowList {
         moved
     }
 
-    /// Handles a wheel event over the list. Returns whether the list scrolled.
+    /// Handles a wheel event. Returns whether it is over the list, which then keeps it also at an
+    /// end: what is behind the list does not scroll instead.
     pub fn wheel(&mut self, event: &WheelEvent) -> bool {
         if !self.bounds.contains(event.position) {
             return false;
         }
-        let rows = if event.precise {
-            -event.delta.y / ROW_HEIGHT
-        } else {
-            -event.delta.y * ROWS_PER_NOTCH
-        };
-        self.scroll_by(rows.round() as isize)
+        let rows = self.wheel_rest
+            - if event.precise {
+                event.delta.y / ROW_HEIGHT
+            } else {
+                event.delta.y * ROWS_PER_NOTCH
+            };
+        self.wheel_rest = rows.fract();
+        self.scroll_by(rows.trunc() as isize);
+        self.hover_at(event.position);
+        true
     }
 
     /// Handles a navigation key: Up/Down move (wrapping), Page Up/Down move by a page, Home/End
@@ -444,7 +458,9 @@ impl RowList {
             } else if self.hover == Some(index) && row.selectable() {
                 canvas.fill_rounded_rect(pill, CornerRadii::uniform(radius), tokens.hover_bg);
             }
-            self.paint_row(cx, canvas, row, rect);
+            let on_fill =
+                self.selected == Some(index) || (self.hover == Some(index) && row.selectable());
+            self.paint_row(cx, canvas, row, rect, on_fill);
             if cx.is_focused() && self.selected == Some(index) {
                 focus_ring::paint(canvas, pill, radius, cx.theme);
             }
@@ -469,7 +485,15 @@ impl RowList {
         }
     }
 
-    fn paint_row(&self, cx: &PaintCx, canvas: &mut dyn Canvas, row: &Row, rect: Rect) {
+    /// Draws the texts of `row`; `on_fill` when it has the selected or the hover fill.
+    fn paint_row(
+        &self,
+        cx: &PaintCx,
+        canvas: &mut dyn Canvas,
+        row: &Row,
+        rect: Rect,
+        on_fill: bool,
+    ) {
         let tokens = &cx.theme.tokens;
         let base = ui_style(cx.theme, FONT_SIZE);
         let layout = |text: &str, weight: FontWeight| {
@@ -488,6 +512,11 @@ impl RowList {
         };
         let (text_color, muted_color) = if row.disabled {
             (tokens.text_disabled, tokens.text_disabled)
+        } else if on_fill {
+            (
+                text_on_fill(cx.theme, tokens.text),
+                text_on_fill(cx.theme, tokens.text_muted),
+            )
         } else {
             (tokens.text, tokens.text_muted)
         };
@@ -502,7 +531,7 @@ impl RowList {
                 glyph,
                 IconFont::SegoeFluent,
                 ICON_SIZE * 0.75,
-                tokens.text_muted,
+                muted_color,
                 Point::new(left + 6.0, rect.center().y),
             );
             left += ICON_SIZE;
@@ -548,6 +577,8 @@ impl RowList {
                 self.slot_rect(index - self.first),
             );
             node.state.selected = self.selected == Some(index);
+            node.state.focusable = cx.is_focusable() && row.selectable();
+            node.state.focused = cx.is_focused() && self.selected == Some(index);
             node.state.expanded = row.expanded;
             node.state.disabled = row.disabled;
             node.patterns.selection_item = row.selectable();
@@ -573,8 +604,14 @@ impl RowList {
         let index = self.ids.iter().position(|id| *id == item)?;
         let expanded = self.rows[index].expanded;
         match action {
-            AccessAction::Select => self.select(index).then_some(RowOutcome::Selected),
-            AccessAction::Invoke => Some(RowOutcome::Click(self.click_of(index))),
+            AccessAction::Select | AccessAction::Focus => {
+                self.select(index).then_some(RowOutcome::Selected)
+            }
+            // Like a click: the owner of the list acts on the selected row.
+            AccessAction::Invoke => {
+                self.select(index);
+                Some(RowOutcome::Click(self.click_of(index)))
+            }
             AccessAction::Expand if expanded == Some(false) => {
                 Some(RowOutcome::Click(RowClick::Header(index)))
             }
@@ -591,7 +628,7 @@ mod tests {
     use super::*;
     use crate::canvas::{DrawOp, RecordingCanvas};
     use crate::input::Modifiers;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
 
     fn list_of(rows: Vec<Row>, height: f32) -> RowList {
         let mut list = RowList::new("Results", 10);
@@ -749,9 +786,60 @@ mod tests {
         assert_eq!(list.first_visible(), 2);
         assert!(wheel(&mut list, inside, -1.0, false));
         assert_eq!(list.first_visible(), 5);
-        assert!(!wheel(&mut list, inside, -1.0, false));
+        // At its end the list keeps the event from what is behind it.
+        assert!(wheel(&mut list, inside, -1.0, false));
         assert_eq!(list.first_visible(), 5);
         assert_eq!(list.selected(), Some(0));
+        // The next layout leaves the list there; a list with another height shows the selection.
+        list.arrange(list.bounds());
+        assert_eq!(list.first_visible(), 5);
+        list.arrange(Rect::new(10.0, 20.0, 200.0, 128.0));
+        assert_eq!(list.first_visible(), 0);
+    }
+
+    #[test]
+    fn small_wheel_steps_add_up_to_rows_and_move_the_hover_along() {
+        let mut list = list_of(plain(8), 96.0);
+        let inside = Point::new(50.0, 25.0);
+        list.hover_at(inside);
+        for _ in 0..3 {
+            wheel(&mut list, inside, -8.0, true);
+            assert_eq!(list.first_visible(), 0);
+        }
+        wheel(&mut list, inside, -8.0, true);
+        assert_eq!(list.first_visible(), 1);
+        assert_eq!(list.hover, Some(1));
+    }
+
+    #[test]
+    fn the_selected_and_the_hovered_row_are_readable_in_high_contrast() {
+        let mut harness = Harness::new();
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        let rows = ["a", "b", "c"].map(|label| Row {
+            detail: format!("{label}!"),
+            ..Row::new(label)
+        });
+        let mut list = list_of(rows.to_vec(), 96.0);
+        list.hover_at(Point::new(20.0, 20.0 + 1.5 * ROW_HEIGHT));
+        let canvas = paint(&harness, &list, None);
+        for text in ["a", "a!", "b", "b!"] {
+            assert_eq!(text_color(&canvas, text), Some(tokens.hover_text), "{text}");
+        }
+        assert_eq!(text_color(&canvas, "c"), Some(tokens.text));
+        assert_eq!(text_color(&canvas, "c!"), Some(tokens.text_muted));
+    }
+
+    #[test]
+    fn invoking_a_row_selects_it_like_a_click() {
+        let mut list = list_of(plain(3), 96.0);
+        assert_eq!(list.selected(), Some(0));
+        let third = list.ids[2];
+        assert_eq!(
+            list.perform_item(third, &AccessAction::Invoke),
+            Some(RowOutcome::Click(RowClick::Item(2)))
+        );
+        assert_eq!(list.selected(), Some(2));
     }
 
     #[test]

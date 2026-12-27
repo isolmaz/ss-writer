@@ -381,10 +381,9 @@ impl Renderer<'_> {
                 escape(label, &mut self.out);
                 self.out.push_str("</a></sup>");
             }
-            InlineKind::InlineMath => {
+            InlineKind::InlineMath { text } => {
                 self.out.push_str("<span class=\"math\">");
-                let t = self.text(inline.content).to_string();
-                escape(&t, &mut self.out);
+                escape(text, &mut self.out);
                 self.out.push_str("</span>");
             }
             InlineKind::HardBreak => self.out.push_str("<br />\n"),

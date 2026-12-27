@@ -251,6 +251,48 @@ fn a_change_in_the_window_reaches_the_editors_and_is_written_after_the_debounce(
 }
 
 #[test]
+fn the_sidebar_font_size_reaches_every_window_at_once() {
+    let fx = fixture(Some(r#"{"appearance":{"sidebar_font_size":24}}"#));
+    // The folder of the settings file: one row is enough.
+    let folder = fx.file.parent().unwrap();
+    let first = Rc::clone(&fx.controller.windows()[0]);
+    fx.controller
+        .run_command(first.id, CommandId::FileNewWindow);
+    let row_heights = || -> Vec<f32> {
+        let windows = fx.controller.windows();
+        windows
+            .iter()
+            .map(|cell| {
+                let view = cell.view.borrow();
+                view.sidebar().expect("a workspace").row_rect(0).height
+            })
+            .collect()
+    };
+    for window in &fx.controller.windows() {
+        fx.controller.show_workspace(window, folder);
+    }
+    assert_eq!(row_heights(), [47.0, 47.0]);
+    let _cell = fx.controller.create_settings(setup());
+    change(
+        &fx,
+        SettingsSection::Appearance,
+        FieldId::SidebarFontSize,
+        AccessAction::SetValue("13".to_owned()),
+    );
+    assert_eq!(row_heights(), [32.0, 32.0]);
+    // Sidebars that are built later have the size too: the one of a folder opened in a window
+    // that was there, and the one of a new window.
+    fx.controller.show_workspace(&first, folder);
+    assert_eq!(row_heights(), [32.0, 32.0]);
+    fx.controller
+        .run_command(first.id, CommandId::FileNewWindow);
+    let newest = fx.controller.windows().pop().unwrap();
+    assert!(newest.view.borrow().sidebar().is_none());
+    fx.controller.show_workspace(&newest, folder);
+    assert_eq!(row_heights(), [32.0, 32.0, 32.0]);
+}
+
+#[test]
 fn closing_the_window_writes_a_pending_change_at_once() {
     let fx = fixture(None);
     let _cell = fx.controller.create_settings(setup());

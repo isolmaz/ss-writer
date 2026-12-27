@@ -977,20 +977,20 @@ impl DWriteLayout {
         Ok(())
     }
 
-    /// Sets the drawing effects so only runs of `shift` are visible.
+    /// Sets the drawing effects so only text of `shift` is visible.
     fn apply_runs(
         &self,
         shift: f32,
         hidden: &ID2D1SolidColorBrush,
         brush_for: &mut dyn FnMut(Color) -> Result<ID2D1SolidColorBrush, WinError>,
     ) -> Result<(), WinError> {
-        self.set_effect(None, 0, self.map.utf16_len() as u32)?;
+        // Text outside of every run has no shift.
+        let rest = (shift != 0.0).then_some(hidden);
+        self.set_effect(rest, 0, self.map.utf16_len() as u32)?;
         for run in &self.runs {
             if run.shift == shift {
-                if let Some(color) = run.color {
-                    let brush = brush_for(color)?;
-                    self.set_effect(Some(&brush), run.start, run.length)?;
-                }
+                let brush = run.color.map(&mut *brush_for).transpose()?;
+                self.set_effect(brush.as_ref(), run.start, run.length)?;
             } else {
                 self.set_effect(Some(hidden), run.start, run.length)?;
             }
@@ -1018,9 +1018,8 @@ impl DWriteLayout {
     /// at least one line.
     fn line_at(&self, y: f32) -> usize {
         self.lines
-            .iter()
-            .rposition(|line| line.top <= y + LINE_EPSILON)
-            .unwrap_or(0)
+            .partition_point(|line| line.top <= y + LINE_EPSILON)
+            .saturating_sub(1)
     }
 
     /// The caret rectangle of a UTF-16 position: its x from DirectWrite, its vertical extent the
@@ -1320,16 +1319,22 @@ impl TextLayout for DWriteLayout {
         if filled.is_err() {
             return Vec::new();
         }
-        let mut per_line: Vec<(usize, Rect)> = Vec::new();
-        for metric in metrics.iter().take(count as usize) {
-            let rect = Rect::new(metric.left, metric.top, metric.width, metric.height);
-            let line = self.line_at(metric.top + metric.height / 2.0);
-            match per_line.iter_mut().find(|(index, _)| *index == line) {
-                Some((_, existing)) => *existing = existing.union(rect),
-                None => per_line.push((line, rect)),
-            }
-        }
+        let mut per_line: Vec<(usize, Rect)> = metrics
+            .iter()
+            .take(count as usize)
+            .map(|metric| {
+                let rect = Rect::new(metric.left, metric.top, metric.width, metric.height);
+                (self.line_at(metric.top + metric.height / 2.0), rect)
+            })
+            .collect();
         per_line.sort_by_key(|(line, _)| *line);
+        per_line.dedup_by(|(line, rect), (kept_line, kept)| {
+            let same = line == kept_line;
+            if same {
+                *kept = kept.union(*rect);
+            }
+            same
+        });
         per_line
             .into_iter()
             .map(|(line, rect)| {
@@ -2460,10 +2465,10 @@ mod tests {
                 },
             )
             .unwrap();
-            // Effects: one reset and one per run in the unshifted pass (4), a reset and the
-            // runs that are hidden or colored in the raised pass (3); the raised runs' two
-            // rectangle lookups of two calls each only shrink the clip.
-            assert_eq!((aborted, shrunk), (7, 4));
+            // Effects: one for the whole text and one per run, in the unshifted pass and in the
+            // raised pass (4 each); the raised runs' two rectangle lookups of two calls each
+            // only shrink the clip.
+            assert_eq!((aborted, shrunk), (8, 4));
             assert!(reddish(&target) > 0, "the layout still draws");
         }
     }

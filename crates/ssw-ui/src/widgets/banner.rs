@@ -21,6 +21,8 @@ const PADDING: f32 = 16.0;
 const GAP: f32 = 8.0;
 /// Side of the close button.
 const CLOSE_SIZE: f32 = 32.0;
+/// Space above and below the title and the message when they are on two lines.
+const STACKED_INSET: f32 = 4.0;
 
 /// How serious the message is; selects the icon and colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,17 +262,38 @@ impl Widget for Banner {
             f32::INFINITY,
         );
         let x = self.bounds.x + PADDING + ICON_SIZE + GAP + 4.0;
-        super::draw_left_centered(canvas, title.as_ref(), x, self.bounds, tokens.text);
-        if !self.message.is_empty() {
-            let message = super::layout_line(cx.text, cx.theme, &self.message, FONT_SIZE);
+        let end = self
+            .buttons()
+            .next()
+            .map_or(self.bounds.right(), |button| button.bounds().x)
+            - GAP;
+        let room = Rect::new(x, self.bounds.y, (end - x).max(0.0), self.bounds.height);
+        let message = (!self.message.is_empty())
+            .then(|| super::layout_line(cx.text, cx.theme, &self.message, FONT_SIZE));
+        let beside = x + title.size().width + GAP;
+        let one_line = message
+            .as_ref()
+            .is_none_or(|message| beside + message.size().width <= end);
+        let (title_row, message_row, message_x) = if one_line {
+            (room, room, beside)
+        } else {
+            // Too narrow for one line: the message goes below the title.
+            let height = (room.height - 2.0 * STACKED_INSET) / 2.0;
+            let top = Rect::new(x, room.y + STACKED_INSET, room.width, height);
+            (top, top.translate(0.0, height), x)
+        };
+        canvas.push_clip_rect(room);
+        super::draw_left_centered(canvas, title.as_ref(), x, title_row, tokens.text);
+        if let Some(message) = message {
             super::draw_left_centered(
                 canvas,
                 message.as_ref(),
-                x + title.size().width + GAP,
-                self.bounds,
+                message_x,
+                message_row,
                 tokens.text_muted,
             );
         }
+        canvas.pop_clip();
         for button in self.buttons() {
             button.paint(&cx.for_widget(button.id()), canvas);
         }
@@ -409,6 +432,40 @@ mod tests {
             assert_eq!(canvas.texts(), vec!["t"]);
             assert_eq!(other.severity(), severity);
         }
+    }
+
+    #[test]
+    fn kit_banner_text_stays_clear_of_the_buttons_when_it_is_narrow() {
+        let (mut harness, mut banner, _) = setup();
+        let texts = |harness: &mut Harness, banner: &Banner| -> Vec<Rect> {
+            harness
+                .paint(banner)
+                .ops()
+                .filter_map(|op| match op {
+                    DrawOp::Text { origin, size, .. } => {
+                        Some(Rect::from_origin_size(*origin, *size))
+                    }
+                    _ => None,
+                })
+                .take(2)
+                .collect()
+        };
+        // Title and message, side by side while they fit.
+        let wide = texts(&mut harness, &banner);
+        assert_eq!(wide[0].y, wide[1].y);
+        assert_eq!(wide[1].x, wide[0].right() + 8.0);
+        // Below each other when they do not, and clipped before the first button.
+        harness.arrange(&mut banner, Rect::new(0.0, 0.0, 420.0, 48.0));
+        let narrow = texts(&mut harness, &banner);
+        assert_eq!(narrow[0].x, narrow[1].x);
+        assert!(narrow[1].y >= narrow[0].bottom());
+        assert!(narrow[0].y >= 0.0 && narrow[1].bottom() <= 48.0);
+        let button = banner.actions[0].bounds();
+        assert!(
+            harness.paint(&banner).ops().any(
+                |op| matches!(op, DrawOp::PushClipRect(clip) if clip.right() == button.x - 8.0)
+            )
+        );
     }
 
     #[test]

@@ -12,6 +12,10 @@ media-image = Image
 media-image-named = Image: { $alt }
 media-attachment-named = Attachment: { $name }
 
+# Attachment chip: size and date of the file, and the type label of a file without an extension.
+media-attachment-detail = { $size } · { $date }
+media-attachment-file = FILE
+
 # Shown under the source of a Mermaid diagram that cannot be drawn.
 media-mermaid-unsupported = Unsupported diagram
 

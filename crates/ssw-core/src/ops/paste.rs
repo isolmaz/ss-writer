@@ -66,6 +66,18 @@ fn in_link_label(ctx: Ctx<'_>, range: TextRange) -> bool {
         .any(|node| matches!(node.kind, InlineKind::Link(_)) && node.content.contains_range(range))
 }
 
+/// Length of the container prefix (quote markers, indentation, list markers) of the line holding
+/// `offset`. An empty item counts even where the parser reads it as text; `2024.` at the start of
+/// a line inside a paragraph is text.
+fn container_len(ctx: Ctx<'_>, offset: usize) -> usize {
+    let line = ctx.line_of(offset);
+    if bare_item(ctx, offset).is_some() {
+        container_prefix_len(&ctx.line_text(line))
+    } else {
+        ctx.content_start(line) - ctx.line_range(line).start
+    }
+}
+
 /// Pastes Markdown that was converted from rich content. Inside a quote or list item, every
 /// line after the first gets the container prefix of the caret line; pasting a list onto an empty
 /// item replaces that item. Code and math blocks take the text literally. Ordered lists are
@@ -79,7 +91,7 @@ pub fn paste_markdown(ctx: Ctx<'_>, markdown: &str) -> Transaction {
     let line_text = ctx.slice(line);
     let before = range.start - line.start;
     let mut start = range.start;
-    let mut prefix = continuation_of(&line_text[..container_prefix_len(&line_text).min(before)]);
+    let mut prefix = continuation_of(&line_text[..container_len(ctx, range.start).min(before)]);
     if range.is_empty()
         && list_marker_len(markdown).is_some()
         && let Some(bare) = bare_item(ctx, range.start)
@@ -122,7 +134,7 @@ pub fn paste_code(ctx: Ctx<'_>, code: &str) -> Transaction {
         range.end,
         ctx.line_range(ctx.line_of(range.end)).end,
     ));
-    let container = container_prefix_len(&before);
+    let container = container_len(ctx, range.start).min(before.len());
     let prefix = continuation_of(&before[..container]);
     let mut text = String::new();
     if !before[container..].trim().is_empty() {
@@ -244,6 +256,9 @@ mod tests {
             ("- a\n  - b‸", "x\ny", "- a\n  - bx\n    y‸"),
             ("1. a‸", "x\ny", "1. ax\n   y‸"),
             ("‸", "# T\n\nbody", "# T\n\nbody‸"),
+            // A number in front of paragraph text is no list marker, an empty item is one.
+            ("text\n2024. a‸", "x\n\ny", "text\n2024. ax\n\ny‸"),
+            ("- a\n  - ‸", "x\ny", "- a\n  - x\n    y‸"),
         ] {
             check(before, after, |c| Some(paste_markdown(c, md)));
         }
@@ -297,6 +312,7 @@ mod tests {
             ("- ‸", "x", "- ```\n  x\n  ```‸"),
             ("- text‸", "x", "- text\n  ```\n  x\n  ```‸"),
             ("1. ‸", "x", "1. ```\n   x\n   ```‸"),
+            ("text\n2024. a‸", "x", "text\n2024. a\n```\nx\n```‸"),
         ] {
             check(before, after, |c| Some(paste_code(c, code)));
         }

@@ -3,7 +3,9 @@
 //! Chapters are cut at level-1 headings (content before the first one forms its own chapter;
 //! a document without level-1 headings is a single chapter). The table of contents lists the
 //! chapters with their level 2–6 headings nested below. Local images become resources under
-//! `images/`; math and diagrams are inline SVG.
+//! `images/`; math and diagrams are inline SVG. EPUB 3 has no pictures outside the archive and no
+//! links to files it does not contain: such an image is shown as its alternative text (linked to
+//! the image when that is on the web) and such a link as its text.
 //!
 //! Layout: `mimetype` (stored, first), `META-INF/container.xml`, and under `OEBPS/` the package
 //! document `content.opf`, the EPUB 3 navigation document `nav.xhtml`, the EPUB 2 `toc.ncx`,
@@ -54,6 +56,8 @@ struct Page {
     href: String,
     title: String,
     xhtml: String,
+    /// The page has inline SVG, which the manifest must declare.
+    svg: bool,
     /// Level 2–6 headings of the chapter: (level, `href#id`, text).
     toc: Vec<(u8, String, String)>,
 }
@@ -84,6 +88,11 @@ fn chapter_ranges(blocks: &[Block]) -> Vec<(usize, usize)> {
         ranges.push((*start, end));
     }
     ranges
+}
+
+/// File name of the chapter with the given index.
+fn chapter_href(index: usize) -> String {
+    format!("chapter_{}.xhtml", index + 1)
 }
 
 fn file_stem(file_name: &str) -> &str {
@@ -198,9 +207,10 @@ fn package_opf(meta: &Meta<'_>, pages: &[Page], resources: &[ImageResource]) -> 
     o.push_str("<item id=\"css\" href=\"stylesheet.css\" media-type=\"text/css\" />\n");
     for (i, page) in pages.iter().enumerate() {
         o.push_str(&format!(
-            "<item id=\"chapter_{}\" href=\"{}\" media-type=\"application/xhtml+xml\" />\n",
+            "<item id=\"chapter_{}\" href=\"{}\" media-type=\"application/xhtml+xml\"{} />\n",
             i + 1,
-            page.href
+            page.href,
+            if page.svg { " properties=\"svg\"" } else { "" }
         ));
     }
     for (i, res) in resources.iter().enumerate() {
@@ -357,15 +367,13 @@ fn build(
     opts: &EpubOptions,
 ) -> Result<Vec<u8>, EpubError> {
     let doc = parse_document(src);
-    let mut renderer = Renderer::new(
-        &doc.blocks,
-        src,
-        provider,
-        Flavor::Xhtml,
-        ImageMode::Resources,
-    );
+    let mut renderer = Renderer::new(&doc, src, provider, Flavor::Xhtml, ImageMode::Resources);
+    let ranges = chapter_ranges(&doc.blocks);
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        renderer.place_headings(&doc.blocks[start..end], &chapter_href(i));
+    }
     let mut chapters = Vec::new();
-    for (start, end) in chapter_ranges(&doc.blocks) {
+    for (start, end) in ranges {
         let before = renderer.headings.len();
         let mut body = String::new();
         renderer.blocks(&doc.blocks[start..end], &mut body);
@@ -393,7 +401,7 @@ fn build(
         .iter()
         .enumerate()
         .map(|(i, chapter)| {
-            let href = format!("chapter_{}.xhtml", i + 1);
+            let href = chapter_href(i);
             let title = match chapter.headings.first() {
                 Some(h) if chapter.titled && !h.text.trim().is_empty() => h.text.trim().to_string(),
                 _ => book_title.clone(),
@@ -416,6 +424,8 @@ fn build(
                 href,
                 title,
                 xhtml,
+                // Text cannot look like a tag: its `<` is escaped.
+                svg: chapter.body.contains("<svg"),
                 toc,
             }
         })
@@ -631,6 +641,30 @@ mod tests {
         assert!(c1.contains("id=\"fn-1\"") && c1.contains("one"));
         let c2 = read(&epub, "OEBPS/chapter_2.xhtml");
         assert!(c2.contains("id=\"fn-1\"") && c2.contains("two"));
+    }
+
+    #[test]
+    fn links_between_chapters_name_the_file_of_the_heading() {
+        let md = "start [one](#one) [[#Sub b]]\n\n# One\n\n`href=\"#sub-b\"` [other](notes.md)\n\n# Two\n\n## Sub b\n\n[start](#one)";
+        let epub = export_epub(md, "a.md", &NoAssets, &EpubOptions::default()).unwrap();
+        let table = [
+            (
+                "OEBPS/chapter_1.xhtml",
+                "<p>start <a href=\"chapter_2.xhtml#one\">one</a> <a class=\"wikilink\" href=\"chapter_3.xhtml#sub-b\">Sub b</a></p>",
+            ),
+            (
+                "OEBPS/chapter_2.xhtml",
+                "<p><code>href=\"#sub-b\"</code> other</p>",
+            ),
+            (
+                "OEBPS/chapter_3.xhtml",
+                "<p><a href=\"chapter_2.xhtml#one\">start</a></p>",
+            ),
+        ];
+        for (name, expected) in table {
+            let page = read(&epub, name);
+            assert!(page.contains(expected), "{page}");
+        }
     }
 
     #[test]

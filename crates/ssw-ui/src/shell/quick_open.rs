@@ -496,7 +496,8 @@ impl Widget for QuickOpen {
             bounds.x + (bounds.width - width) / 2.0,
             bounds.y + TOP,
             width,
-            self.panel_height(),
+            // A low window shows fewer rows: the selected one must stay in view.
+            self.panel_height().min(bounds.height - TOP - PAD),
         );
         self.panel = panel;
         let inner = (panel.width - 2.0 * PAD).max(0.0);

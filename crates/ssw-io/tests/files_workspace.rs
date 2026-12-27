@@ -695,6 +695,48 @@ fn modified_events_adopt_the_case_reported_by_the_disk() {
 }
 
 #[test]
+fn an_entry_that_became_a_folder_can_be_opened_and_one_that_became_a_file_cannot() {
+    let (dir, mut ws) = watched_tree();
+    // Both changes arrive as one "modified" each: removed and created within the window.
+    let keep = dir.path().join("keep.md");
+    std::fs::remove_file(&keep).unwrap();
+    touch(&keep.join("inside.md"), "x");
+    assert!(ws.apply(&event(&keep, FsEventKind::Modified)).unwrap());
+    assert!(ws.node(&keep).unwrap().is_dir());
+    ws.load_children(&keep).unwrap();
+    assert_eq!(child_names(ws.node(&keep).unwrap()), ["inside.md"]);
+
+    let sub = dir.path().join("sub");
+    std::fs::remove_dir_all(&sub).unwrap();
+    touch(&sub, "now a file");
+    assert!(ws.apply(&event(&sub, FsEventKind::Modified)).unwrap());
+    let node = ws.node(&sub).unwrap();
+    assert!(!node.is_dir());
+    assert_eq!((node.size, &node.children), (10, &None));
+}
+
+#[test]
+fn events_find_names_with_special_letters_like_windows_does() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ısı.md", "isi.md", "çay.md"] {
+        touch(&dir.path().join(name), "x");
+    }
+    let mut ws = Workspace::open(real(), dir.path()).unwrap();
+    // Another file than `isi.md`, whatever a Unicode uppercase says.
+    let dotless = dir.path().join("ısı.md");
+    std::fs::remove_file(&dotless).unwrap();
+    assert!(ws.apply(&event(&dotless, FsEventKind::Removed)).unwrap());
+    assert!(ws.node(&dotless).is_none());
+    assert!(ws.node(&dir.path().join("isi.md")).is_some());
+    // The same file as `çay.md`.
+    let shouting = dir.path().join("ÇAY.MD");
+    assert!(ws.node(&shouting).is_some());
+    std::fs::remove_file(&shouting).unwrap();
+    assert!(ws.apply(&event(&shouting, FsEventKind::Removed)).unwrap());
+    assert_eq!(child_names(ws.tree()), ["isi.md"]);
+}
+
+#[test]
 fn events_outside_the_loaded_tree_are_ignored() {
     let (dir, mut ws) = watched_tree();
     let other = tempfile::tempdir().unwrap();

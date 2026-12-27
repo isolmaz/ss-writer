@@ -10,15 +10,15 @@ use std::cell::RefCell;
 use editor_common::{COLUMN_LEFT, Harness, close};
 use ssw_core::edit::{Edit, Selection, Transaction};
 use ssw_ui::access::AccessAction;
-use ssw_ui::canvas::DrawOp;
+use ssw_ui::canvas::{DrawOp, RecordingCanvas};
 use ssw_ui::editor::DocumentKind;
 use ssw_ui::editor::highlight::{Language, SyntaxColors, TokenKind};
-use ssw_ui::geometry::{Color, Point, Rect};
+use ssw_ui::geometry::{Color, Point, Rect, Size};
 use ssw_ui::input::{ImeEvent, Modifiers, vk};
 use ssw_ui::text::{
     InlineObject, MonoTextEngine, StyledRange, TextLayout, TextLayoutEngine, TextStyle,
 };
-use ssw_ui::widget::{LayoutCx, Widget};
+use ssw_ui::widget::{LayoutCx, PaintCx, Widget};
 use ssw_ui::widgets::Control;
 
 /// Characters of a long line: 800 DIPs at 8 DIPs each, far wider than the 352 DIP column.
@@ -444,4 +444,43 @@ fn an_ime_composition_inside_a_token_splits_it_and_stays_uncoloured() {
         "nothing is written before the commit"
     );
     h.ime(ImeEvent::End);
+}
+
+#[test]
+fn the_end_of_a_long_line_is_reachable_in_a_window_wider_than_the_column() {
+    // The 720 DIP column is centred in 1000 DIPs, so the text starts at 140 and 836 DIPs of it
+    // fit before the right margin: a line of 880 DIPs scrolls by 44.
+    let mut h = Harness::sized(&format!("{}\n", "x".repeat(110)), Size::new(1000.0, 200.0));
+    h.config(|config| {
+        config.document_kind = DocumentKind::PlainText;
+        config.wrap = false;
+    });
+    h.press(vk::END);
+    h.arrange();
+    let caret = h.view.caret_rect().expect("the caret is in view");
+    assert!(close(caret.x, 976.0), "{caret:?}");
+    assert!(close(text_x(&h), h.left - 44.0), "{}", text_x(&h));
+}
+
+#[test]
+fn repainting_only_the_part_beside_the_column_draws_the_long_lines_there() {
+    let mut h = Harness::sized(&long_lines(1), Size::new(1000.0, 200.0));
+    h.config(|config| {
+        config.document_kind = DocumentKind::PlainText;
+        config.wrap = false;
+    });
+    h.arrange();
+    // The column ends at 860, the 800 DIPs of text at 940.
+    let mut canvas = RecordingCanvas::new();
+    let cx = PaintCx::new(
+        h.view.id(),
+        &h.theme,
+        1.0,
+        &h.engine,
+        &h.focus,
+        &h.capture,
+        Some(Rect::new(900.0, 0.0, 30.0, 200.0)),
+    );
+    h.view.paint(&cx, &mut canvas);
+    assert_eq!(canvas.texts(), ["x".repeat(LONG)]);
 }

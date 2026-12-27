@@ -47,9 +47,9 @@ use windows::Win32::UI::TextServices::{
     TEXT_STORE_LOCK_FLAGS, TEXT_STORE_TEXT_CHANGE_FLAGS, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_ATTR_CONVERTED, TF_ATTR_FIXEDCONVERTED, TF_ATTR_INPUT, TF_ATTR_INPUT_ERROR,
     TF_ATTR_TARGET_CONVERTED, TF_ATTR_TARGET_NOTCONVERTED, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
-    TF_DA_ATTR_INFO, TF_DISPLAYATTRIBUTE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
-    TF_SELECTIONSTYLE, TS_AE_END, TS_AE_START, TS_AS_LAYOUT_CHANGE, TS_AS_SEL_CHANGE,
-    TS_AS_STATUS_CHANGE, TS_AS_TEXT_CHANGE, TS_ATTR_FIND_WANT_VALUE, TS_ATTRVAL,
+    TF_DA_ATTR_INFO, TF_DISPLAYATTRIBUTE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE, TS_AE_END, TS_AE_START, TS_AS_LAYOUT_CHANGE,
+    TS_AS_SEL_CHANGE, TS_AS_STATUS_CHANGE, TS_AS_TEXT_CHANGE, TS_ATTR_FIND_WANT_VALUE, TS_ATTRVAL,
     TS_DEFAULT_SELECTION, TS_E_INVALIDPOINT, TS_E_INVALIDPOS, TS_E_NOLAYOUT, TS_E_NOLOCK,
     TS_E_NOSELECTION, TS_E_READONLY, TS_E_SYNCHRONOUS, TS_IAS_QUERYONLY, TS_LF_READ,
     TS_LF_READWRITE, TS_LF_SYNC, TS_RUNINFO, TS_S_ASYNC, TS_SD_READONLY, TS_SELECTION_ACP,
@@ -846,7 +846,7 @@ fn direct_writes_need_a_read_write_lock() {
             format!("set_text {:x}", TS_E_NOLOCK.0),
             format!("set_selection {:x}", TS_E_NOLOCK.0),
             format!("insert {:x}", TS_E_NOLOCK.0),
-            "query Ok((3, 5, 0))".to_owned(),
+            "query Ok((3, 3, 0))".to_owned(),
         ]
     );
     assert_eq!(d.host.doc(), "abc");
@@ -2051,6 +2051,30 @@ fn tsf_insert_at_selection_lands_in_the_host_incl_surrogate_pairs() {
         })
         .collect();
     assert_eq!(committed, "TSF-ins\u{1F600}");
+}
+
+#[test]
+fn tsf_a_composition_at_the_queried_insertion_range_replaces_the_selection() {
+    let t = Tsf::new("abcd");
+    t.host.move_caret(Selection::new(1, 3));
+    let tip = Tip::new();
+    let (context, terminated, held) =
+        (t.context(), tip.terminated.clone(), tip.composition.clone());
+    // What an input method does with its first key: ask where text goes and compose there.
+    let hr = t.session(TF_ES_READWRITE, move |ec| {
+        let insert: ITfInsertAtSelection = context.cast()?;
+        let range = com!(insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]))?;
+        let sink: ITfCompositionSink = TestCompositionSink { terminated }.into();
+        let owner: ITfContextComposition = context.cast()?;
+        let started = com!(owner.StartComposition(ec, &range, &sink))?;
+        com!(range.SetText(ec, 0, &units("x")))?;
+        *held.borrow_mut() = Some(started);
+        Ok(())
+    });
+    assert!(hr.is_ok(), "{hr:?}");
+    assert_eq!(t.tsf_text(), "axd");
+    tip.end(&t);
+    assert_eq!(t.host.doc(), "axd");
 }
 
 #[test]

@@ -21,15 +21,24 @@ use super::definitions::Definitions;
 use block::{Node, NodeKind};
 use source::Source;
 
+pub use scan::html_attribute;
+
 /// Parses `src` into a [`Document`]. Offsets in the tree are UTF-8 byte offsets into `src`.
 pub fn parse_document(src: &str) -> Document {
-    let tree = block::parse_blocks(src);
+    parse_with_definitions(src, Definitions::new())
+}
+
+/// [`parse_document`] for a part of a document: `outside` holds definitions from elsewhere, which
+/// win over those in `src`.
+pub(super) fn parse_with_definitions(src: &str, outside: Definitions) -> Document {
+    let tree = block::parse_blocks(src, outside);
     let mut conv = Converter {
         src,
         nodes: tree.nodes,
         defs: tree.defs,
     };
     let blocks = conv.children(0);
+    conv.defs.dedup_uses();
     Document {
         blocks,
         definitions: conv.defs,

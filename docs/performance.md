@@ -56,8 +56,8 @@ swap chain (`window_created`, `backdrop_applied`, `window_shown`: DWM draws the 
 loop; `UiApp::pump` takes the devices (`devices_received`), attaches the swap chains
 (`graphics_attached`) and invalidates the windows, so `first_present` and `first_content_present`
 follow. `window_shown` therefore always precedes `devices_received`; `d3d_device_ready` may fall
-before or after `window_shown`, which is what `window_frame_ms` no longer waits for. Tests that
-draw at once use `UiApp::new` (waits for the devices, the old order).
+before or after `window_shown`: `window_frame_ms` does not wait for it. Tests that
+draw at once use `UiApp::new` (waits for the devices).
 
 Per frame: start, the moment the drawing code starts (`ready`: back buffer wrapped, `BeginDraw`
 and clear done), the moment it returned (`recorded`), `EndDraw` returned, `Present` returned, the
@@ -85,15 +85,15 @@ the limit.
 | `flick_draw_p95_ms` | the same as `scroll_draw_p95_ms`, over the frames of the flick sweep (48 DIP per frame) | <= one refresh interval |
 | `flick_interval_median_ms` | the same as `scroll_interval_median_ms`, flick sweep | <= 1.1 x refresh interval |
 | `flick_interval_p95_ms` | the same as `scroll_interval_p95_ms`, flick sweep | <= 1.5 x refresh interval |
+| `tree_visible_ms` | folder open to the sidebar rows presented, a folder of 10 000 files | <= 300 ms |
 | `type_latency_ms` | `WM_CHAR` receipt to `Present` returned | <= 2 frames |
 
 Reported without target: the startup breakdown (`main_entered_ms`, `startup_done_ms`,
 `d3d_device_ready_ms`, `window_created_ms`, `backdrop_applied_ms`, `first_present_ms`), the open
 breakdown (`open_read_ms`, `open_decode_parse_ms`, `open_layout_paint_ms`, `open_present_ms`),
 `scroll_frames`, `flick_frames`, `flick_editor_layout_median_ms`, `flick_editor_paint_median_ms`,
-`tree_visible_ms` (folder open to the sidebar rows presented), `index_ms` (index
-job on its worker) and `index_wait_ms` (workspace shown, which is when the app requests its
-index, to job start).
+`index_ms` (index job on its worker) and `index_wait_ms` (workspace shown, which is when the app
+requests its index, to job start).
 
 ## Limits of this measurement
 
@@ -114,7 +114,8 @@ index, to job start).
 
 ## Manual measurement (PresentMon)
 
-For the input-to-photon target as the user sees it (belongs in `docs/manual-test.md`):
+For the input-to-photon target as the user sees it (items PERF-01 to PERF-05 of
+[`manual-test.md`](manual-test.md)):
 
 1. Release build, a 60 000-line document open in a visible window on the primary display, no
    other heavy load. Start PresentMon (Intel PresentMon GUI or `PresentMon.exe --process_name
@@ -133,7 +134,7 @@ For the input-to-photon target as the user sees it (belongs in `docs/manual-test
 
 <!-- perf-results:begin -->
 
-Measured at commit `a635e70` (before the second scrolling round described below).
+Measured at commit `a635e70`, which is older than the current code (see "Known issues").
 
 Runs per scenario: 3. Display refresh: 144.00 Hz. A target passes when the p95 over the runs (or over all samples for `type_latency_ms`) is within its limit.
 
@@ -195,17 +196,20 @@ Runs per scenario: 3. Display refresh: 144.00 Hz. A target passes when the p95 o
 
 ## Known issues
 
-- **Scrolling a 60 000-line document misses the refresh-rate target in the stress sweep.** At
-  600 DIP per frame (three quarters of a viewport of new content every frame) a frame takes
-  about 16 ms at p95 against a 6.94 ms budget at 144 Hz (19 ms before the layout cache). Nearly
-  all of it is the editor measuring newly visible blocks (`scroll_editor_layout_*`); painting,
-  `EndDraw` and `Present` together stay under 1.5 ms.
-- A second round is in the code but not yet measured: spell checking moved out of block
-  measurement to idle time (at most 2 ms per idle turn), DirectWrite text formats cached by font,
-  cluster metrics skipped for blocks without inline objects, and the per-table clip layer
-  replaced by a rounded fill of the last row. The open-60k scenario also gained a realistic
-  fast-flick sweep (48 DIP per frame) with its own `flick_*` metrics; the stress targets were not
-  relaxed.
+- **The results above do not cover the current code.** They have no `flick_*` metrics and no
+  verdict for `tree_visible_ms`, and they do not include these properties of the editor: spell
+  checking in idle time only, DirectWrite text formats cached by font, no cluster metrics for
+  blocks without inline objects, no clip layer per table, painting only the visible rows of long
+  lists and tables, and laying out long lists item by item. `cargo xtask perf --write-docs`
+  replaces them.
+- **Scrolling a 60 000-line document misses the refresh-rate target in the stress sweep of these
+  results.** At 600 DIP per frame (three quarters of a viewport of new content every frame) a
+  frame takes about 16 ms at p95 against a 6.94 ms budget at 144 Hz. Nearly all of it is the
+  editor measuring newly visible blocks (`scroll_editor_layout_*`); painting, `EndDraw` and
+  `Present` together stay under 2 ms.
+- A top-level table or code block is one layout item: every edit or caret move in one of tens of
+  thousands of lines lays the whole block out again. A top-level list of more than 64 items is
+  laid out item by item; a list inside a quote or callout is not.
 - Next candidates if the stress sweep still misses: lay out table cells lazily, reuse the
   layouts of blocks that scroll out and back in, and measure blocks ahead of the viewport on idle.
 - `open_ms` had one slow run (448 ms) among three; the other two were 214 ms. Not yet

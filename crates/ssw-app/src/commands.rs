@@ -9,7 +9,7 @@ use std::rc::Rc;
 use ssw_core::command::CommandId;
 use ssw_core::edit::Selection;
 
-use crate::documents::{DocEntry, DocError, Documents, Source};
+use crate::documents::{DocEntry, DocError, Documents, ExternalAction, Saved, Source};
 
 /// Who handles a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,21 +276,46 @@ impl CommandDispatcher {
             || entry.is_untitled()
             || (command == CommandId::FileSave && matches!(entry.source(), Source::Converted(_)));
         let result = match command {
-            CommandId::FileSaveBackToWord => self.docs.save_back(&entry).map(|_| ()),
+            CommandId::FileSaveBackToWord => self.write(&entry, &|| self.docs.save_back(&entry)),
             _ if needs_target => match actions.choose_save_path(&entry) {
-                Some(path) => self.docs.save_as(&entry, &path).map(|_| ()),
+                Some(path) => {
+                    let save_as = || self.docs.save_as(&entry, &path);
+                    let open = self.docs.find(&path);
+                    if open.is_some_and(|open| Rc::ptr_eq(&open, &entry)) {
+                        // The user chose the document's own file.
+                        self.write(&entry, &save_as)
+                    } else {
+                        save_as().map(|_| ())
+                    }
+                }
                 // The user cancelled the dialog.
                 None => Ok(()),
             },
-            _ => self.docs.save(&entry).map(|_| ()),
+            _ => self.write(&entry, &|| self.docs.save(&entry)),
         };
         Some(result)
+    }
+
+    /// Writes `entry` to its own file with `save`, unless another program changed the file and
+    /// the user does not know of it yet: unsaved edits are in conflict then and the banner asks
+    /// what to do, a document without any shows the new content.
+    fn write(
+        &self,
+        entry: &DocEntry,
+        save: &dyn Fn() -> Result<Saved, DocError>,
+    ) -> Result<(), DocError> {
+        match self.docs.check_before_write(entry) {
+            Some(ExternalAction::ReloadFailed(error)) => Err(error),
+            Some(_) => Ok(()),
+            None => save().map(|_| ()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
 
     use ssw_core::command::CommandGroup;
@@ -302,7 +327,7 @@ mod tests {
 
     use super::*;
     use crate::clock::{AppClock, ManualClock};
-    use crate::documents::{DocEnv, SharedStore};
+    use crate::documents::{DocEnv, ExternalState, SharedStore};
 
     struct Recording {
         document: Option<Rc<DocEntry>>,
@@ -439,6 +464,91 @@ mod tests {
                 .all(|(handler, command)| *handler == category(*command))
         );
         assert_eq!(std::fs::read(tmp.path().join("saved.md")).unwrap(), b"text");
+    }
+
+    #[test]
+    fn a_save_never_replaces_a_change_the_user_does_not_know_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docs, dispatcher) = rig(tmp.path());
+        let path = tmp.path().join("a.md");
+        std::fs::write(&path, "base\n").unwrap();
+        let entry = docs.open(&path).unwrap();
+        type_text(&entry, "mine\n");
+        let mut actions = Recording {
+            document: Some(Rc::clone(&entry)),
+            save_path: None,
+            seen: Vec::new(),
+            errors: 0,
+            accept: true,
+        };
+        let mut save = || ended(&dispatcher.dispatch(CommandId::FileSave, &mut actions));
+
+        // The conflict is raised instead of a write; saving again is the user's answer.
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        assert_eq!(save(), "handled");
+        assert_eq!(entry.external(), ExternalState::Conflict);
+        assert!(entry.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs, longer\n");
+        assert_eq!(save(), "handled");
+        assert!(!entry.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"base\nmine\n");
+
+        // Without edits there is nothing to keep, but a version that cannot be read is not
+        // replaced either.
+        std::fs::write(&path, "another version of theirs\n").unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(save(), "app-error-file");
+        drop(locked);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"another version of theirs\n"
+        );
+        assert_eq!(actions.errors, 1);
+    }
+
+    #[test]
+    fn save_as_onto_the_own_file_never_replaces_a_change_the_user_does_not_know_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docs, dispatcher) = rig(tmp.path());
+        // The document and the file that holds its text.
+        for (name, text_file) in [
+            ("a.md", "a.md"),
+            ("a.docx", "a.docx"),
+            ("a.textpack", "a.textpack"),
+            ("a.textbundle", r"a.textbundle\text.markdown"),
+        ] {
+            let entry = docs.new_untitled();
+            type_text(&entry, "base\n");
+            docs.save_as(&entry, &tmp.path().join(name)).unwrap();
+            type_text(&entry, "mine\n");
+            let path = entry.path().unwrap();
+            let file = tmp.path().join(text_file);
+            std::fs::write(&file, b"theirs, longer\n").unwrap();
+            let mut actions = Recording {
+                document: Some(Rc::clone(&entry)),
+                // The same file in another spelling.
+                save_path: Some(tmp.path().join(name.to_uppercase())),
+                seen: Vec::new(),
+                errors: 0,
+                accept: true,
+            };
+            let mut save_as = || ended(&dispatcher.dispatch(CommandId::FileSaveAs, &mut actions));
+
+            assert_eq!(save_as(), "handled", "{name}");
+            assert_eq!(entry.external(), ExternalState::Conflict, "{name}");
+            assert!(entry.is_dirty(), "{name}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs, longer\n", "{name}");
+            // Saving again is the user's answer.
+            assert_eq!(save_as(), "handled", "{name}");
+            assert_eq!(entry.external(), ExternalState::InSync, "{name}");
+            assert!(!entry.is_dirty(), "{name}");
+            assert_ne!(std::fs::read(&file).unwrap(), b"theirs, longer\n", "{name}");
+            assert_eq!(entry.path(), Some(path), "{name}");
+        }
     }
 
     #[test]

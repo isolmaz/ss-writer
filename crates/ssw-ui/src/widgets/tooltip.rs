@@ -8,9 +8,11 @@ use crate::canvas::Canvas;
 use crate::geometry::{Point, Rect, Size};
 use crate::input::{Event, PointerEventKind};
 use crate::services::TimerId;
+use crate::text::{TextLayout, TextLayoutEngine};
+use crate::theme::Theme;
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 
-use super::{Control, FONT_SIZE, draw_left_centered, layout_line, paint_overlay};
+use super::{Control, FONT_SIZE, paint_overlay, ui_style};
 
 /// How long the pointer must rest on the target before the tooltip shows.
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -20,6 +22,8 @@ const PADDING_X: f32 = 8.0;
 const PADDING_Y: f32 = 6.0;
 /// Distance below the pointer where the tooltip appears.
 const POINTER_OFFSET: f32 = 20.0;
+/// Width at which a long text, such as that of a footnote, wraps.
+const MAX_TEXT_WIDTH: f32 = 360.0;
 
 /// A tooltip for a rectangular target. The owner paints it last (above everything).
 #[derive(Debug, Clone)]
@@ -106,8 +110,18 @@ impl Tooltip {
         }
     }
 
+    fn layout(&self, engine: &dyn TextLayoutEngine, theme: &Theme) -> Box<dyn TextLayout> {
+        engine.layout(
+            &self.text,
+            &ui_style(theme, FONT_SIZE),
+            &[],
+            &[],
+            MAX_TEXT_WIDTH,
+        )
+    }
+
     fn show(&mut self, cx: &mut EventCx) {
-        let text = layout_line(cx.text, cx.theme, &self.text, FONT_SIZE);
+        let text = self.layout(cx.text, cx.theme);
         let size = Size::new(
             text.size().width + 2.0 * PADDING_X,
             text.size().height + 2.0 * PADDING_Y,
@@ -152,12 +166,9 @@ impl Widget for Tooltip {
         }
         let tokens = &cx.theme.tokens;
         paint_overlay(canvas, rect, tokens.tooltip_bg, cx.theme);
-        let text = layout_line(cx.text, cx.theme, &self.text, FONT_SIZE);
-        draw_left_centered(
-            canvas,
-            text.as_ref(),
-            rect.x + PADDING_X,
-            rect,
+        canvas.draw_text_layout(
+            self.layout(cx.text, cx.theme).as_ref(),
+            Point::new(rect.x + PADDING_X, rect.y + PADDING_Y),
             tokens.tooltip_text,
         );
     }
@@ -178,7 +189,9 @@ impl Widget for Tooltip {
                         }
                     }
                     PointerEventKind::Move | PointerEventKind::Enter => self.hide(cx),
-                    PointerEventKind::Down | PointerEventKind::Leave => self.hide(cx),
+                    PointerEventKind::Down | PointerEventKind::Leave | PointerEventKind::Cancel => {
+                        self.hide(cx);
+                    }
                     PointerEventKind::Up => {}
                 }
             }
@@ -250,6 +263,20 @@ mod tests {
         harness.send(&mut tip, Event::Timer(timer));
         let rect = tip.bounds().expect("visible");
         assert_eq!((rect.x, rect.right()), (72.0, 120.0));
+    }
+
+    #[test]
+    fn a_long_text_wraps_instead_of_running_off_the_window() {
+        let mut harness = Harness::new();
+        // 60 words of 5 glyphs of 8 DIPs: 2400 DIPs on one line.
+        let mut tip = Tooltip::new("note ".repeat(60), TARGET);
+        move_to(&mut harness, &mut tip, 110.0, 110.0);
+        let (timer, _) = timer_of(&harness).expect("timer set");
+        harness.send(&mut tip, Event::Timer(timer));
+        let rect = tip.bounds().expect("visible");
+        assert!(rect.width <= MAX_TEXT_WIDTH + 2.0 * PADDING_X, "{rect:?}");
+        // One line is 16.8 DIPs.
+        assert!(rect.height >= 6.0 * 16.8 + 2.0 * PADDING_Y, "{rect:?}");
     }
 
     #[test]

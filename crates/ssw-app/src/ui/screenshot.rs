@@ -15,11 +15,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use ssw_core::i18n::Localizer;
+use ssw_core::links::readable_file;
 use ssw_render::math::render_math;
 use ssw_render::mermaid::{MermaidOutcome, MermaidTheme, render_mermaid};
 use ssw_render::scene::{Color as SceneColor, Scene};
@@ -178,14 +179,9 @@ impl OffscreenObjects {
             // The screenshots never touch the network.
             return ObjectState::Blocked;
         }
-        let path = Path::new(request.source);
-        let full = if path.is_absolute() {
-            Some(path.to_path_buf())
-        } else {
-            self.base.borrow().as_ref().map(|base| base.join(path))
-        };
-        let decoded = full
-            .and_then(|full| std::fs::read(full).ok())
+        let base = self.base.borrow().clone().unwrap_or_default();
+        let decoded = readable_file(&base, request.source)
+            .and_then(|file| std::fs::read(file).ok())
             .and_then(|bytes| self.wic.decode(&bytes).ok());
         let Some(decoded) = decoded else {
             return ObjectState::Failed;
@@ -498,6 +494,11 @@ mod tests {
         );
         let remote = request(ObjectKind::Image, "https://example.com/a.png");
         assert_eq!(visuals.objects.object(&remote), ObjectState::Blocked);
+        // A device path opens the same file, but such a path can name a share.
+        let device = format!(r"\\.\{absolute}");
+        assert!(std::fs::read(&device).is_ok());
+        let device = request(ObjectKind::Image, &device);
+        assert_eq!(visuals.objects.object(&device), ObjectState::Failed);
         let missing = request(ObjectKind::Image, "missing.png");
         assert_eq!(visuals.objects.object(&missing), ObjectState::Failed);
     }

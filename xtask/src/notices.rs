@@ -225,8 +225,8 @@ pub fn render(fonts: &Fonts, components: &[Component]) -> String {
     out.push_str("===============================\n\n");
     out.push_str(
         "SS Writer is released under the MIT License (see LICENSE). It includes the third-party\n\
-         components listed below. Their license texts are reproduced in full at the end of this\n\
-         file.\n\n",
+         components listed below. The license texts that came with them are reproduced in full at\n\
+         the end of this file.\n\n",
     );
 
     heading(&mut out, "1. Bundled fonts (assets/fonts)");
@@ -269,6 +269,37 @@ pub fn render(fonts: &Fonts, components: &[Component]) -> String {
                 .or_default()
                 .insert(label(component));
         }
+    }
+    // Some crates are published without a license file. The text of Apache-2.0 is the same for
+    // every work, so those that offer it share the copy most other components brought along.
+    let mut bare: Vec<&Component> = components.iter().filter(|c| c.texts.is_empty()).collect();
+    let apache = by_text
+        .iter_mut()
+        .filter(|(text, _)| text.starts_with("Apache License"))
+        .max_by_key(|(_, users)| users.len());
+    if let Some((_, users)) = apache {
+        bare.retain(|component| {
+            let offered = component
+                .license
+                .as_deref()
+                .is_some_and(|license| license.contains("Apache-2.0"));
+            if offered {
+                users.insert(label(component));
+            }
+            !offered
+        });
+    }
+    if !bare.is_empty() {
+        let names: BTreeSet<String> = bare
+            .iter()
+            .map(|c| {
+                let license = c.license.as_deref().unwrap_or("no license named");
+                format!("{} ({license})", label(c))
+            })
+            .collect();
+        out.push_str("Published without a license text: ");
+        out.push_str(&wrap_list(&names, 90));
+        out.push_str("\n\n");
     }
     let mut groups: Vec<(&str, BTreeSet<String>)> = by_text.into_iter().collect();
     groups.sort_by(|a, b| a.1.iter().next().cmp(&b.1.iter().next()).then(a.0.cmp(b.0)));
@@ -486,6 +517,40 @@ mod tests {
         assert!(out.contains("Used by: font license LICENSE-Mono.txt\n"));
         assert!(out.contains("\nOFL text\n"));
         assert!(out.contains("Used by: plain-dir\n"));
+    }
+
+    #[test]
+    fn crates_without_a_license_file_share_the_apache_text_or_are_named() {
+        let fonts = Fonts {
+            files: vec![],
+            licenses: vec![],
+        };
+        let license = |name: &str, license: &str, texts: &[&str]| Component {
+            license: Some(license.to_owned()),
+            ..component(name, false, texts)
+        };
+        let apache = "Apache License\nVersion 2.0";
+        let components = vec![
+            license("a", "Apache-2.0", &["Apache License\nanother copy"]),
+            license("b", "MIT OR Apache-2.0", &[apache]),
+            license("c", "MIT/Apache-2.0", &[apache]),
+            license("bare-dual", "MIT OR Apache-2.0", &[]),
+            license("bare-mit", "MIT", &[]),
+        ];
+        let out = render(&fonts, &components);
+        // The copy with the most users takes the crate without one.
+        assert!(out.contains("Used by: b 2.0.0, bare-dual 2.0.0, c 2.0.0\n"));
+        assert!(out.contains("Used by: a 2.0.0\n"));
+        assert!(out.contains("Published without a license text: bare-mit 2.0.0 (MIT)\n"));
+
+        // Without any copy of the text every such crate is named.
+        let out = render(&fonts, &components[3..]);
+        assert!(out.contains(
+            "Published without a license text: bare-dual 2.0.0 (MIT OR Apache-2.0), \
+             bare-mit 2.0.0 (MIT)\n"
+        ));
+        // Nothing is named when every component brought its text.
+        assert!(!render(&fonts, &components[..3]).contains("Published without"));
     }
 
     #[test]

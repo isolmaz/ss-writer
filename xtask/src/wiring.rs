@@ -121,11 +121,18 @@ fn unwired(modules: &[Module], production: &[(PathBuf, String)]) -> Vec<Module> 
 }
 
 /// Whether `text` uses `name` as an identifier (not as part of a longer one). A `pub use` only
-/// passes a name on: it says nothing about anybody reaching the module.
+/// passes a name on and a comment only mentions it: neither says that anybody reaches the module.
 fn names(text: &str, name: &str) -> bool {
+    let mut passing_on = false;
     let text: String = text
         .lines()
-        .filter(|line| !line.trim_start().starts_with("pub use "))
+        .filter(|line| {
+            let line = line.trim_start();
+            passing_on |= line.starts_with("pub use ");
+            let counts = !passing_on && !line.starts_with("//");
+            passing_on &= !line.contains(';');
+            counts
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let text = text.as_str();
@@ -176,20 +183,27 @@ fn declared_name(line: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// `text` without its `#[cfg(test)]` modules: what ships.
+/// `text` without its `#[cfg(test)]` and `#[cfg(all(test, …))]` items: what ships.
 pub fn without_tests(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
-        if line.trim_start().starts_with("#[cfg(test)]") {
-            // Skip the attribute and the item it belongs to, counting braces.
+        let attribute = line.trim_start();
+        if attribute.starts_with("#[cfg(test)]") || attribute.starts_with("#[cfg(all(test,") {
+            // Skip the attribute and the item it belongs to, counting braces; an item without
+            // any (`mod tests;`) ends with its semicolon.
             let mut depth = 0i32;
             let mut started = false;
             for item in lines.by_ref() {
                 depth += i32::try_from(item.matches('{').count()).unwrap_or(0);
                 depth -= i32::try_from(item.matches('}').count()).unwrap_or(0);
                 started |= item.contains('{');
-                if started && depth <= 0 {
+                let ended = if started {
+                    depth <= 0
+                } else {
+                    item.trim_end().ends_with(';')
+                };
+                if ended {
                     break;
                 }
             }
@@ -239,6 +253,23 @@ pub fn also_kept() {}
         assert!(production.contains("pub fn also_kept"));
         assert!(!production.contains("mod tests"));
         assert!(!production.contains("inner"));
+
+        // A test module in a file of its own ends at its semicolon, not at the next brace.
+        let text = "\
+#[cfg(test)]
+#[path = \"elsewhere.rs\"]
+mod tests;
+pub fn kept() {
+}
+#[cfg(all(test, feature = \"fault-injection\"))]
+mod fault_tests {
+    fn inner() {}
+}
+";
+        let production = without_tests(text);
+        assert!(production.contains("pub fn kept"), "{production}");
+        assert!(!production.contains("mod "), "{production}");
+        assert!(!production.contains("inner"), "{production}");
     }
 
     #[test]
@@ -252,6 +283,10 @@ pub fn also_kept() {}
             "pub use crate::widgets::tooltip::Tooltip;",
             "Tooltip"
         ));
+        let wrapped = "pub use crate::widgets::{\n    Button,\n    Tooltip,\n};\n";
+        assert!(!names(wrapped, "Tooltip"));
+        assert!(names(&format!("{wrapped}let t = Tooltip;"), "Tooltip"));
+        assert!(!names("    /// Shown like a [`Tooltip`].", "Tooltip"));
     }
 
     #[test]

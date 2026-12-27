@@ -4,14 +4,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::time::Duration;
 
 use ssw_core::document::Document;
-use ssw_core::edit::{Edit, Selection, Transaction};
+use ssw_core::edit::{Assoc, Edit, Selection, Transaction};
+use ssw_core::markdown::ast::{Block, InlineKind, NodeRef};
 use ssw_core::ops::{Ctx, typing};
-use ssw_core::text::TextRange;
+use ssw_core::text::{Buffer, TextRange};
 
 use crate::access::{
     AccessAction, AccessNode, AccessState, AccessTree, Patterns, Role, ScrollInfo, TextPatternInfo,
@@ -22,11 +23,13 @@ use crate::input::Event;
 use crate::scroll_physics::Extent;
 use crate::services::{Clock, TimerId};
 use crate::text::{TextLayoutEngine, TextStyle};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use crate::widgets::{Control, SharedClipboard};
 
-use super::block::{BlockCx, BlockDrag, BlockLayout, BlockPaintCx, BlockRegistry, GapLayout};
+use super::block::{
+    BlockCx, BlockDrag, BlockLayout, BlockPaintCx, BlockRegistry, BlockRows, GapLayout,
+};
 use super::config::{Composition, DocumentKind, EditorConfig, EditorEvent, EditorStrings};
 use super::display::Reveal;
 use super::highlight::{Highlighter, Language, Token};
@@ -42,8 +45,8 @@ pub(super) const BOTTOM_PAD: f32 = 48.0;
 pub(super) const MIN_MARGIN: f32 = 24.0;
 /// Narrowest text column.
 pub(super) const MIN_COLUMN: f32 = 80.0;
-/// Caret blink period (half cycle).
-pub(super) const BLINK: Duration = Duration::from_millis(530);
+/// Caret blink period (half cycle) until the host sets the one of the system.
+const BLINK: Duration = Duration::from_millis(530);
 /// Period of the auto-scroll timer while a drag holds the pointer near an edge.
 pub(super) const AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Longest time one auto-scroll tick accounts for (a stalled UI thread must not fling the view).
@@ -70,6 +73,9 @@ pub(super) enum ScrollIntent {
     Typewriter,
     /// Put the caret line at the typewriter position.
     Center,
+    /// Put the line at this source offset at the top of the viewport, or at its bottom; the
+    /// caret stays where it is.
+    Edge { offset: usize, top: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +156,8 @@ pub(super) struct BlockDragState {
 pub(super) struct Hit {
     pub item: usize,
     pub offset: usize,
+    /// The point is on the visual line that wraps at `offset`, not on the one starting there.
+    pub line_end: bool,
     /// Block-local position.
     pub local: Point,
     pub layout: Rc<dyn BlockLayout>,
@@ -163,6 +171,8 @@ pub(super) struct Cache {
     pub items: Vec<Item>,
     pub heights: HeightIndex,
     pub layouts: HashMap<usize, Rc<dyn BlockLayout>>,
+    /// What the rows of a long list share, by the index of the list in the AST.
+    rows: HashMap<usize, Rc<dyn BlockRows>>,
     pub scroll_y: f32,
     selection_ranges: Vec<TextRange>,
     pub pending: Option<ScrollIntent>,
@@ -180,6 +190,21 @@ pub(super) struct Cache {
     /// The syntax tokens of the whole plain-text document (offsets into its text); empty unless
     /// [`EditorView::plain_highlight_language`] names a language.
     plain_tokens: Vec<Token>,
+}
+
+impl Cache {
+    /// Drops every layout: the text or how it looks changed.
+    fn clear_layouts(&mut self) {
+        self.layouts.clear();
+        self.rows.clear();
+    }
+
+    /// Whether the layouts are those of the text `doc` has now.
+    fn is_current(&self, doc: &Document) -> bool {
+        self.layout_key
+            .as_ref()
+            .is_some_and(|key| key.version == doc.version())
+    }
 }
 
 /// The editing surface of spec §2: a centred text column over a shared [`Document`], rendered
@@ -203,13 +228,19 @@ pub struct EditorView {
     pub(super) bounds: Rect,
     pub(super) focused: bool,
     pub(super) caret_on: bool,
-    pub(super) blink_enabled: bool,
+    /// See [`EditorView::set_caret_blink`].
+    pub(super) blink: Option<Duration>,
     /// Text never changes (Explorer preview): every edit path is refused in `apply`/`undo_redo`.
     pub(super) read_only: bool,
     /// Horizontal scroll of an unwrapped plain-text document, in DIPs; shifts the column.
     pub(super) scroll_x: std::cell::Cell<f32>,
     pub(super) blink_timer: Option<TimerId>,
     pub(super) goal_x: Option<f32>,
+    /// Set to the caret offset while the caret is drawn at the end of a wrapped line: that offset
+    /// is also the start of the next visual line, where the caret is drawn otherwise.
+    pub(super) line_end: Option<usize>,
+    /// Fractions of a `Ctrl+wheel` notch that did not make a zoom step yet.
+    pub(super) zoom_notches: f32,
     pub(super) drag: Option<Drag>,
     pub(super) block_drag: Option<BlockDragState>,
     pub(super) text_drag: Option<TextDrag>,
@@ -223,11 +254,14 @@ pub struct EditorView {
     pub(super) focus_mode: bool,
     pub(super) hidden: Vec<TextRange>,
     pub(super) folded_headings: Vec<usize>,
+    /// The document version `hidden` was computed for.
+    folds_version: Option<u64>,
     pub(super) events: Vec<EditorEvent>,
     pub(super) last_selection: Selection,
     /// Bumped by everything that changes how blocks look.
     pub(super) epoch: u64,
-    /// Bumped when the hidden (folded) ranges change.
+    /// Bumped when the layout items change without an edit: other hidden (folded) ranges, another
+    /// document kind, other renderers.
     pub(super) folds_epoch: u64,
     pub(super) cache: RefCell<Cache>,
 }
@@ -262,11 +296,13 @@ impl EditorView {
             bounds: Rect::ZERO,
             focused: false,
             caret_on: true,
-            blink_enabled: true,
+            blink: Some(BLINK),
             read_only: false,
             scroll_x: std::cell::Cell::new(0.0),
             blink_timer: None,
             goal_x: None,
+            line_end: None,
+            zoom_notches: 0.0,
             drag: None,
             block_drag: None,
             text_drag: None,
@@ -279,6 +315,7 @@ impl EditorView {
             focus_mode: false,
             hidden: Vec::new(),
             folded_headings: Vec::new(),
+            folds_version: None,
             events: Vec::new(),
             last_selection,
             epoch: 0,
@@ -341,31 +378,76 @@ impl EditorView {
     /// The block renderers; register renderers for more block classes here.
     pub fn registry_mut(&mut self) -> &mut BlockRegistry {
         self.epoch += 1;
+        self.folds_epoch += 1;
         &mut self.registry
     }
 
     /// Folding hook: `hidden` are the source ranges inside folded sections (sorted, disjoint;
     /// `ssw_core::folding::FoldSet::hidden_ranges`) and `folded_headings` the source offsets of
     /// the heading blocks that are folded (they show the `…` pill).
+    ///
+    /// Folding the section around the caret moves the caret to the end of the heading. When an
+    /// edit in the focused view left the caret in folded text (Enter behind a folded heading),
+    /// an [`EditorEvent::UnfoldRequested`] asks the app to unfold it instead.
     pub fn set_folds(&mut self, hidden: Vec<TextRange>, mut folded_headings: Vec<usize>) {
         folded_headings.sort_unstable();
         self.hidden = hidden;
         self.folded_headings = folded_headings;
         self.folds_epoch += 1;
         self.epoch += 1;
+        let version = self.doc.borrow().version();
+        let edited = self
+            .folds_version
+            .replace(version)
+            .is_some_and(|previous| previous != version);
+        if edited {
+            if self.focused {
+                self.request_unfold();
+            }
+        } else if let Some(fold) = self.fold_around_caret() {
+            self.doc
+                .borrow_mut()
+                .set_selections(Selection::caret(fold.start), &[]);
+        }
+    }
+
+    /// The folded range that hides `offset`.
+    pub(super) fn fold_at(&self, offset: usize) -> Option<TextRange> {
+        self.hidden
+            .iter()
+            .copied()
+            .find(|range| range.start < offset && offset <= range.end)
+    }
+
+    /// The folded range that hides the caret; none when the selection covers the whole range.
+    fn fold_around_caret(&self) -> Option<TextRange> {
+        let selection = self.selection();
+        self.fold_at(selection.head)
+            .filter(|fold| selection.start() > fold.start || selection.end() < fold.end)
+    }
+
+    /// Asks the app to unfold the section the caret is in: neither the caret nor what is typed
+    /// there would show. Ranges computed for an older text say nothing about the caret.
+    pub(super) fn request_unfold(&mut self) {
+        if self.folds_version == Some(self.doc.borrow().version())
+            && self.fold_around_caret().is_some()
+        {
+            self.events.push(EditorEvent::UnfoldRequested {
+                range: TextRange::at(self.selection().head),
+            });
+        }
     }
 
     /// True when `offset` lies inside a folded section.
     #[must_use]
     pub fn is_offset_hidden(&self, offset: usize) -> bool {
-        self.hidden
-            .iter()
-            .any(|range| range.start < offset && offset <= range.end)
+        self.fold_at(offset).is_some()
     }
 
-    /// Turns the caret blink on or off (system animation setting).
-    pub fn set_caret_blink(&mut self, enabled: bool) {
-        self.blink_enabled = enabled;
+    /// How long the blinking caret stays on and off (the system's caret blink rate), or `None`
+    /// for a steady caret. Applies when the view gets the focus and with the next input.
+    pub fn set_caret_blink(&mut self, period: Option<Duration>) {
+        self.blink = period;
         self.caret_on = true;
     }
 
@@ -478,8 +560,8 @@ impl EditorView {
     /// when it is scrolled out of view or the layout is stale.
     #[must_use]
     pub fn caret_rect(&self) -> Option<Rect> {
-        let head = self.doc.borrow().primary_selection().head;
-        self.rect_at(head)
+        let head = self.selection().head;
+        self.window_caret(head, self.line_end == Some(head))
     }
 
     /// The point the source offset `offset` is at, as a zero-width rectangle in window DIPs
@@ -487,6 +569,11 @@ impl EditorView {
     /// layout is stale.
     #[must_use]
     pub fn rect_at(&self, offset: usize) -> Option<Rect> {
+        self.window_caret(offset, false)
+    }
+
+    /// [`EditorView::rect_at`]; see [`caret_in`] for `line_end`.
+    fn window_caret(&self, offset: usize, line_end: bool) -> Option<Rect> {
         let doc = self.doc.borrow();
         let cache = self.cache.borrow();
         if cache
@@ -497,7 +584,8 @@ impl EditorView {
             return None;
         }
         let index = item_at(&cache.items, offset);
-        let local = cache.layouts.get(&index)?.caret_rect(offset);
+        let layout = cache.layouts.get(&index)?;
+        let local = caret_in(doc.buffer(), layout.as_ref(), offset, line_end);
         let (left, _) = self.column();
         let top = self.bounds.y + TOP_PAD + cache.heights.prefix(index) as f32 - cache.scroll_y;
         let rect = Rect::new(
@@ -532,6 +620,39 @@ impl EditorView {
             content_y - TOP_PAD - cache.heights.prefix(index) as f32,
         );
         Some(cache.layouts.get(&index)?.hit_test(local))
+    }
+
+    /// The footnote reference under the window point `position` (spec §3 "hover shows text"): its
+    /// rectangle in window DIPs and the text of its definition on one line, for a tooltip. `None`
+    /// over anything else, for a label without a definition or with an empty one, and when the
+    /// layout is stale.
+    #[must_use]
+    pub fn footnote_at(&self, position: Point) -> Option<(Rect, String)> {
+        let offset = self.offset_at(position)?;
+        let doc = self.doc.borrow();
+        // The near half of the first character answers with the offset the node before it ends at.
+        let reference = [offset, offset + 1]
+            .into_iter()
+            .flat_map(|at| doc.ast().path_at(at))
+            .find_map(|node| match node {
+                NodeRef::Inline(inline) => match &inline.kind {
+                    InlineKind::FootnoteRef { label } => {
+                        let definition = doc.ast().definitions.footnote(label);
+                        definition.map(|definition| (inline.range, definition))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+        let (range, definition) = reference?;
+        let rect = self
+            .range_rects(range.start..range.end)
+            .into_iter()
+            .find(|rect| rect.contains(position))?;
+        let source = doc.buffer().slice(definition);
+        let text = source.split_once("]:").map_or("", |(_, text)| text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some((rect, text))
     }
 
     /// Shows (or with `None` hides) a drop caret where text dropped at the window point
@@ -598,6 +719,90 @@ impl EditorView {
         Some(cache.items[first].range.start..cache.items[last].range.end)
     }
 
+    /// The rectangles of the visual lines in the viewport that the source `range` covers, in
+    /// window DIPs and cut to the view. Folded text and hidden Markdown marks have none; empty
+    /// when the layout is stale.
+    #[must_use]
+    pub fn range_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let doc = self.doc.borrow();
+        let cache = self.cache.borrow();
+        let mut rects = Vec::new();
+        if !cache.is_current(&doc) {
+            return rects;
+        }
+        let start = doc.buffer().floor_char_boundary(range.start);
+        let end = doc.buffer().floor_char_boundary(range.end).max(start);
+        let (left, _) = self.column();
+        for index in self.items_in_view(&cache) {
+            let item = cache.items[index].range;
+            let shared = TextRange::new(start, end).intersection(item);
+            if let (Some(shared), Some(layout)) = (shared, cache.layouts.get(&index)) {
+                let top =
+                    self.bounds.y + TOP_PAD + cache.heights.prefix(index) as f32 - cache.scroll_y;
+                rects.extend(
+                    layout
+                        .selection_rects(shared)
+                        .into_iter()
+                        .filter_map(|rect| rect.translate(left, top).intersect(self.bounds)),
+                );
+            }
+        }
+        rects
+    }
+
+    /// The source ranges of the visual lines in the viewport, in order, each with its line
+    /// break and the hidden Markdown marks around it. Folded text has none; empty when the
+    /// layout is stale.
+    #[must_use]
+    pub fn visual_lines(&self) -> Vec<Range<usize>> {
+        let doc = self.doc.borrow();
+        let cache = self.cache.borrow();
+        let mut lines = Vec::new();
+        if !cache.is_current(&doc) {
+            return lines;
+        }
+        let buffer = doc.buffer();
+        let view_top = cache.scroll_y - TOP_PAD;
+        for index in self.items_in_view(&cache) {
+            let Some(layout) = cache.layouts.get(&index) else {
+                continue;
+            };
+            let top = cache.heights.prefix(index) as f32;
+            // The line break after a block belongs to its last line.
+            let end = cache
+                .items
+                .get(index + 1)
+                .map_or(buffer.len(), |next| next.range.start);
+            let mut at = cache.items[index].range.start;
+            if top < view_top {
+                let first = layout.hit_test(Point::new(0.0, view_top - top));
+                at = at.max(visual_line_start(buffer, layout.as_ref(), first));
+            }
+            while at < end && top + layout.caret_rect(at).y < view_top + self.bounds.height {
+                let next = visual_line_end(buffer, layout.as_ref(), at, end);
+                lines.push(at..next);
+                at = next;
+            }
+        }
+        lines
+    }
+
+    /// The layout items in the viewport. The cache must hold a layout.
+    fn items_in_view(&self, cache: &Cache) -> RangeInclusive<usize> {
+        let at = |y: f32| cache.heights.find(f64::from(y - TOP_PAD));
+        at(cache.scroll_y)..=at(cache.scroll_y + self.bounds.height)
+    }
+
+    /// Scrolls the line of the start of `range` to the top of the viewport, or the line of its
+    /// end to the bottom, with the next layout pass. The caret stays where it is; a folded
+    /// position scrolls nothing.
+    pub fn scroll_to(&mut self, range: Range<usize>, align_to_top: bool) {
+        self.request_scroll(ScrollIntent::Edge {
+            offset: if align_to_top { range.start } else { range.end },
+            top: align_to_top,
+        });
+    }
+
     // ----- geometry -------------------------------------------------------------------------
 
     /// Left edge and width of the text column in window DIPs.
@@ -624,7 +829,7 @@ impl EditorView {
             .values()
             .map(|layout| layout.content_width())
             .fold(0.0, f32::max);
-        (widest - (self.bounds.width - 2.0 * MIN_MARGIN)).max(0.0)
+        (widest - self.shown_width()).max(0.0)
     }
 
     /// How far the view can scroll sideways: [`EditorView::max_scroll_x`] while the lines are
@@ -637,9 +842,11 @@ impl EditorView {
         }
     }
 
-    /// The width of text visible at once, at least 1 DIP so that ratios stay finite.
+    /// The width of unwrapped text visible at once: from the left edge of the centred column to
+    /// the right margin of the view. The smallest column keeps it above zero.
     fn shown_width(&self) -> f32 {
-        (self.bounds.width - 2.0 * MIN_MARGIN).max(1.0)
+        let (left, _) = self.column();
+        self.bounds.right() - MIN_MARGIN - (left + self.scroll_x.get())
     }
 
     /// The scrollable content height: the blocks with their padding and, in typewriter mode, the
@@ -663,23 +870,31 @@ impl EditorView {
             return 0.0;
         }
         match item.kind {
-            ItemKind::Gap { separator: true } => self.config.spacing_px().max(1.0),
-            ItemKind::Gap { separator: false } => line_px,
-            ItemKind::Block(_) => item.lines as f32 * line_px,
+            ItemKind::Gap {
+                separator: true, ..
+            } => self.config.spacing_px().max(1.0),
+            ItemKind::Gap {
+                separator: false, ..
+            } => line_px,
+            ItemKind::Block(_) | ItemKind::Row { .. } => item.lines as f32 * line_px,
         }
     }
 
+    /// What the selections and the current search match reveal: elements they touch show their
+    /// markers. A read-only view shows the rendered document only: nothing is ever revealed, so
+    /// selecting text to copy does not shift the layout.
     pub(super) fn reveal(&self, doc: &Document) -> Reveal {
-        Reveal::new(!self.config.auto_hide_markdown, self.reveal_ranges(doc))
+        let selected = self.selected_ranges(doc);
+        let revealing = if self.read_only {
+            Vec::new()
+        } else {
+            selected.clone()
+        };
+        Reveal::new(!self.config.auto_hide_markdown, revealing).with_selected(selected)
     }
 
-    /// The selections and the current search match: elements they touch show their markers. A
-    /// read-only view shows the rendered document only: nothing is ever revealed, so selecting
-    /// text to copy does not shift the layout.
-    fn reveal_ranges(&self, doc: &Document) -> Vec<TextRange> {
-        if self.read_only {
-            return Vec::new();
-        }
+    /// The selections and the current search match: the blocks they touch are laid out for them.
+    fn selected_ranges(&self, doc: &Document) -> Vec<TextRange> {
         let mut ranges: Vec<TextRange> = doc.selections().iter().map(|s| s.range()).collect();
         ranges.extend(self.search.current_range());
         ranges
@@ -759,7 +974,7 @@ impl EditorView {
         env: &Env<'_>,
         reveal: &Reveal,
         width: f32,
-        cache: &Cache,
+        cache: &mut Cache,
         item: &Item,
     ) -> Rc<dyn BlockLayout> {
         let composing = self
@@ -767,7 +982,7 @@ impl EditorView {
             .as_ref()
             .is_some_and(|comp| item.content.touches(comp.at));
         match item.kind {
-            ItemKind::Gap { separator } if !composing => {
+            ItemKind::Gap { separator, .. } if !composing => {
                 let touched = reveal.selection_touches(item.content);
                 let height = if separator && !touched {
                     self.config.spacing_px().max(1.0)
@@ -777,13 +992,15 @@ impl EditorView {
                 Rc::new(GapLayout::new(item.content, height))
             }
             // A blank line holding an IME composition is laid out as the paragraph it becomes.
-            ItemKind::Block(_) | ItemKind::Gap { .. } => {
+            ItemKind::Block(_) | ItemKind::Row { .. } | ItemKind::Gap { .. } => {
                 let kind = self.config.document_kind;
                 let synthesized;
                 let block = match item.kind {
-                    ItemKind::Block(index) if kind == DocumentKind::Markdown => {
-                        &doc.ast().blocks[index]
-                    }
+                    ItemKind::Block(index)
+                    | ItemKind::Row { block: index, .. }
+                    | ItemKind::Gap {
+                        split: Some(index), ..
+                    } if kind == DocumentKind::Markdown => &doc.ast().blocks[index],
                     _ => {
                         synthesized = document_block(doc, item, kind);
                         &synthesized
@@ -816,7 +1033,15 @@ impl EditorView {
                     registry: &self.registry,
                     plain_tokens: line_tokens,
                 };
-                if kind == DocumentKind::Markdown {
+                if let Some(index) = item.kind.split() {
+                    let rows = match item.kind {
+                        ItemKind::Row { row, .. } => row..row + 1,
+                        _ => 0..0,
+                    };
+                    let list = cache.rows.entry(index);
+                    let list = list.or_insert_with(|| self.registry.rows(&cx, block));
+                    Rc::from(list.measure(&cx, block, rows, item.content))
+                } else if kind == DocumentKind::Markdown {
                     Rc::from(self.registry.measure(&cx, block))
                 } else {
                     Rc::from(self.registry.measure_document(kind, &cx, block))
@@ -874,13 +1099,26 @@ impl EditorView {
             }
         }
         let line_px = c.line_px;
-        // Rebuilding the heights replaces measured heights with estimates: the item at the top
-        // and the distance into it are restored below so the same text stays in view.
-        let anchor = (c.heights_dirty && !c.items.is_empty()).then(|| {
-            let y = f64::from(c.scroll_y - TOP_PAD);
-            let index = c.heights.find(y);
-            (index, y - c.heights.prefix(index))
-        });
+        let items_key = (doc.version(), self.folds_epoch);
+        // Edits, folds and heights that are estimated anew move the text below them: the line at
+        // the top of the view and the distance into it are restored below, so the same text stays
+        // in view. At the top of the document, new text above the first line comes into view.
+        let top_line = c
+            .items_key
+            .filter(|key| (c.heights_dirty || *key != items_key) && c.scroll_y > TOP_PAD)
+            .map(|(version, _)| {
+                let y = f64::from(c.scroll_y - TOP_PAD);
+                let index = c.heights.find(y);
+                let within = y - c.heights.prefix(index);
+                let (offset, line) =
+                    c.layouts
+                        .get(&index)
+                        .map_or((c.items[index].range.start, 0.0), |layout| {
+                            let offset = layout.hit_test(Point::new(0.0, within as f32));
+                            (offset, layout.caret_rect(offset).y)
+                        });
+                (version, offset, within - f64::from(line))
+            });
         // One tokenizer run over the whole plain-text document per version (or language
         // change), never one per line: the highlighter rescans only the lines that changed.
         let language = self.plain_highlight_language();
@@ -895,9 +1133,10 @@ impl EditorView {
             };
             c.plain_key = Some(plain_key);
         }
-        let items_key = (doc.version(), self.folds_epoch);
         if c.items_key != Some(items_key) {
-            let items = build_document_items(&doc, &self.hidden, self.config.document_kind);
+            let kind = self.config.document_kind;
+            let splits = |block: &Block| self.registry.splits(block);
+            let items = build_document_items(&doc, &self.hidden, kind, &splits);
             let estimate = |item: &Item| self.estimate(item, line_px);
             c.heights = if c.items.is_empty() || c.heights_dirty {
                 HeightIndex::new(items.iter().map(estimate).collect())
@@ -907,7 +1146,7 @@ impl EditorView {
             c.items = items;
             c.items_key = Some(items_key);
             c.heights_dirty = false;
-            c.layouts.clear();
+            c.clear_layouts();
         } else if c.heights_dirty {
             c.heights = HeightIndex::new(
                 c.items
@@ -916,7 +1155,7 @@ impl EditorView {
                     .collect(),
             );
             c.heights_dirty = false;
-            c.layouts.clear();
+            c.clear_layouts();
         }
         let key = LayoutKey {
             version: doc.version(),
@@ -926,10 +1165,10 @@ impl EditorView {
             epoch: self.epoch,
         };
         if c.layout_key.as_ref() != Some(&key) {
-            c.layouts.clear();
+            c.clear_layouts();
             c.layout_key = Some(key);
         }
-        let ranges = self.reveal_ranges(&doc);
+        let ranges = self.selected_ranges(&doc);
         if c.selection_ranges != ranges {
             let old = std::mem::replace(&mut c.selection_ranges, ranges.clone());
             let touched = |range: TextRange| {
@@ -938,13 +1177,33 @@ impl EditorView {
                     .any(|sel| sel.start <= range.end && range.start <= sel.end)
             };
             let items = &c.items;
-            c.layouts.retain(|index, _| !touched(items[*index].range));
+            let blocks = &doc.ast().blocks;
+            c.layouts.retain(|index, _| {
+                // The caret in a list shows markers in all of its items.
+                let item = &items[*index];
+                let list = item.kind.split().map(|block| blocks[block].range);
+                !touched(list.unwrap_or(item.range))
+            });
         }
-        if let Some((index, offset)) = anchor {
-            let index = index.min(c.items.len() - 1);
-            self.ensure(&doc, env, &self.reveal(&doc), width, c, index);
-            let offset = offset.min(0.99 * f64::from(c.heights.height(index)));
-            c.scroll_y = scroll_to_content(c.heights.prefix(index) + offset);
+        // Text the user inserts at the start of the top line belongs into the view; what another
+        // program or view inserts there goes above it.
+        let assoc = if c.pending.is_some() {
+            Assoc::Before
+        } else {
+            Assoc::After
+        };
+        if let Some((offset, below)) = top_line.and_then(|(version, offset, below)| {
+            doc.map_since(version, offset, assoc)
+                .map(|offset| (offset, below))
+        }) {
+            // A line that is folded away is represented by its heading.
+            let offset = self.fold_at(offset).map_or(offset, |fold| fold.start);
+            let index = item_at(&c.items, offset);
+            let line = self
+                .ensure(&doc, env, &self.reveal(&doc), width, c, index)
+                .map_or(0.0, |layout| layout.caret_rect(offset).y);
+            let below = below.min(0.99 * f64::from(c.heights.height(index) - line));
+            c.scroll_y = scroll_to_content(c.heights.prefix(index) + f64::from(line) + below);
         }
         let max = self.max_scroll(c);
         c.scroll_y = c.scroll_y.clamp(0.0, max);
@@ -992,19 +1251,37 @@ impl EditorView {
     /// The caret in content coordinates (x from the column's left edge, y from the top of the
     /// content).
     pub(super) fn caret_content_rect(&self, env: &Env<'_>) -> Option<Rect> {
-        let (index, layout) = self.caret_layout(env)?;
-        let head = self.doc.borrow().primary_selection().head;
-        Some(layout.caret_rect(head).translate(0.0, self.item_top(index)))
+        let head = self.selection().head;
+        self.content_rect(env, head, self.line_end == Some(head))
+    }
+
+    /// [`EditorView::caret_content_rect`] for a caret at source `offset`; see [`caret_in`] for
+    /// `line_end`.
+    pub(super) fn content_rect(
+        &self,
+        env: &Env<'_>,
+        offset: usize,
+        line_end: bool,
+    ) -> Option<Rect> {
+        let (index, layout) = self.layout_at(env, offset)?;
+        let doc = self.doc.borrow();
+        let caret = caret_in(doc.buffer(), layout.as_ref(), offset, line_end);
+        Some(caret.translate(0.0, self.item_top(index)))
     }
 
     /// The item holding the primary caret and its layout.
     pub(super) fn caret_layout(&self, env: &Env<'_>) -> Option<(usize, Rc<dyn BlockLayout>)> {
+        self.layout_at(env, self.selection().head)
+    }
+
+    /// The item holding source `offset` and its layout.
+    fn layout_at(&self, env: &Env<'_>, offset: usize) -> Option<(usize, Rc<dyn BlockLayout>)> {
         let doc = self.doc.borrow();
         let mut cache = self.cache.borrow_mut();
         let c = &mut *cache;
         let reveal = self.reveal(&doc);
         let width = self.column().1;
-        let index = item_at(&c.items, doc.primary_selection().head);
+        let index = item_at(&c.items, offset);
         let layout = self.ensure(&doc, env, &reveal, width, c, index)?;
         Some((index, layout))
     }
@@ -1014,17 +1291,27 @@ impl EditorView {
         TOP_PAD + self.cache.borrow().heights.prefix(index) as f32
     }
 
-    /// Resolves a pending caret scroll. Returns whether the scroll offset changed.
-    fn apply_scroll_intent(&self, env: &Env<'_>) -> bool {
-        let intent = self.cache.borrow_mut().pending.take();
-        let Some(intent) = intent else {
-            return false;
+    /// Content y of the edge of the item at content y `y`: its bottom, or its top.
+    pub(super) fn block_edge(&self, y: f32, bottom: bool) -> f32 {
+        let index = self.cache.borrow().heights.find(f64::from(y - TOP_PAD));
+        self.item_top(index + usize::from(bottom))
+    }
+
+    /// Scrolls to where `intent` asks for. Returns whether the scroll offset changed.
+    fn apply_scroll_intent(&self, env: &Env<'_>, intent: ScrollIntent) -> bool {
+        let target = match intent {
+            ScrollIntent::Edge { offset, .. } => {
+                // The text can have changed since the scroll was asked for.
+                let offset = self.doc.borrow().buffer().floor_char_boundary(offset);
+                self.content_rect(env, offset, false)
+            }
+            _ => self.caret_content_rect(env),
         };
-        let Some(caret) = self.caret_content_rect(env) else {
+        let Some(caret) = target else {
             return false;
         };
         if self.is_unwrapped() {
-            let shown = self.bounds.width - 2.0 * MIN_MARGIN;
+            let shown = self.shown_width();
             let scroll = self.scroll_x.get();
             if caret.x < scroll {
                 self.scroll_x.set((caret.x - MIN_MARGIN).max(0.0));
@@ -1053,6 +1340,8 @@ impl EditorView {
                 self.config.typewriter_dead_zone,
                 true,
             ),
+            ScrollIntent::Edge { top: true, .. } => caret.y,
+            ScrollIntent::Edge { top: false, .. } => caret.bottom() - viewport,
         };
         let max = self.max_scroll(&cache);
         cache.scroll_y = wanted.clamp(0.0, max);
@@ -1062,10 +1351,16 @@ impl EditorView {
     /// Brings every cached structure up to date; call at the start of every pass and handler.
     pub(super) fn settle(&self, env: &Env<'_>) {
         self.prepare(env);
-        for _ in 0..3 {
-            self.layout_window(env);
-            if !self.apply_scroll_intent(env) {
-                break;
+        self.layout_window(env);
+        let intent = self.cache.borrow_mut().pending.take();
+        if let Some(intent) = intent {
+            // A jump lands among blocks whose heights are estimates. Measuring them moves the
+            // target, so the scroll is applied again until it holds.
+            for _ in 0..4 {
+                if !self.apply_scroll_intent(env, intent) {
+                    break;
+                }
+                self.layout_window(env);
             }
         }
         let max_x = self.horizontal_extent();
@@ -1087,9 +1382,14 @@ impl EditorView {
             point.x - left,
             content_y - TOP_PAD - c.heights.prefix(index) as f32,
         );
+        let offset = layout.hit_test(local);
+        let caret = layout.caret_rect(offset);
+        let line_end = local.y < caret.y
+            && wrapped_line_end(doc.buffer(), layout.as_ref(), offset, caret).is_some();
         Some(Hit {
             item: index,
-            offset: layout.hit_test(local),
+            offset,
+            line_end,
             local,
             layout,
         })
@@ -1145,7 +1445,14 @@ impl Widget for EditorView {
             .find(f64::from(cache.scroll_y + viewport - TOP_PAD));
         let selections: Vec<TextRange> = doc.selections().iter().map(|s| s.range()).collect();
         let current = item_at(&cache.items, doc.primary_selection().head);
-        let selection_color = if self.focused {
+        // The rows of a long list are one block for the pointer and for focus mode.
+        let split = |index: usize| cache.items.get(index).and_then(|item| item.kind.split());
+        let same_block = |index: usize, other: usize| {
+            index == other || (split(index).is_some() && split(index) == split(other))
+        };
+        // High contrast has one selection fill that its selected text is readable on.
+        let high_contrast = cx.theme.mode == ThemeMode::HighContrast;
+        let selection_color = if self.focused || high_contrast {
             tokens.selection_bg
         } else {
             tokens.selection_inactive_bg
@@ -1156,7 +1463,8 @@ impl Widget for EditorView {
             };
             let item = &cache.items[index];
             let top = self.bounds.y + TOP_PAD + cache.heights.prefix(index) as f32 - cache.scroll_y;
-            let extent = Rect::new(left - 64.0, top, width + 64.0, layout.height());
+            let shown = layout.content_width().max(width);
+            let extent = Rect::new(left - 64.0, top, shown + 64.0, layout.height());
             if !cx.needs_paint(extent) {
                 continue;
             }
@@ -1167,31 +1475,42 @@ impl Widget for EditorView {
                 config: &self.config,
                 strings: &self.strings,
                 text: cx.text,
-                hovered: self.hovered_item == Some(index),
+                hovered: self
+                    .hovered_item
+                    .is_some_and(|hovered| same_block(index, hovered)),
+                visible: (self.bounds.y - top, self.bounds.bottom() - top),
             };
             layout.paint_backdrop(&paint_cx, canvas);
             let found = self.search_rects(&**layout, item.range);
             for &(rect, is_current) in &found {
-                let fill = if is_current {
-                    tokens.highlight.orange.background
+                let radii = CornerRadii::uniform(2.0);
+                if is_current {
+                    let fill = tokens.highlight.orange.background;
+                    canvas.fill_rounded_rect(rect, radii, fill);
+                } else if high_contrast {
+                    // The system highlight would hide text in the window text color.
+                    canvas.stroke_rounded_rect(rect, radii, tokens.text, 1.0);
                 } else {
-                    tokens.highlight.yellow.background
-                };
-                canvas.fill_rounded_rect(rect, CornerRadii::uniform(2.0), fill);
+                    let fill = tokens.highlight.yellow.background;
+                    canvas.fill_rounded_rect(rect, radii, fill);
+                }
             }
             for selection in &selections {
                 let Some(shared) = selection.intersection(item.range) else {
                     continue;
                 };
                 for rect in layout.selection_rects(shared) {
-                    canvas.fill_rect(rect, selection_color);
+                    if paint_cx.shows(rect.y, rect.bottom()) {
+                        canvas.fill_rect(rect, selection_color);
+                    }
                 }
             }
             for &(rect, _) in found.iter().filter(|(_, is_current)| *is_current) {
                 canvas.stroke_rounded_rect(rect, CornerRadii::uniform(2.0), tokens.accent, 1.5);
             }
-            let dim =
-                self.focus_mode && index != current && matches!(item.kind, ItemKind::Block(_));
+            let dim = self.focus_mode
+                && !same_block(index, current)
+                && !matches!(item.kind, ItemKind::Gap { .. });
             if dim {
                 canvas.push_layer(0.35);
             }
@@ -1272,6 +1591,7 @@ impl Widget for EditorView {
             focusable: cx.is_focusable(),
             focused: cx.is_focused(),
             multiline: true,
+            read_only: self.read_only,
             ..AccessState::default()
         };
         out.insert(
@@ -1321,6 +1641,63 @@ impl Control for EditorView {
     fn id(&self) -> WidgetId {
         self.id
     }
+}
+
+/// The caret at source `offset` of `layout`. The offset where a line wraps is the end of that
+/// visual line as well as the start of the next one: `line_end` picks the former.
+fn caret_in(buffer: &Buffer, layout: &dyn BlockLayout, offset: usize, line_end: bool) -> Rect {
+    let caret = layout.caret_rect(offset);
+    if line_end {
+        wrapped_line_end(buffer, layout, offset, caret).unwrap_or(caret)
+    } else {
+        caret
+    }
+}
+
+/// The caret behind the last character of the visual line that wraps at `offset`, where `caret`
+/// is the caret at the start of the next one; `None` when no line wraps there.
+pub(super) fn wrapped_line_end(
+    buffer: &Buffer,
+    layout: &dyn BlockLayout,
+    offset: usize,
+    caret: Rect,
+) -> Option<Rect> {
+    if buffer.line_range(buffer.line_of(offset)).start == offset {
+        return None;
+    }
+    let last = buffer.prev_grapheme_boundary(offset);
+    layout
+        .selection_rects(TextRange::new(last, offset))
+        .last()
+        .filter(|rect| rect.y < caret.y)
+        .map(|rect| {
+            // The edge the character ends at: the left one in right-to-left text.
+            let x = rect.x + rect.right() - layout.caret_rect(last).x;
+            Rect::new(x, rect.y, 0.0, rect.height)
+        })
+}
+
+/// Where the visual line of `layout` that shows source `offset` starts: with the hidden marks in
+/// front of it.
+fn visual_line_start(buffer: &Buffer, layout: &dyn BlockLayout, offset: usize) -> usize {
+    let start = layout.line_range(offset).start;
+    let source = buffer.line_range(buffer.line_of(start)).start;
+    if layout.line_range(source).start == start {
+        source
+    } else {
+        start
+    }
+}
+
+/// Where the visual line of `layout` that starts at `at` ends, `limit` at the latest: at the
+/// next visual line, so with its line break and the hidden marks behind it.
+fn visual_line_end(buffer: &Buffer, layout: &dyn BlockLayout, at: usize, limit: usize) -> usize {
+    let line = layout.line_range(at);
+    let mut end = line.end.max(at);
+    while end < limit && (end == at || layout.line_range(end).start == line.start) {
+        end = buffer.line_range_with_terminator(buffer.line_of(end)).end;
+    }
+    end.min(limit)
 }
 
 /// The scroll offset that puts content y `y` at the top of the viewport. Rounded up to the

@@ -432,8 +432,25 @@ pub fn prepare_run(work: &Path, scenario: &str, theme: &str) -> Result<RunDirs, 
     Ok(dirs)
 }
 
+/// Checks that every name of `only` is a scenario: a misspelled one would run nothing and look
+/// like a success.
+fn check_names(only: &[String]) -> Result<(), Error> {
+    let known: Vec<&str> = scenarios(Path::new(""), Path::new(""), THEMES[0], 100)
+        .iter()
+        .map(|scenario| scenario.name)
+        .collect();
+    match only.iter().find(|name| !known.contains(&name.as_str())) {
+        None => Ok(()),
+        Some(unknown) => Err(Error::Usage(format!(
+            "no screenshot scenario is named `{unknown}`; the names are {}",
+            known.join(", ")
+        ))),
+    }
+}
+
 /// Runs `cargo xtask screenshots`.
 pub fn run(workspace: &Workspace, args: &ScreenshotArgs) -> Result<(), Error> {
+    check_names(&args.only)?;
     if !args.no_build {
         let mut build = run::cargo();
         build
@@ -526,6 +543,19 @@ mod tests {
                 assert!(text.contains(&format!("{shot}-dark.png")), "{shot}");
             }
         }
+    }
+
+    #[test]
+    fn a_scenario_name_that_does_not_exist_is_refused_with_the_known_names() {
+        let named = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert!(check_names(&[]).is_ok());
+        assert!(check_names(&named(&["settings", "quick-open"])).is_ok());
+        let error = check_names(&named(&["settings", "zen"])).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("`zen`"), "{text}");
+        assert!(text.contains("zen-focus"), "{text}");
     }
 
     #[test]

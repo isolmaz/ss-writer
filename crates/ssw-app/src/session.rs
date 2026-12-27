@@ -12,7 +12,7 @@ use ssw_io::session::{
     Session, SessionTab, SessionWindow, TabDocument, ViewState, WindowPlacement,
 };
 use ssw_io::store::{Store, StoreError, path_key};
-use ssw_io::workspace::ensure_default_folder;
+use ssw_io::workspace::{WELCOME_FILE_NAME, ensure_default_folder};
 use ssw_ui::editor::highlight::Language;
 
 use crate::args::Launch;
@@ -113,6 +113,9 @@ pub struct PlannedTab {
     pub document: PlannedDocument,
     /// The tab's workspace root.
     pub workspace: Option<PathBuf>,
+    /// The launch names the file: it is reported when it does not exist. A tab that only the
+    /// stored session has is dropped without a message then.
+    pub requested: bool,
 }
 
 /// A window to create at startup.
@@ -145,10 +148,12 @@ fn new_window(tabs: Vec<PlannedTab>) -> PlannedWindow {
     }
 }
 
+/// A tab for a file the launch names.
 fn file_tab(path: &Path) -> PlannedTab {
     PlannedTab {
         document: PlannedDocument::File(path.to_path_buf()),
         workspace: None,
+        requested: true,
     }
 }
 
@@ -156,6 +161,7 @@ fn folder_window(folder: &Path) -> PlannedWindow {
     new_window(vec![PlannedTab {
         document: PlannedDocument::NewUntitled,
         workspace: Some(folder.to_path_buf()),
+        requested: false,
     }])
 }
 
@@ -177,14 +183,15 @@ fn tab_keys(window: &PlannedWindow) -> Vec<Option<String>> {
         .collect()
 }
 
-/// The index of the tab of `window` that shows the file `path`; a tab for it is appended when
-/// none does. `keys` are the [`tab_keys`] of `window`.
+/// The index of the tab of `window` that shows the file `path` the launch names; a tab for it is
+/// appended when none does. `keys` are the [`tab_keys`] of `window`.
 fn tab_for(window: &mut PlannedWindow, keys: &mut Vec<Option<String>>, path: &Path) -> usize {
     let wanted = file_key(path);
     if let Some(shown) = keys
         .iter()
         .position(|key| key.as_deref() == Some(wanted.as_str()))
     {
+        window.tabs[shown].requested = true;
         return shown;
     }
     window.tabs.push(file_tab(path));
@@ -224,6 +231,7 @@ pub fn plan_startup(
                             }
                         },
                         workspace: tab.workspace.clone(),
+                        requested: false,
                     })
                     .collect(),
                 active_tab: window.active_tab,
@@ -265,12 +273,26 @@ pub fn plan_startup(
             _ => new_window(vec![PlannedTab {
                 document: PlannedDocument::NewUntitled,
                 workspace: None,
+                requested: false,
             }]),
         };
         plan.windows.push(window);
         plan.active_window = Some(0);
     }
     plan
+}
+
+/// The window of the first run (spec §5): the welcome document in its workspace `folder`.
+#[must_use]
+pub fn first_run_plan(folder: &Path) -> StartupPlan {
+    StartupPlan {
+        windows: vec![new_window(vec![PlannedTab {
+            document: PlannedDocument::File(folder.join(WELCOME_FILE_NAME)),
+            workspace: Some(folder.to_path_buf()),
+            requested: false,
+        }])],
+        active_window: Some(0),
+    }
 }
 
 /// A tab closed earlier, remembered for `Ctrl+Shift+T`.
@@ -339,9 +361,22 @@ impl SessionManager {
     ///
     /// # Errors
     /// [`StoreError`] when the database rejects the write; nothing is changed then.
+    /// [`StoreError::InvalidData`] when the structure is stored but the text of an untitled tab
+    /// is not (its buffer is closed and an earlier write of the text failed): the next start
+    /// could not restore that tab, so the caller must keep its text elsewhere.
     pub fn save(&self, session: &Session) -> Result<(), StoreError> {
         self.store_untitled(&self.untitled_texts(session))?;
-        self.store.borrow_mut().save_session(session)
+        self.store.borrow_mut().save_session(session)?;
+        let store = self.store.borrow();
+        let mut tabs = session.windows.iter().flat_map(|window| &window.tabs);
+        let incomplete = tabs.any(|tab| match &tab.document {
+            TabDocument::Untitled(id) => !matches!(store.untitled_get(id), Ok(Some(_))),
+            TabDocument::File(_) => false,
+        });
+        if incomplete {
+            return Err(StoreError::InvalidData("an untitled tab without its text"));
+        }
+        Ok(())
     }
 
     /// The text of every untitled buffer `session` names whose document is still open, as
@@ -703,6 +738,10 @@ mod tests {
             PlannedDocument::File(PathBuf::from(r"C:\a.md")),
             PlannedDocument::File(PathBuf::from(r"C:\b.md")),
         ];
+        let requested = |plan: &StartupPlan| -> Vec<bool> {
+            let tabs = &plan.windows[0].tabs;
+            tabs.iter().map(|tab| tab.requested).collect()
+        };
         let with_new = || {
             let mut documents = restored.clone();
             documents.push(PlannedDocument::File(PathBuf::from(r"C:\new.md")));
@@ -714,11 +753,15 @@ mod tests {
         assert_eq!(documents(&plan), restored);
         assert_eq!(plan.windows[0].active_tab, Some(1));
         assert_eq!(plan.active_window, Some(0));
+        // The user asked for the file, also when the session has it: only that tab counts as
+        // requested.
+        assert_eq!(requested(&plan), [false, true, false]);
 
         // The first file of the launch decides which tab is active, whether it is new or not.
         let plan = plan_for(&[r"C:\B.MD", r"C:\new.md"]);
         assert_eq!(documents(&plan), with_new());
         assert_eq!(plan.windows[0].active_tab, Some(2));
+        assert_eq!(requested(&plan), [false, false, true, true]);
         let plan = plan_for(&[r"C:\new.md", r"C:\b.md"]);
         assert_eq!(documents(&plan), with_new());
         assert_eq!(plan.windows[0].active_tab, Some(3));
@@ -1587,6 +1630,41 @@ mod tests {
             "{error}"
         );
         assert!(sessions.load().unwrap().windows.is_empty());
+
+        // Without a text to store it is the list of windows that is refused.
+        sabotage(tmp.path(), "DROP TABLE session_windows");
+        let described = SessionManager::describe(&[], None);
+        let error = sessions.save(&described).unwrap_err().to_string();
+        assert!(error.contains("no such table: session_windows"), "{error}");
+    }
+
+    #[test]
+    fn a_session_whose_untitled_text_was_never_stored_does_not_count_as_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docs, sessions) = manager(tmp.path());
+        // A quit closes the buffers first; writing their text failed (the database was locked).
+        let scratch = docs.new_untitled();
+        let windows = [WindowState {
+            placement: placement(5),
+            tabs: vec![TabState {
+                entry: Rc::clone(&scratch),
+                workspace: None,
+            }],
+            active_tab: Some(0),
+        }];
+        let described = SessionManager::describe(&windows, Some(0));
+        let texts = sessions.untitled_texts(&described);
+        assert!(docs.release(&scratch));
+        let error = sessions.save(&described).unwrap_err();
+        assert!(error.to_string().contains("untitled tab"), "{error}");
+        assert_eq!(
+            sessions.load().unwrap(),
+            described,
+            "windows and files are kept all the same"
+        );
+
+        sessions.store_untitled(&texts).unwrap();
+        sessions.save(&described).unwrap();
     }
 
     #[test]

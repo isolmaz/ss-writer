@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use ssw_core::links::eq_ordinal_ignore_case;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath, StrCmpLogicalW,
@@ -148,14 +149,6 @@ impl Node {
         Self::new(entry.name.clone(), &entry.meta)
     }
 
-    fn update_meta(&mut self, meta: &FileMeta) {
-        self.size = meta.size;
-        self.created = meta.created;
-        self.modified = meta.modified;
-        self.attrs = meta.attrs;
-        self.placeholder = meta.is_placeholder();
-    }
-
     /// Whether this is a folder.
     #[must_use]
     pub fn is_dir(&self) -> bool {
@@ -283,28 +276,32 @@ fn visible(node: &Node, options: &ViewOptions) -> bool {
     !(options.hide_non_markdown && class != FileClass::Markdown)
 }
 
+/// Whether Windows takes `a` and `b` for the same file name. Runs for every child of a folder at
+/// every event, so names without a special letter are compared without converting them.
+fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii()) && eq_ordinal_ignore_case(a, b))
+}
+
 /// Splits `path` below `root` into components, comparing case-insensitively.
 fn relative_components(root: &Path, path: &Path) -> Option<Vec<String>> {
-    let lower = |component: Component<'_>| component.as_os_str().to_string_lossy().to_lowercase();
-    let mut path_iter = path.components();
-    for expected in root.components().map(lower) {
-        if path_iter.next().map(lower) != Some(expected) {
+    let text = |component: Component<'_>| component.as_os_str().to_string_lossy().into_owned();
+    let mut path_iter = path.components().map(text);
+    for expected in root.components().map(text) {
+        if !path_iter
+            .next()
+            .is_some_and(|name| same_name(&name, &expected))
+        {
             return None;
         }
     }
-    Some(
-        path_iter
-            .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            .collect(),
-    )
+    Some(path_iter.collect())
 }
 
 fn find_child<'a>(node: &'a mut Node, name: &str) -> Option<&'a mut Node> {
-    let wanted = name.to_lowercase();
     node.children
         .as_mut()?
         .iter_mut()
-        .find(|child| child.name.to_lowercase() == wanted)
+        .find(|child| same_name(&child.name, name))
 }
 
 fn find_node<'a>(root: &'a mut Node, parts: &[String]) -> Option<&'a mut Node> {
@@ -319,6 +316,8 @@ fn find_node<'a>(root: &'a mut Node, parts: &[String]) -> Option<&'a mut Node> {
 fn reload_node(fs: &dyn FileSystem, node: &mut Node, path: &Path) -> Result<(), FsError> {
     let mut fresh: Vec<Node> = fs.list_dir(path)?.iter().map(Node::from_entry).collect();
     if let Some(mut old) = node.children.take() {
+        // Few of the entries are loaded folders: a big folder is not searched for every file.
+        old.retain(|previous| previous.children.is_some());
         for new in &mut fresh {
             if let Some(previous) = old.iter_mut().find(|candidate| candidate.name == new.name) {
                 new.children = previous.children.take();
@@ -400,12 +399,11 @@ impl Workspace {
         let parts = relative_components(&self.root, path)?;
         let mut node = &self.tree;
         for part in parts {
-            let wanted = part.to_lowercase();
             node = node
                 .children
                 .as_ref()?
                 .iter()
-                .find(|child| child.name.to_lowercase() == wanted)?;
+                .find(|child| same_name(&child.name, &part))?;
         }
         Some(node)
     }
@@ -473,11 +471,10 @@ impl Workspace {
         let mut parts = relative_components(&self.root, path)?;
         let name = parts.pop()?;
         let parent = find_node(&mut self.tree, &parts)?;
-        let wanted = name.to_lowercase();
         let children = parent.children.as_mut()?;
         let position = children
             .iter()
-            .position(|child| child.name.to_lowercase() == wanted)?;
+            .position(|child| same_name(&child.name, &name))?;
         Some(children.remove(position))
     }
 
@@ -500,17 +497,18 @@ impl Workspace {
         let Some(children) = parent.children.as_mut() else {
             return false;
         };
-        let wanted = name.to_lowercase();
+        let mut node = Node::new(name, &meta);
         if let Some(existing) = children
             .iter_mut()
-            .find(|child| child.name.to_lowercase() == wanted)
+            .find(|child| same_name(&child.name, &node.name))
         {
-            let before = existing.clone();
-            existing.name = name;
-            existing.update_meta(&meta);
-            return *existing != before;
+            // The loaded content stays with a folder, not with a file that took its place.
+            let loaded = existing.children.take().filter(|_| node.is_dir());
+            let changed = *existing != node;
+            node.children = loaded;
+            *existing = node;
+            return changed;
         }
-        let mut node = Node::new(name, &meta);
         if let Some(moved) = carried {
             node.children = moved.children;
         }

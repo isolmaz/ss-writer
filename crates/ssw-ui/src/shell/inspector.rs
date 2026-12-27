@@ -18,7 +18,7 @@ use ssw_core::i18n::{Arg, Localizer};
 use ssw_core::stats::Stats;
 use ssw_core::toc::Toc;
 
-use crate::access::{AccessAction, AccessNode, AccessTree, Role};
+use crate::access::{AccessAction, AccessNode, AccessTree, RangeValue, Role};
 use crate::canvas::{Canvas, Dash, IconFont};
 use crate::geometry::{CornerRadii, Insets, Point, Rect, Size};
 use crate::input::{
@@ -29,7 +29,8 @@ use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, W
 use crate::widgets::anim::Motion;
 use crate::widgets::scroll::{Axis, BAR_WIDTH, ScrollBar, scroll_info};
 use crate::widgets::{
-    Control, FONT_SIZE, draw_centered, draw_left_centered, focus_ring, glyph, layout_line, ui_style,
+    Control, FONT_SIZE, draw_centered, draw_left_centered, focus_ring, glyph, layout_line,
+    text_on_fill, ui_style,
 };
 
 /// Height of the tab header.
@@ -48,7 +49,7 @@ const INDENT: f32 = 16.0;
 const CHEVRON: f32 = 16.0;
 /// Inset of the content from the panel edges.
 const PADDING: f32 = 12.0;
-/// Size of one level filter button.
+/// Largest size of one level filter button; a narrow panel makes them narrower.
 const LEVEL_BUTTON: Size = Size::new(32.0, 24.0);
 /// Gap between the level buttons.
 const LEVEL_GAP: f32 = 4.0;
@@ -321,11 +322,15 @@ impl Inspector {
     /// Replaces the heading tree. Collapsed subtrees stay collapsed when their heading still
     /// exists.
     pub fn set_toc(&mut self, toc: &Toc) {
-        self.toc = toc.clone();
+        let old = std::mem::replace(&mut self.toc, toc.clone());
         self.heading_ids = toc.entries().iter().map(|_| WidgetId::allocate()).collect();
         let known: HashSet<&str> = toc.entries().iter().map(|e| e.slug.as_str()).collect();
         self.collapsed.retain(|slug| known.contains(slug.as_str()));
-        self.rebuild_rows();
+        let cursor = self.cursor.and_then(|row| {
+            let slug = &old.entries()[self.rows[row].entry].slug;
+            toc.entries().iter().position(|entry| entry.slug == *slug)
+        });
+        self.build_rows(cursor);
     }
 
     /// Moves the caret: the heading of the section containing `offset` becomes the current one.
@@ -345,10 +350,13 @@ impl Inspector {
         self.toc.current_section(self.caret)
     }
 
-    /// The visible row of the current section: the heading itself, or its nearest visible
-    /// ancestor when the heading is collapsed away or filtered out.
+    /// The visible row of the current section.
     fn current_row(&self) -> Option<usize> {
-        let mut entry = self.current_heading()?;
+        self.visible_row(self.current_heading()?)
+    }
+
+    /// The row of the heading `entry` or, while it is hidden, of its nearest visible ancestor.
+    fn visible_row(&self, mut entry: usize) -> Option<usize> {
         loop {
             if let Some(row) = self.rows.iter().position(|row| row.entry == entry) {
                 return Some(row);
@@ -451,6 +459,10 @@ impl Inspector {
                 path: link.path.clone(),
             });
         }
+        if rows == self.link_rows {
+            // The chosen link stays chosen.
+            return;
+        }
         self.link_rows = rows;
         self.link_cursor = None;
         self.rebuild_info();
@@ -496,7 +508,14 @@ impl Inspector {
         self.sync_scroll();
     }
 
+    /// Rebuilds the heading rows after the filter or a collapsed subtree changed.
     fn rebuild_rows(&mut self) {
+        let cursor = self.cursor.map(|row| self.rows[row].entry);
+        self.build_rows(cursor);
+    }
+
+    /// Builds the heading rows and puts the keyboard cursor on the heading `cursor`.
+    fn build_rows(&mut self, cursor: Option<usize>) {
         let entries = self.toc.entries();
         let visible = |index: usize| entries[index].level <= self.max_level;
         let mut rows = Vec::new();
@@ -528,7 +547,7 @@ impl Inspector {
             });
         }
         self.rows = rows;
-        self.cursor = self.cursor.filter(|&row| row < self.rows.len());
+        self.cursor = cursor.and_then(|entry| self.visible_row(entry));
         self.sync_scroll();
     }
 
@@ -577,10 +596,13 @@ impl Inspector {
 
     fn level_rect(&self, level: u8) -> Rect {
         let row = self.levels_rect();
+        let count = f32::from(LEVELS);
+        let room = (row.width - 2.0 * PADDING - (count - 1.0) * LEVEL_GAP).max(0.0);
+        let width = LEVEL_BUTTON.width.min(room / count);
         Rect::new(
-            row.x + PADDING + f32::from(level - 1) * (LEVEL_BUTTON.width + LEVEL_GAP),
+            row.x + PADDING + f32::from(level - 1) * (width + LEVEL_GAP),
             row.y + (row.height - LEVEL_BUTTON.height) / 2.0,
-            LEVEL_BUTTON.width,
+            width,
             LEVEL_BUTTON.height,
         )
     }
@@ -606,18 +628,32 @@ impl Inspector {
                 list.width,
                 ROW_HEIGHT,
             ),
-            InspectorTab::Info => {
-                let top: f32 = self.info_rows().take(index).map(InfoRow::height).sum();
-                let height = self.info_rows().nth(index).map_or(0.0, InfoRow::height);
-                Rect::new(list.x, list.y + top - offset, list.width, height)
-            }
+            InspectorTab::Info => self
+                .info_items()
+                .nth(index)
+                .map_or(Rect::ZERO, |(_, rect)| rect),
         }
     }
 
-    fn item_count(&self) -> usize {
+    /// The info rows with their scrolled rectangles, top to bottom.
+    fn info_items(&self) -> impl Iterator<Item = (&InfoRow, Rect)> {
+        let list = self.list_rect();
+        let mut top = list.y - self.bar.offset();
+        self.info_rows().map(move |row| {
+            let rect = Rect::new(list.x, top, list.width, row.height());
+            top = rect.bottom();
+            (row, rect)
+        })
+    }
+
+    /// The list item at the height of `y`.
+    fn item_at(&self, y: f32) -> Option<usize> {
         match self.tab {
-            InspectorTab::Contents => self.rows.len(),
-            InspectorTab::Info => self.info_rows().count(),
+            InspectorTab::Contents => {
+                let row = (y - self.list_rect().y + self.bar.offset()) / ROW_HEIGHT;
+                Some(row as usize).filter(|&row| row < self.rows.len())
+            }
+            InspectorTab::Info => self.info_items().position(|(_, rect)| y < rect.bottom()),
         }
     }
 
@@ -650,7 +686,7 @@ impl Inspector {
         if !self.list_rect().contains(point) {
             return None;
         }
-        let item = (0..self.item_count()).find(|&index| self.item_rect(index).contains(point))?;
+        let item = self.item_at(point.y)?;
         if self.tab == InspectorTab::Contents
             && self.rows[item].expandable
             && self.chevron_rect(item).contains(point)
@@ -730,6 +766,13 @@ impl Inspector {
                 let Some(hit) = hit else {
                     return EventResult::ignored();
                 };
+                // The panel has several focus stops: the keyboard goes to the one clicked.
+                cx.focus.focus(match hit {
+                    Hit::Tab(InspectorTab::Contents) => self.contents_tab_id,
+                    Hit::Tab(InspectorTab::Info) => self.info_tab_id,
+                    Hit::Level(_) => self.levels_id,
+                    Hit::Item(_) | Hit::Chevron(_) => self.list_id,
+                });
                 match hit {
                     Hit::Tab(tab) => self.select_tab(tab),
                     Hit::Level(level) => self.set_level(level),
@@ -742,7 +785,7 @@ impl Inspector {
                     },
                 }
                 cx.invalidate(self.bounds);
-                EventResult::handled_with_focus()
+                EventResult::handled()
             }
             (PointerEventKind::Move | PointerEventKind::Enter, _) => self.hover_to(cx, hit),
             (PointerEventKind::Leave, _) => self.hover_to(cx, None),
@@ -876,7 +919,14 @@ impl Inspector {
         self.rows.iter().position(|r| r.entry == parent)
     }
 
+    /// The page keys scroll the whole tab, the others walk through the backlinks.
     fn info_key(&mut self, key: u16) -> bool {
+        if matches!(key, vk::PAGE_UP | vk::PAGE_DOWN) {
+            let model = self.bar.model_mut();
+            let page = model.page();
+            model.scroll_by(if key == vk::PAGE_UP { -page } else { page });
+            return true;
+        }
         let links: Vec<usize> = self
             .info_rows()
             .enumerate()
@@ -929,43 +979,89 @@ impl Inspector {
         node
     }
 
-    /// Carries out an access action on the heading or backlink whose node has id `item`.
+    /// Carries out an access action on the tab, level filter, list, heading or info row whose
+    /// node has id `item`.
     pub fn perform_item(
         &mut self,
         cx: &mut EventCx,
         item: WidgetId,
         action: &AccessAction,
     ) -> bool {
-        let selecting = matches!(action, AccessAction::Select | AccessAction::Invoke);
-        if item == self.contents_tab_id || item == self.info_tab_id {
-            if !selecting {
-                return false;
-            }
-            let tab = if item == self.contents_tab_id {
-                InspectorTab::Contents
-            } else {
-                InspectorTab::Info
-            };
-            self.select_tab(tab);
-            cx.focus.focus(item);
-            cx.invalidate(self.bounds);
-            return true;
-        }
-        if let Some(row) = self.info_ids.iter().position(|id| *id == item) {
-            let done = selecting && self.tab == InspectorTab::Info && self.activate_link(row);
-            if done {
-                cx.invalidate(self.bounds);
-            }
-            return done;
-        }
-        let Some(entry) = self.heading_ids.iter().position(|id| *id == item) else {
-            return false;
+        let done = if item == self.contents_tab_id || item == self.info_tab_id {
+            self.perform_tab(cx, item, action)
+        } else if item == self.levels_id || item == self.list_id {
+            self.perform_control(cx, item, action)
+        } else if let Some(row) = self.info_ids.iter().position(|id| *id == item) {
+            self.tab == InspectorTab::Info && self.perform_info(cx, row, action)
+        } else if let Some(entry) = self.heading_ids.iter().position(|id| *id == item) {
+            self.perform_heading(cx, entry, action)
+        } else {
+            false
         };
+        if done {
+            cx.invalidate(self.bounds);
+        }
+        done
+    }
+
+    fn perform_tab(&mut self, cx: &mut EventCx, item: WidgetId, action: &AccessAction) -> bool {
+        match action {
+            AccessAction::Select | AccessAction::Invoke => {
+                let tab = if item == self.contents_tab_id {
+                    InspectorTab::Contents
+                } else {
+                    InspectorTab::Info
+                };
+                self.select_tab(tab);
+            }
+            AccessAction::Focus => {}
+            _ => return false,
+        }
+        cx.focus.focus(item);
+        true
+    }
+
+    /// Carries out `action` on the level filter or the list itself.
+    fn perform_control(&mut self, cx: &mut EventCx, item: WidgetId, action: &AccessAction) -> bool {
+        match action {
+            AccessAction::Focus => {
+                cx.focus.focus(item);
+            }
+            AccessAction::SetRangeValue(level) if item == self.levels_id => {
+                self.set_level(level.round() as u8);
+            }
+            AccessAction::ScrollTo {
+                vertical: Some(percent),
+                ..
+            } if item == self.list_id => {
+                self.bar.model_mut().jump_percent(*percent);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Carries out `action` on info row `row`: only backlinks can be activated or focused.
+    fn perform_info(&mut self, cx: &mut EventCx, row: usize, action: &AccessAction) -> bool {
+        match action {
+            AccessAction::Select | AccessAction::Invoke => return self.activate_link(row),
+            AccessAction::Focus if self.is_clickable(Hit::Item(row)) => {
+                self.link_cursor = Some(row);
+                cx.focus.focus(self.list_id);
+            }
+            AccessAction::ScrollIntoView => {}
+            _ => return false,
+        }
+        self.reveal_item(row);
+        true
+    }
+
+    fn perform_heading(&mut self, cx: &mut EventCx, entry: usize, action: &AccessAction) -> bool {
         let Some(row) = self.rows.iter().position(|row| row.entry == entry) else {
             return false;
         };
         let data = self.rows[row];
-        let done = match action {
+        match action {
             AccessAction::Select | AccessAction::Invoke => {
                 self.activate_row(row);
                 true
@@ -978,16 +1074,17 @@ impl Inspector {
                 self.set_collapsed(entry, true);
                 true
             }
+            AccessAction::Focus => {
+                self.move_cursor(row);
+                cx.focus.focus(self.list_id);
+                true
+            }
             AccessAction::ScrollIntoView => {
                 self.reveal_item(row);
                 true
             }
             _ => false,
-        };
-        if done {
-            cx.invalidate(self.bounds);
         }
-        done
     }
 }
 
@@ -1039,7 +1136,8 @@ impl Widget for Inspector {
         for tab in [InspectorTab::Contents, InspectorTab::Info] {
             let rect = self.tab_rect(tab);
             let active = tab == self.tab;
-            if self.hover == Some(Hit::Tab(tab)) && !active {
+            let hovered = self.hover == Some(Hit::Tab(tab)) && !active;
+            if hovered {
                 canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), tokens.hover_bg);
             }
             let (label, id) = match tab {
@@ -1055,6 +1153,8 @@ impl Widget for Inspector {
             let text = cx.text.layout(label, &style, &[], &[], f32::INFINITY);
             let color = if active {
                 tokens.text
+            } else if hovered {
+                text_on_fill(cx.theme, tokens.text_muted)
             } else {
                 tokens.text_muted
             };
@@ -1152,13 +1252,20 @@ impl Widget for Inspector {
         let mut children = vec![self.header_id];
         if self.tab == InspectorTab::Contents {
             let child = cx.for_widget(self.levels_id);
+            // One value from 1 to 6, as the arrow keys see it.
             let mut node = AccessNode::new(
                 self.levels_id,
-                Role::Group,
+                Role::Slider,
                 self.strings.level_filter.clone(),
                 self.levels_rect(),
             )
             .with_value(self.strings.levels[usize::from(self.max_level - 1)].clone());
+            node.patterns.range_value = Some(RangeValue {
+                value: f64::from(self.max_level),
+                min: 1.0,
+                max: f64::from(LEVELS),
+                step: 1.0,
+            });
             node.state.focusable = child.is_focusable();
             node.state.focused = child.is_focused();
             out.insert(node);
@@ -1181,25 +1288,31 @@ impl Widget for Inspector {
                 Role::Tree
             }
             InspectorTab::Info => {
-                for (index, row) in self.info_rows().enumerate() {
-                    let rect = self.item_rect(index);
+                for (index, (row, rect)) in self.info_items().enumerate() {
                     let id = self.info_ids[index];
-                    let node = match row {
+                    let mut node = match row {
                         InfoRow::Section(text) | InfoRow::Note(text) => {
                             AccessNode::new(id, Role::Text, text.clone(), rect)
                         }
                         InfoRow::Pair { label, value } => {
-                            AccessNode::new(id, Role::ListItem, label.clone(), rect)
-                                .with_value(value.clone())
+                            let mut node = AccessNode::new(id, Role::ListItem, label.clone(), rect)
+                                .with_value(value.clone());
+                            node.state.read_only = true;
+                            node.patterns.value = true;
+                            node
                         }
                         InfoRow::Link { title, path, .. } => {
                             let mut node =
                                 AccessNode::new(id, Role::Hyperlink, title.clone(), rect)
                                     .with_description(path.clone());
+                            node.state.focusable = true;
+                            node.state.focused =
+                                list_cx.is_focused() && self.link_cursor == Some(index);
                             node.patterns.invoke = true;
                             node
                         }
                     };
+                    node.state.offscreen = !rect.intersects(list);
                     list_children.push(id);
                     out.insert(node);
                 }
@@ -1245,6 +1358,8 @@ impl Inspector {
             );
             let color = if active {
                 tokens.accent_text_on
+            } else if hovered {
+                text_on_fill(cx.theme, tokens.text_muted)
             } else {
                 tokens.text_muted
             };
@@ -1312,6 +1427,8 @@ impl Inspector {
             }
             let color = if current == Some(index) {
                 tokens.text
+            } else if self.hover == Some(Hit::Item(index)) {
+                text_on_fill(cx.theme, tokens.text_muted)
             } else {
                 tokens.text_muted
             };
@@ -1335,8 +1452,7 @@ impl Inspector {
     fn paint_info(&self, cx: &PaintCx, canvas: &mut dyn Canvas) {
         let tokens = &cx.theme.tokens;
         let list = self.list_rect();
-        for (index, row) in self.info_rows().enumerate() {
-            let rect = self.item_rect(index);
+        for (index, (row, rect)) in self.info_items().enumerate() {
             if !rect.intersects(list) {
                 continue;
             }
@@ -1386,20 +1502,26 @@ impl Inspector {
                 InfoRow::Link { title, path, .. } => {
                     let pill = rect.inset(Insets::symmetric(4.0, 1.0));
                     let radius = CornerRadii::uniform(tokens.metrics.control_radius);
-                    if self.hover == Some(Hit::Item(index)) {
+                    let (title_color, path_color) = if self.hover == Some(Hit::Item(index)) {
                         canvas.fill_rounded_rect(pill, radius, tokens.hover_bg);
-                    }
+                        (
+                            text_on_fill(cx.theme, tokens.link),
+                            text_on_fill(cx.theme, tokens.text_muted),
+                        )
+                    } else {
+                        (tokens.link, tokens.text_muted)
+                    };
                     let top = Rect::new(rect.x, rect.y + 4.0, rect.width, 20.0);
                     let bottom = Rect::new(rect.x, rect.y + 24.0, rect.width, 20.0);
                     let name = layout_line(cx.text, cx.theme, title, FONT_SIZE);
-                    draw_left_centered(canvas, name.as_ref(), rect.x + PADDING, top, tokens.link);
+                    draw_left_centered(canvas, name.as_ref(), rect.x + PADDING, top, title_color);
                     let detail = layout_line(cx.text, cx.theme, path, 12.0);
                     draw_left_centered(
                         canvas,
                         detail.as_ref(),
                         rect.x + PADDING,
                         bottom,
-                        tokens.text_muted,
+                        path_color,
                     );
                     if cx.for_widget(self.list_id).is_focused() && self.link_cursor == Some(index) {
                         focus_ring::paint(canvas, pill, tokens.metrics.control_radius, cx.theme);
@@ -1416,7 +1538,7 @@ mod tests {
     use crate::canvas::DrawOp;
     use crate::input::{Modifiers, WheelEvent};
     use crate::widget::Invalidation;
-    use crate::widgets::testkit::Harness;
+    use crate::widgets::testkit::{Harness, contrast_theme};
     use ssw_core::markdown::parse_document;
 
     const SHELL_FTL: &str = include_str!("../../../../assets/i18n/en/shell.ftl");
@@ -1895,7 +2017,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("Contents", true), ("Info", false)]
         );
-        assert_eq!(children[1].role, Role::Group);
+        assert_eq!(children[1].role, Role::Slider);
         assert_eq!(children[1].value.as_deref(), Some("H6"));
         assert_eq!(children[2].role, Role::Tree);
         let items: Vec<_> = tree.children(children[2].id).collect();
@@ -2433,6 +2555,252 @@ mod tests {
         assert_eq!(focused(&harness, &inspector), vec!["Setup"]);
         harness.focus.focus(inspector.contents_tab_id);
         assert!(focused(&harness, &inspector).is_empty());
+    }
+
+    /// The panel with its Info tab open: 540 DIPs of rows in a list `height` minus 40 DIPs tall.
+    fn info_tab(height: f32) -> (Harness, Inspector) {
+        let (mut harness, mut inspector) = setup();
+        fill_info(&mut inspector);
+        inspector.set_tab(InspectorTab::Info);
+        harness.arrange(&mut inspector, Rect::new(800.0, 80.0, 280.0, height));
+        (harness, inspector)
+    }
+
+    fn perform(
+        harness: &mut Harness,
+        inspector: &mut Inspector,
+        item: WidgetId,
+        action: &AccessAction,
+    ) -> bool {
+        let mut cx = harness.event_cx(inspector.id());
+        inspector.perform_item(&mut cx, item, action)
+    }
+
+    fn node_named(harness: &Harness, inspector: &Inspector, name: &str) -> AccessNode {
+        let tree = harness.tree(inspector);
+        let node = tree.nodes().iter().find(|node| node.name == name);
+        node.cloned().expect("a node with this name")
+    }
+
+    #[test]
+    fn assistive_technology_reads_and_sets_the_level_filter_as_one_value() {
+        let (mut harness, mut inspector) = setup();
+        let levels = inspector.levels_id;
+        let shown = |harness: &Harness, inspector: &Inspector| {
+            let node = node_named(harness, inspector, "Heading levels");
+            (node.patterns.range_value, node.value)
+        };
+        let range = |value: f64| {
+            Some(RangeValue {
+                value,
+                min: 1.0,
+                max: 6.0,
+                step: 1.0,
+            })
+        };
+        assert_eq!(
+            shown(&harness, &inspector),
+            (range(6.0), Some("H6".to_owned()))
+        );
+        let to_h3 = AccessAction::SetRangeValue(3.0);
+        assert!(perform(&mut harness, &mut inspector, levels, &to_h3));
+        assert_eq!(
+            shown(&harness, &inspector),
+            (range(3.0), Some("H3".to_owned()))
+        );
+        assert_eq!(
+            inspector.take_events(),
+            vec![InspectorEvent::LevelFilterChanged(3)]
+        );
+        let beyond = AccessAction::SetRangeValue(40.0);
+        assert!(perform(&mut harness, &mut inspector, levels, &beyond));
+        assert_eq!(inspector.level_filter(), 6);
+        let focus = AccessAction::Focus;
+        assert!(perform(&mut harness, &mut inspector, levels, &focus));
+        assert!(harness.focus.is_focused(levels));
+        let invoke = AccessAction::Invoke;
+        assert!(!perform(&mut harness, &mut inspector, levels, &invoke));
+    }
+
+    #[test]
+    fn assistive_technology_moves_the_keyboard_and_scrolls_the_outline() {
+        let (mut harness, mut inspector) = long_outline(Motion::reduced());
+        let list = inspector.list_id;
+        let focus = AccessAction::Focus;
+        assert!(perform(&mut harness, &mut inspector, list, &focus));
+        assert!(harness.focus.is_focused(list));
+        let to_the_end = AccessAction::ScrollTo {
+            horizontal: None,
+            vertical: Some(100.0),
+        };
+        assert!(perform(&mut harness, &mut inspector, list, &to_the_end));
+        assert_eq!(
+            inspector.scroll_offset(),
+            inspector.bar.model().max_offset()
+        );
+        let info_tab = inspector.info_tab_id;
+        assert!(perform(&mut harness, &mut inspector, info_tab, &focus));
+        assert!(harness.focus.is_focused(info_tab));
+        assert_eq!(inspector.tab(), InspectorTab::Contents);
+        // Focus on a heading chooses its row and shows it.
+        let first = inspector.heading_ids[0];
+        assert!(perform(&mut harness, &mut inspector, first, &focus));
+        assert!(harness.focus.is_focused(list));
+        assert_eq!(inspector.cursor, Some(0));
+        assert_eq!(inspector.scroll_offset(), 0.0);
+        assert!(inspector.take_events().is_empty());
+    }
+
+    #[test]
+    fn info_rows_expose_their_value_and_backlinks_take_the_keyboard() {
+        let (mut harness, mut inspector) = info_tab(400.0);
+        let words = node_named(&harness, &inspector, "Words");
+        assert!(words.patterns.value && words.state.read_only);
+        assert_eq!(words.value.as_deref(), Some("340"));
+        assert!(!words.state.offscreen);
+        let plan = node_named(&harness, &inspector, "Plan");
+        assert!(plan.state.offscreen && !plan.state.focused);
+
+        let focus = AccessAction::Focus;
+        assert!(perform(&mut harness, &mut inspector, plan.id, &focus));
+        let plan = node_named(&harness, &inspector, "Plan");
+        assert!(plan.state.focused && !plan.state.offscreen);
+        assert!(node_named(&harness, &inspector, "Words").state.offscreen);
+        assert!(!perform(&mut harness, &mut inspector, words.id, &focus));
+        let show = AccessAction::ScrollIntoView;
+        assert!(perform(&mut harness, &mut inspector, words.id, &show));
+        assert!(!node_named(&harness, &inspector, "Words").state.offscreen);
+        assert!(inspector.take_events().is_empty());
+    }
+
+    #[test]
+    fn the_page_keys_scroll_the_info_tab_with_and_without_backlinks() {
+        // The list shows 160 DIPs, a page is 144.
+        let (mut harness, mut inspector) = info_tab(200.0);
+        focus_list(&mut harness, &inspector);
+        for (key, offset) in [
+            (vk::PAGE_DOWN, 144.0),
+            (vk::PAGE_DOWN, 288.0),
+            (vk::PAGE_DOWN, 380.0),
+            (vk::PAGE_UP, 236.0),
+            (vk::PAGE_UP, 92.0),
+            (vk::PAGE_UP, 0.0),
+        ] {
+            assert!(harness.key(&mut inspector, key).handled);
+            assert_eq!(inspector.scroll_offset(), offset);
+        }
+        inspector.set_backlinks(&[], &localizer());
+        assert!(harness.key(&mut inspector, vk::PAGE_DOWN).handled);
+        assert_eq!(inspector.scroll_offset(), 144.0);
+    }
+
+    #[test]
+    fn hovered_tabs_levels_headings_and_backlinks_are_readable_in_high_contrast() {
+        let color = |harness: &mut Harness, inspector: &Inspector, wanted: &str| {
+            harness.paint(inspector).ops().find_map(|op| match op {
+                DrawOp::Text { text, color, .. } if text == wanted => Some(*color),
+                _ => None,
+            })
+        };
+        let (mut harness, mut inspector) = setup();
+        harness.theme = contrast_theme();
+        let tokens = harness.theme.tokens;
+        for (text, at) in [
+            ("Info", inspector.tab_rect(InspectorTab::Info)),
+            ("H3", inspector.level_rect(3)),
+            ("Usage", inspector.item_rect(3)),
+        ] {
+            let resting = color(&mut harness, &inspector, text);
+            assert_eq!(resting, Some(tokens.text_muted), "{text}");
+            harness.hover(&mut inspector, at.center());
+            let hovered = color(&mut harness, &inspector, text);
+            assert_eq!(hovered, Some(tokens.hover_text), "{text}");
+        }
+
+        let (mut harness, mut inspector) = info_tab(700.0);
+        harness.theme = contrast_theme();
+        let plan = inspector.item_rect(15).center();
+        harness.hover(&mut inspector, plan);
+        for (text, expected) in [
+            ("Plan", tokens.hover_text),
+            ("plans\\plan.md", tokens.hover_text),
+            ("Journal", tokens.link),
+            ("journal.md", tokens.text_muted),
+        ] {
+            let drawn = color(&mut harness, &inspector, text);
+            assert_eq!(drawn, Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_click_gives_the_keyboard_to_the_control_under_the_pointer() {
+        let (mut harness, mut inspector) = setup();
+        for (at, id) in [
+            (inspector.level_rect(3), inspector.levels_id),
+            (inspector.item_rect(1), inspector.list_id),
+            (inspector.chevron_rect(1), inspector.list_id),
+            (
+                inspector.tab_rect(InspectorTab::Contents),
+                inspector.contents_tab_id,
+            ),
+            (
+                inspector.tab_rect(InspectorTab::Info),
+                inspector.info_tab_id,
+            ),
+        ] {
+            assert!(harness.click(&mut inspector, at.center()).handled);
+            assert!(harness.focus.is_focused(id));
+        }
+        // Space acts on the tab that was clicked.
+        inspector.take_events();
+        harness.key(&mut inspector, vk::SPACE);
+        assert_eq!(inspector.tab(), InspectorTab::Info);
+        assert!(inspector.take_events().is_empty());
+    }
+
+    #[test]
+    fn the_keyboard_row_follows_its_heading_when_the_outline_changes() {
+        let (mut harness, mut inspector) = setup();
+        let chosen = |inspector: &Inspector| {
+            let row = inspector.cursor?;
+            Some(inspector.row_label(row).to_owned())
+        };
+        focus_list(&mut harness, &inspector);
+        harness.key(&mut inspector, vk::END);
+        assert_eq!(chosen(&inspector).as_deref(), Some("Deep"));
+        // A heading above it appears, and one above it is collapsed.
+        inspector.set_toc(&toc_of(&format!("# New\n{DOC}")));
+        assert_eq!(chosen(&inspector).as_deref(), Some("Deep"));
+        inspector.set_collapsed(2, true);
+        assert_eq!(chosen(&inspector).as_deref(), Some("Deep"));
+        // A hidden heading leaves the keyboard on the one it is under.
+        inspector.set_collapsed(5, true);
+        assert_eq!(chosen(&inspector).as_deref(), Some("Reference"));
+        inspector.set_toc(&toc_of("# Other\n"));
+        assert_eq!(chosen(&inspector), None);
+    }
+
+    #[test]
+    fn the_chosen_backlink_stays_chosen_until_the_backlinks_change() {
+        let (mut harness, mut inspector) = info_tab(400.0);
+        focus_list(&mut harness, &inspector);
+        harness.key(&mut inspector, vk::DOWN);
+        assert_eq!(inspector.link_cursor, Some(15));
+        inspector.set_backlinks(&links(), &localizer());
+        assert_eq!(inspector.link_cursor, Some(15));
+        inspector.set_backlinks(&links()[..1], &localizer());
+        assert_eq!(inspector.link_cursor, None);
+    }
+
+    #[test]
+    fn the_level_filter_fits_the_narrowest_panel() {
+        let (mut harness, mut inspector) = setup();
+        assert_eq!(inspector.level_rect(6).width, LEVEL_BUTTON.width);
+        let narrow = Rect::new(800.0, 80.0, 220.0, 400.0);
+        harness.arrange(&mut inspector, narrow);
+        let last = inspector.level_rect(6);
+        assert!(last.right() <= narrow.right() - PADDING + 0.01, "{last:?}");
+        assert!(!last.intersects(inspector.level_rect(5)));
     }
 
     #[test]

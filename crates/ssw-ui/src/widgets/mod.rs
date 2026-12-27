@@ -41,8 +41,8 @@ use crate::geometry::{Color, CornerRadii, Insets, Point, Rect};
 use crate::input::{Cursor, PointerButton, PointerEvent, PointerEventKind};
 use crate::services::{Clipboard, TimerId};
 use crate::text::{TextLayout, TextLayoutEngine, TextStyle};
-use crate::theme::Theme;
-use crate::widget::{AccessCx, EventCx, EventResult, Widget, WidgetId};
+use crate::theme::{Theme, ThemeMode};
+use crate::widget::{AccessCx, EventCx, EventResult, FocusManager, Widget, WidgetId};
 
 use anim::{Easing, HOVER_DURATION, Motion, PRESS_DURATION, Transition};
 
@@ -64,7 +64,7 @@ pub(crate) mod testkit {
     use crate::geometry::Size;
     use crate::input::{Event, FocusEvent, KeyEvent, Modifiers, PointerEventKind, PointerType};
     use crate::text::MonoTextEngine;
-    use crate::theme::{DEFAULT_ACCENT, Theme};
+    use crate::theme::{DEFAULT_ACCENT, SystemColors, Theme};
     use crate::widget::{AccessCx, FocusManager, LayoutCx, PaintCx, PointerCapture, Requests};
 
     pub(crate) struct Harness {
@@ -164,6 +164,7 @@ pub(crate) mod testkit {
             widget.event(&mut cx, &event)
         }
 
+        /// Presses and releases a key; the result is the one of the press.
         pub fn key(&mut self, widget: &mut dyn Control, vk: u16) -> EventResult {
             self.key_with(widget, vk, Modifiers::NONE)
         }
@@ -174,7 +175,16 @@ pub(crate) mod testkit {
             vk: u16,
             mods: Modifiers,
         ) -> EventResult {
-            self.send(widget, Event::Key(KeyEvent::press(vk, mods)))
+            let press = KeyEvent::press(vk, mods);
+            let result = self.send(widget, Event::Key(press));
+            self.send(
+                widget,
+                Event::Key(KeyEvent {
+                    is_down: false,
+                    ..press
+                }),
+            );
+            result
         }
 
         pub fn text(&mut self, widget: &mut dyn Control, text: &str) -> EventResult {
@@ -288,6 +298,20 @@ pub(crate) mod testkit {
             let mut cx = self.event_cx(id);
             widget.perform(&mut cx, &action)
         }
+    }
+
+    /// A contrast theme in which every pair of colors that may meet is distinct.
+    pub(crate) fn contrast_theme() -> Theme {
+        Theme::high_contrast(SystemColors {
+            window: Color::from_rgb_u32(0x000000),
+            window_text: Color::from_rgb_u32(0xFFFFFF),
+            gray_text: Color::from_rgb_u32(0x3FF23F),
+            highlight: Color::from_rgb_u32(0x1AEBFF),
+            highlight_text: Color::from_rgb_u32(0x101010),
+            button_face: Color::from_rgb_u32(0x202020),
+            button_text: Color::from_rgb_u32(0xFEFEFE),
+            hotlight: Color::from_rgb_u32(0xFFFF00),
+        })
     }
 
     struct NoTimers;
@@ -472,8 +496,8 @@ impl Interaction {
                 cx.invalidate(bounds);
                 PointerOutcome::Handled
             }
-            PointerEventKind::Up => {
-                if event.button != Some(PointerButton::Left) || !self.pressed {
+            PointerEventKind::Up | PointerEventKind::Cancel => {
+                if !event.ends_press() || !self.pressed {
                     return PointerOutcome::Ignored;
                 }
                 self.set_pressed(cx, false);
@@ -526,10 +550,42 @@ pub(crate) fn outcome_result(outcome: PointerOutcome) -> EventResult {
     }
 }
 
+/// The color of text on a hover, pressed or selected fill, given the one it has at rest. Those
+/// fills are the system highlight in high contrast, on which only its own text color is readable.
+pub(crate) fn text_on_fill(theme: &Theme, resting: Color) -> Color {
+    if theme.mode == ThemeMode::HighContrast {
+        theme.tokens.hover_text
+    } else {
+        resting
+    }
+}
+
 /// Handles `AccessAction::Focus`: moves focus to the widget and reports whether it has it now.
 pub(crate) fn perform_focus(cx: &mut EventCx) -> bool {
     cx.focus_self();
     cx.is_focused()
+}
+
+/// Moves the keyboard from one of `stops` to the next one (`forward`) or the previous one that
+/// can take it, wrapping around: Tab inside a popup that keeps it. When none of them has it (the
+/// control that had it was disabled), it enters at the first or the last one.
+pub(crate) fn step_focus(focus: &mut FocusManager, stops: &[WidgetId], forward: bool) {
+    let stops: Vec<WidgetId> = stops
+        .iter()
+        .copied()
+        .filter(|id| focus.can_focus(*id))
+        .collect();
+    let current = stops.iter().position(|id| focus.is_focused(*id));
+    let next = if forward {
+        stops
+            .get(current.map_or(0, |index| index + 1))
+            .or(stops.first())
+    } else {
+        stops[..current.unwrap_or(0)].last().or(stops.last())
+    };
+    if let Some(next) = next {
+        focus.focus(*next);
+    }
 }
 
 /// The common state flags of a focusable control.
@@ -813,6 +869,49 @@ mod tests {
     }
 
     #[test]
+    fn kit_a_pointer_the_system_takes_ends_the_press_without_a_click() {
+        let mut harness = Harness::new();
+        let left = Some(PointerButton::Left);
+        // Presses at `at` and loses the pointer; the button is let go there later.
+        let lose = |harness: &mut Harness, widget: &mut dyn Control, at: Point| {
+            harness.pointer(widget, PointerEventKind::Down, left, at);
+            assert!(harness.capture.is_captured_by(widget.id()));
+            let gone = Point::new(-1.0, -1.0);
+            let lost = harness.pointer(widget, PointerEventKind::Cancel, None, gone);
+            assert!(lost.handled);
+            assert_eq!(harness.capture.owner(), None);
+            harness.hover(widget, Point::new(at.x + 40.0, at.y));
+            let up = harness.pointer(widget, PointerEventKind::Up, left, at);
+            assert!(!up.handled, "nothing is pressed any more");
+        };
+
+        let mut button = button::Button::icon(glyph::ADD, "Add");
+        let at = harness.place(&mut button, Point::ZERO).center();
+        lose(&mut harness, &mut button, at);
+        assert!(!button.take_activated());
+
+        let mut slider = slider::Slider::new("Volume", 0.0, 100.0, 50.0, 1.0);
+        let at = harness.place(&mut slider, Point::ZERO).center();
+        lose(&mut harness, &mut slider, at);
+        assert!(!slider.is_dragging());
+
+        let mut bar = scroll::ScrollBar::new(scroll::Axis::Vertical, "");
+        bar.model_mut().set_extent(200.0, 800.0);
+        harness.arrange(&mut bar, Rect::new(0.0, 0.0, 12.0, 200.0));
+        let at = bar.thumb_rect().center();
+        lose(&mut harness, &mut bar, at);
+        assert!(!bar.is_dragging());
+
+        let clipboard: SharedClipboard =
+            Rc::new(RefCell::new(crate::services::MemoryClipboard::default()));
+        let mut text_box = textbox::TextBox::new("Name", "some words", clipboard);
+        let bounds = harness.place(&mut text_box, Point::ZERO);
+        let at = Point::new(bounds.x + 20.0, bounds.center().y);
+        lose(&mut harness, &mut text_box, at);
+        assert!(text_box.selection().is_empty(), "the move selected nothing");
+    }
+
+    #[test]
     fn kit_interaction_hover_and_ignored_events() {
         let mut harness = Harness::new();
         let mut interaction = Interaction::new(Motion::reduced());
@@ -959,6 +1058,33 @@ mod tests {
         harness.run_animations(&mut button);
         assert!(harness.requests.timers().is_empty());
         assert!(!harness.requests.animation_frame_requested());
+    }
+
+    #[test]
+    fn kit_step_focus_wraps_around_and_enters_at_the_near_end() {
+        let [first, middle, last, disabled] = std::array::from_fn(|_| WidgetId::allocate());
+        let stops = [first, middle, last, disabled];
+        let mut focus = FocusManager::new();
+        focus.set_tab_order([first, middle, last]);
+        focus.focus(first);
+        for (forward, next) in [
+            (true, middle),
+            (true, last),
+            (true, first),
+            (false, last),
+            (false, middle),
+        ] {
+            step_focus(&mut focus, &stops, forward);
+            assert_eq!(focus.focused(), Some(next));
+        }
+        for (forward, entered) in [(true, first), (false, last)] {
+            focus.blur();
+            step_focus(&mut focus, &stops, forward);
+            assert_eq!(focus.focused(), Some(entered));
+        }
+        // Without a control that can take the keyboard nothing happens.
+        step_focus(&mut focus, &[disabled], true);
+        assert_eq!(focus.focused(), Some(last));
     }
 
     #[test]

@@ -4,12 +4,6 @@
 //! content at the position of the widgets (found through their accessibility nodes) and what the
 //! user would see is read back from the accessibility tree, the menus the loop owner would
 //! show, the document text, the bytes on disk and the clipboard.
-//!
-//! Deleting moves files to the real Recycle Bin: those tests name their files with a token and
-//! purge exactly the bin items carrying it afterwards (see `files_common`).
-
-#[path = "../../ssw-io/tests/files_common/mod.rs"]
-mod files_common;
 
 use std::cell::RefCell;
 use std::os::windows::fs::FileTimesExt;
@@ -17,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use files_common::RecycleBinGuard;
 use ssw_app::app::{AppCore, ShellHost, run};
 use ssw_app::args::Args;
 use ssw_app::documents::{canonical_path, replace_text};
@@ -45,10 +38,12 @@ use ssw_ui::input::{
 use ssw_ui::services::{Clipboard, Clock, FakeClock, MemoryClipboard, MessageBoxResult};
 use ssw_ui::shell::inspector::InspectorEvent;
 use ssw_ui::shell::sidebar::{HeaderMenu, SidebarEvent};
+use ssw_ui::shell::statusbar::StatusEvent;
 use ssw_ui::text::MonoTextEngine;
 use ssw_ui::widgets::SharedClipboard;
+use ssw_win::dragdrop::Effect;
 use ssw_win::gfx::Driver;
-use ssw_win::locale::Locale;
+use ssw_win::locale::{Locale, in_time_zone, local_date};
 use ssw_win::menus::{CheckState, MenuEntry, MenuItem};
 use ssw_win::window::current_os_version;
 
@@ -544,10 +539,7 @@ fn the_info_tab_shows_the_file_details() {
             rig.info("Size"),
             locale.format_file_size(notes.len() as u64)
         );
-        assert_eq!(
-            rig.info("Created"),
-            locale.format_date_short(2020, 1, 1).unwrap()
-        );
+        assert_eq!(rig.info("Created"), local_date_text(1_577_881_800));
         // A date beyond the year 9999 cannot be shown.
         assert_eq!(rig.info("Modified"), "—");
         assert!(
@@ -560,6 +552,45 @@ fn the_info_tab_shows_the_file_details() {
         rig.open("cr.txt");
         assert_eq!(rig.info("Line endings"), "CR");
         assert!(!rig.info("Encoding").contains("BOM"));
+    });
+}
+
+/// The date a clock on the wall shows at the Unix time `seconds`, as the panel writes it.
+fn local_date_text(seconds: u64) -> String {
+    let (year, month, day) = local_date((seconds + 11_644_473_600) * 10_000_000).unwrap();
+    Locale::user_default()
+        .format_date_short(year, month, day)
+        .unwrap()
+}
+
+#[test]
+fn the_info_tab_shows_the_dates_of_the_local_time_zone() {
+    with_rig(&[("notes.md", b"words\n")], |rig| {
+        // 1 July 2020 23:59 and 31 December 2020 18:30 in UTC. In India, five and a half hours
+        // ahead, the next day has begun.
+        let (created, modified) = (1_593_647_940, 1_609_439_400);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(rig.work.join("notes.md"))
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_created(UNIX_EPOCH + Duration::from_secs(created))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(modified)),
+        )
+        .unwrap();
+        drop(file);
+        let shown = in_time_zone("India Standard Time", || {
+            rig.show_inspector();
+            rig.open_info_tab();
+            [rig.info("Created"), rig.info("Modified")]
+        });
+        let expected = [(2020, 7, 2), (2021, 1, 1)].map(|(year, month, day)| {
+            Locale::user_default()
+                .format_date_short(year, month, day)
+                .unwrap()
+        });
+        assert_eq!(shown, expected);
     });
 }
 
@@ -642,6 +673,42 @@ fn a_document_without_a_file_says_so_and_closing_every_tab_clears_the_panel() {
             .collect();
         assert!(texts.contains(&"No file".to_owned()), "{texts:?}");
         assert!(rig.by_role(Role::Hyperlink).is_empty());
+    });
+}
+
+#[test]
+fn the_panel_follows_the_render_mode_a_save_and_another_line_ending() {
+    with_rig(&[("plain.txt", b"# One\n")], |rig| {
+        rig.show_inspector();
+        assert!(rig.headings().is_empty(), "plain text has no headings");
+        rig.command(CommandId::ViewRenderAsMarkdown);
+        assert_eq!(rig.headings().len(), 1);
+
+        // The size is the one of the file, so it changes when the text is saved.
+        rig.open_info_tab();
+        let size = |bytes| Locale::user_default().format_file_size(bytes);
+        assert_eq!(rig.info("Size"), size(6));
+        {
+            let window = rig.window();
+            let view = window.view.borrow();
+            let document = view.active_tab().unwrap().entry.document();
+            let changed = replace_text(&mut document.borrow_mut(), "# One and more\n");
+            assert!(changed);
+        }
+        rig.controller.refresh_all();
+        assert_eq!(rig.info("Size"), size(6));
+        rig.command(CommandId::FileSave);
+        assert_eq!(rig.info("Size"), size(15));
+
+        assert_eq!(rig.info("Line endings"), "LF");
+        let clicked = StatusEvent::LineEndingClicked { anchor: anchor() };
+        let popup = rig
+            .controller
+            .popup_for(rig.id(), &ShellAction::Status(clicked))
+            .expect("the line-ending menu");
+        rig.choose(&popup, "CRLF");
+        rig.controller.refresh_all();
+        assert_eq!(rig.info("Line endings"), "CRLF");
     });
 }
 
@@ -1198,9 +1265,8 @@ fn duplicating_copies_the_file_next_to_it_and_a_missing_file_is_reported() {
 
 #[test]
 fn deleting_asks_first_and_moves_the_file_to_the_recycle_bin() {
-    let bin = RecycleBinGuard::new();
-    let doomed = bin.name("-delete-me.md");
-    with_rig(&[("notes.md", b"keep\n"), (&doomed, b"bye\n")], |rig| {
+    let doomed = "delete-me.md";
+    with_rig(&[("notes.md", b"keep\n"), (doomed, b"bye\n")], |rig| {
         rig.show_workspace();
         let stem = doomed.trim_end_matches(".md");
         let (key, _) = rig.entry(stem);
@@ -1209,22 +1275,26 @@ fn deleting_asks_first_and_moves_the_file_to_the_recycle_bin() {
         // No: nothing happens.
         rig.answer(MessageBoxResult::No);
         rig.choose(&popup, "Delete");
-        assert!(rig.work.join(&doomed).exists());
+        assert!(rig.work.join(doomed).exists());
         let asked = rig.services.dialog_log();
         assert_eq!(asked[0].title, "Delete");
-        assert!(asked[0].message.contains(&doomed), "{}", asked[0].message);
+        assert!(asked[0].message.contains(doomed), "{}", asked[0].message);
 
         // The Delete key asks the same question.
         rig.answer(MessageBoxResult::No);
         rig.sidebar_event(SidebarEvent::DeleteRequested(key));
-        assert!(rig.work.join(&doomed).exists());
+        assert!(rig.work.join(doomed).exists());
 
         // Yes: the file is gone from the folder and from the list.
         rig.answer(MessageBoxResult::Yes);
         rig.choose(&popup, "Delete");
-        assert!(!rig.work.join(&doomed).exists());
+        assert!(!rig.work.join(doomed).exists());
         assert!(rig.rows().iter().all(|row| !row.contains("delete-me")));
-        assert_eq!(bin.purge(), 1, "it went to the Recycle Bin");
+        let requests = rig.services.shell_log();
+        assert!(
+            matches!(&requests[..], [ShellRecord::Recycle(path)] if path.ends_with(doomed)),
+            "one item went to the Recycle Bin: {requests:?}"
+        );
     });
 }
 
@@ -1238,7 +1308,13 @@ fn a_file_that_cannot_be_recycled_is_reported() {
         rig.answer(MessageBoxResult::Yes);
         rig.answer(MessageBoxResult::Ok);
         rig.choose(&popup, "Delete");
-        assert_eq!(rig.services.dialog_log().len(), 2);
+        let shown = rig.services.dialog_log();
+        assert_eq!(shown.len(), 2);
+        assert!(
+            shown[1].message.contains("other.md could not be deleted"),
+            "{}",
+            shown[1].message
+        );
     });
 }
 
@@ -1427,6 +1503,124 @@ fn a_rename_that_cannot_be_done_explains_why() {
         rig.sidebar_event(SidebarEvent::RenameCancelled(key));
         rig.sidebar_event(SidebarEvent::Selected(key));
         assert_eq!(rig.services.dialog_log().len(), 6);
+    });
+}
+
+#[test]
+fn an_entry_dragged_over_the_edge_of_the_window_goes_on_as_a_drag_of_its_file() {
+    with_rig(&[("notes.md", b"# N\n"), ("a.md", b"# A\n")], |rig| {
+        rig.show_workspace();
+        let offered = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&offered);
+        rig.controller.set_drag_out(Box::new(move |content| {
+            seen.borrow_mut().extend(content.files.clone());
+            Ok(Effect::Copy)
+        }));
+        let (_, row) = rig.entry("a");
+        let send = |kind, button, at| {
+            let event = PointerEvent {
+                click_count: 1,
+                ..PointerEvent::mouse(kind, button, at)
+            };
+            assert!(rig.deliver(&Event::Pointer(event)).is_empty());
+        };
+        let left = Some(PointerButton::Left);
+        send(PointerEventKind::Down, left, row);
+        send(
+            PointerEventKind::Move,
+            None,
+            Point::new(row.x + 30.0, row.y),
+        );
+        assert!(offered.borrow().is_empty(), "the drag is still inside");
+        let outside = Point::new(-30.0, row.y);
+        send(PointerEventKind::Move, None, outside);
+        assert_eq!(*offered.borrow(), [rig.work.join("a.md")]);
+
+        // The system has the drag: moving on starts no other one, and the release that ends it
+        // does nothing here.
+        send(PointerEventKind::Move, None, outside);
+        send(PointerEventKind::Up, left, outside);
+        assert_eq!(offered.borrow().len(), 1);
+        assert_eq!(rig.active_text(), "# N\n");
+        assert!(rig.work.join("a.md").is_file());
+
+        // The pointer belongs to nobody any more: a click elsewhere reaches its widget.
+        rig.click(rig.entry("notes").1);
+        let notes = rig.entry("notes").0;
+        assert_eq!(
+            rig.window().view.borrow().sidebar().unwrap().selected_key(),
+            Some(notes)
+        );
+    });
+}
+
+#[test]
+fn a_read_only_document_is_searched_without_a_way_to_replace() {
+    let files: &[(&str, &[u8])] = &[("notes.md", b"one two\n"), ("locked.md", b"one two\n")];
+    with_rig(files, |rig| {
+        let locked = rig.work.join("locked.md");
+        let lock = |read_only: bool| {
+            let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
+            permissions.set_readonly(read_only);
+            std::fs::set_permissions(&locked, permissions).unwrap();
+        };
+        let replace_open = || {
+            rig.nodes();
+            let window = rig.window();
+            let view = window.view.borrow();
+            assert!(view.overlays().find_visible());
+            view.overlays().find().is_replace_open()
+        };
+        rig.command(CommandId::SearchReplace);
+        assert!(replace_open());
+
+        // The tab of a read-only file: the open row goes, and Replace opens plain Find.
+        lock(true);
+        rig.open("locked.md");
+        assert!(!replace_open());
+        rig.command(CommandId::SearchReplace);
+        assert!(!replace_open());
+
+        // Back in a file that can be changed the row is there again; a help page has none.
+        let first = rig.window().view.borrow().tabs()[0].key;
+        rig.window().view.borrow_mut().activate_tab(first);
+        assert!(replace_open());
+        rig.window()
+            .view
+            .borrow_mut()
+            .active_editor_mut()
+            .unwrap()
+            .set_read_only(true);
+        assert!(!replace_open());
+        lock(false);
+    });
+}
+
+#[test]
+fn an_entry_released_over_the_text_is_linked_there() {
+    with_rig(FILES, |rig| {
+        rig.show_workspace();
+        let (other, _) = rig.entry("other");
+        let before = rig.active_text();
+        let at = {
+            let window = rig.window();
+            let view = window.view.borrow();
+            view.layout().rects().editor.center()
+        };
+        let release = |source| {
+            rig.sidebar_event(SidebarEvent::DragReleased {
+                source,
+                at,
+                copy: false,
+            });
+        };
+        // The entry went away during the drag.
+        release(9_999);
+        assert_eq!(rig.active_text(), before);
+        release(other);
+        let after = rig.active_text();
+        assert!(after.contains("[other.md](other.md)"), "{after}");
+        assert_eq!(after.replace("[other.md](other.md)", ""), before);
     });
 }
 

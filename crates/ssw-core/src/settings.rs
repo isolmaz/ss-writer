@@ -488,7 +488,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Parse `settings.json` content. Empty or whitespace-only text yields the defaults.
+    /// Parse `settings.json` content. Empty or whitespace-only text yields the defaults. Sizes
+    /// outside the range of the settings window are moved to the nearest valid one.
     ///
     /// # Errors
     /// [`SettingsError::Parse`] when the text is not valid JSON or a known key has a value of
@@ -497,7 +498,27 @@ impl Settings {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        serde_json::from_str(text).map_err(SettingsError::Parse)
+        let mut settings: Self = serde_json::from_str(text).map_err(SettingsError::Parse)?;
+        settings.clamp_sizes();
+        Ok(settings)
+    }
+
+    /// Text cannot be laid out at a size of zero, and a number too large for an `f32` is
+    /// infinite, which JSON cannot store.
+    fn clamp_sizes(&mut self) {
+        let (editor, export) = (&mut self.editor, &mut self.export);
+        for (value, min, max) in [
+            (&mut self.appearance.sidebar_font_size, 9.0, 24.0),
+            (&mut editor.font_size, 8.0, 48.0),
+            (&mut editor.line_height, 1.0, 3.0),
+            (&mut editor.paragraph_spacing, 0.0, 3.0),
+            (&mut editor.typewriter_position, 0.0, 1.0),
+            (&mut editor.typewriter_dead_zone, 0.0, 0.5),
+            (&mut export.margin_mm, 0.0, 100.0),
+            (&mut export.base_font_size_pt, 6.0, 72.0),
+        ] {
+            *value = value.clamp(min, max);
+        }
     }
 
     /// Pretty-printed JSON with a trailing newline.
@@ -603,6 +624,22 @@ mod tests {
             Settings::from_json_str(r#"{"appearance":{"theme":"sepia"}}"#).unwrap_err();
         assert!(unknown_theme.is_data(), "{unknown_theme}");
         assert!(unknown_theme.to_string().contains("sepia"));
+    }
+
+    #[test]
+    fn sizes_edited_by_hand_stay_in_the_range_of_the_settings_window() {
+        let settings = Settings::from_json_str(
+            r#"{"editor":{"font_size":0,"line_height":1e39,"typewriter_position":-1},
+                "export":{"margin_mm":500,"base_font_size_pt":12}}"#,
+        )
+        .expect("valid JSON");
+        assert_eq!(settings.editor.font_size, 8.0);
+        assert_eq!(settings.editor.line_height, 3.0);
+        assert_eq!(settings.editor.typewriter_position, 0.0);
+        assert_eq!(settings.export.margin_mm, 100.0);
+        assert_eq!(settings.export.base_font_size_pt, 12.0);
+        let saved = settings.to_json_string_pretty();
+        assert_eq!(Settings::from_json_str(&saved).expect("loads"), settings);
     }
 
     #[test]

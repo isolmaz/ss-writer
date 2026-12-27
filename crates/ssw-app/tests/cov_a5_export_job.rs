@@ -86,10 +86,30 @@ fn a_diagram_format_names_its_file_extension() {
 }
 
 #[test]
-fn a_picture_typst_cannot_decode_fails_the_page_formats_with_the_layout_message() {
+fn a_picture_that_cannot_be_decoded_is_its_alternative_text_on_the_page() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("broken.png"), b"this is not a picture").unwrap();
     let markdown = "![x](broken.png)\n";
+    for (format, name) in [
+        (ExportFormat::Pdf, "out.pdf"),
+        (ExportFormat::Png, "out.png"),
+        (ExportFormat::Jpg, "out.jpg"),
+    ] {
+        let target = tmp.path().join(name);
+        run(&job(format, markdown, Some(tmp.path()), target.clone())).unwrap();
+        assert!(target.exists(), "{format:?}");
+    }
+    let options = ExportOptions::from(&ExportSettings::default());
+    let pages = |text| layout_pages(text, false, Some(tmp.path()), &options, "Doc").unwrap();
+    assert_eq!(pages(markdown), pages("*x*\n"));
+    assert_ne!(pages(markdown), pages("\n"));
+}
+
+#[test]
+fn a_document_typst_cannot_lay_out_fails_the_page_formats_with_the_layout_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Typst gives up on quotes nested this deep.
+    let markdown = &format!("{}x\n", "> ".repeat(200));
     for (format, name) in [
         (ExportFormat::Pdf, "out.pdf"),
         (ExportFormat::Png, "out.png"),
@@ -417,6 +437,28 @@ fn a_plain_text_that_cannot_be_written_by_markdown_with_attachments_names_the_ta
     assert_eq!(written_path(failure), target);
     assert!(!target.exists());
     assert!(!out.exists(), "nothing is created");
+}
+
+#[test]
+fn a_picture_path_that_could_reach_another_computer_is_not_exported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("pic.png");
+    std::fs::write(&source, picture()).unwrap();
+    // Windows opens the file by its device path too, but such a path can name a share.
+    let device = format!("//./{}", source.to_string_lossy().replace('\\', "/"));
+    assert!(std::fs::read(&device).is_ok());
+    let markdown = format!("![near](pic.png)\n\n![far](<{device}>)\n");
+    let target = tmp.path().join("doc.html");
+    let export = job(
+        ExportFormat::Html,
+        &markdown,
+        Some(tmp.path()),
+        target.clone(),
+    );
+    run(&export).unwrap();
+    let html = std::fs::read_to_string(&target).unwrap();
+    assert_eq!(html.matches("data:image/png").count(), 1, "{html}");
+    assert!(html.contains("<p>far</p>"), "{html}");
 }
 
 #[test]

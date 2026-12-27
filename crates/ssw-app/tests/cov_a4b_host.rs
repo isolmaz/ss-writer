@@ -11,34 +11,42 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ssw_app::app::{AppCore, EXIT_NO_DEVICE, EXIT_NO_SHELL, ShellHost, run};
 use ssw_app::args::{Args, Launch};
-use ssw_app::documents::{DocEnv, Documents};
+use ssw_app::documents::{DocEnv, Documents, canonical_path};
 use ssw_app::i18n::localizer_for;
 use ssw_app::startup::{InstanceHook, InstanceRole, ProcessEnv};
-use ssw_app::ui::controller::Request;
+use ssw_app::ui::controller::{Request, WindowCell};
 use ssw_app::ui::host::{
     InstanceLink, OFFSCREEN_ORIGIN, UiApp, UiOptions, UiServices, UiShell, WinInstance,
 };
 use ssw_app::ui::scripted_services::{Answer, DialogKind, ScriptedServices};
+use ssw_app::ui::shell_view::ShellAction;
 use ssw_app::workers::{JobKey, JobKind, JobSpec, WindowId};
 use ssw_core::command::CommandId;
 use ssw_io::fs::{FaultFs, FsFailure, FsOp, RealFs};
 use ssw_io::session::{RecentKind, WindowPlacement};
-use ssw_ui::geometry::Size;
-use ssw_ui::input::Cursor;
+use ssw_ui::geometry::{Point, Rect, Size};
+use ssw_ui::input::{Cursor, Event};
 use ssw_ui::services::{MemoryClipboard, MessageBoxResult};
+use ssw_ui::shell::tabs::TabsEvent;
+use ssw_ui::shell::titlebar::TitleEvent;
+use ssw_ui::text::MonoTextEngine;
+use ssw_ui::widgets::Control;
 use ssw_win::com::ComGuard;
+use ssw_win::dpi::{dip_to_px, point_px_to_dip};
 use ssw_win::dragdrop::OleGuard;
 use ssw_win::gfx::Driver;
 use ssw_win::instance::InstanceConfig;
 use ssw_win::jumplist::JumpList;
 use ssw_win::menus::{PopupHost, PopupRequest};
 use ssw_win::window::{current_os_version, send_message};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HMENU, HWND_MESSAGE, IsWindow,
-    IsWindowVisible, IsZoomed, RegisterClassExW, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_MOUSEMOVE, WNDCLASSEXW,
+    IsWindowVisible, IsZoomed, RegisterClassExW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WNDCLASSEXW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -269,6 +277,55 @@ fn files_dropped_on_a_window_open_there_and_the_ones_that_fail_are_named_in_one_
         let shown = services.dialog_log();
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].message, gone_box(&gone));
+        0
+    });
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn what_is_dropped_on_the_tree_and_on_the_text_gets_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = note(tmp.path(), "first.md", "first");
+    let outside = note(tmp.path(), "outside.txt", "x");
+    std::fs::create_dir(tmp.path().join("space")).unwrap();
+    let space = canonical_path(&tmp.path().join("space"));
+    let code = start(&[first], tmp.path(), |core, _| {
+        let _ole = OleGuard::initialize().unwrap();
+        let app = UiApp::new(core, options(true, None, false)).unwrap();
+        let controller = app.controller();
+        let window = controller.windows()[0].clone();
+        controller.show_workspace(&window, &space);
+        app.pump();
+
+        // A file from Explorer is copied into the folder.
+        controller.push(Request::FilesIntoFolder {
+            window: window.id,
+            folder: space.clone(),
+            files: vec![outside.clone()],
+            copy: true,
+        });
+        app.pump();
+        let copied = space.join("outside.txt");
+        assert!(copied.is_file() && outside.is_file());
+
+        // An entry of the tree is linked in the text, unless its window is gone.
+        let at = {
+            let mut view = window.view.borrow_mut();
+            let engine = MonoTextEngine::default();
+            let _ = view.event(&Event::AnimationFrame(Duration::ZERO), &engine);
+            view.layout().rects().editor.center()
+        };
+        let text = || {
+            let view = window.view.borrow();
+            let tab = view.active_tab().unwrap();
+            tab.entry.document().borrow().text()
+        };
+        controller.push(Request::LinkEntry(WindowId(999), copied.clone(), at));
+        app.pump();
+        assert_eq!(text(), "first");
+        controller.push(Request::LinkEntry(window.id, copied, at));
+        app.pump();
+        assert_eq!(text(), "first[outside.txt](space/outside.txt)");
         0
     });
     assert_eq!(code, 0);
@@ -588,6 +645,50 @@ fn the_jump_list_follows_the_recent_files_and_a_refusing_shell_is_logged() {
     assert_eq!(code, 0);
 }
 
+#[test]
+fn a_recent_folder_is_news_for_the_jump_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let file = note(tmp.path(), "a.md", "a");
+    let id = unique_id("folders");
+    let code = start(&[file], tmp.path(), |core, _| {
+        let _ole = OleGuard::initialize().unwrap();
+        let mut app = UiApp::new(core, options(true, None, false)).unwrap();
+        // No recent file is left: only a folder can fill the list.
+        {
+            let store = app.controller().docs().env().store.borrow();
+            for item in store.recent_items(RecentKind::File).unwrap() {
+                store.recent_remove(RecentKind::File, &item.path).unwrap();
+            }
+        }
+        // The shell refuses this list, so every attempt to write it is logged.
+        let long_program = PathBuf::from(format!(r"C:\{id}\{}.exe", "x".repeat(300)));
+        app.set_jump_list(JumpList::new(
+            id.clone(),
+            long_program,
+            "Recent",
+            "New window",
+        ));
+        let log = app.controller().core().borrow().paths.logs_dir();
+        let written = || {
+            let text = std::fs::read_to_string(log.join("ssw.log")).unwrap();
+            text.contains("cannot update the Jump List")
+        };
+        app.pump();
+        assert!(!written(), "there is nothing to list");
+
+        let cell = app.controller().windows()[0].clone();
+        app.controller().show_workspace(&cell, &work);
+        app.controller()
+            .push(Request::Command(cell.id, CommandId::ViewZoomIn));
+        app.pump();
+        assert!(written(), "the folder is listed");
+        0
+    });
+    assert_eq!(code, 0);
+}
+
 /// The shell over a core whose graphics device somebody else already took.
 fn shell_without_device(exit_after_start: bool) -> i32 {
     let tmp = tempfile::tempdir().unwrap();
@@ -715,6 +816,160 @@ fn windows_are_shown_maximized_off_screen_and_raised_on_a_private_desktop() {
             app.controller().push(Request::OpenSettings);
             app.pump();
             assert_eq!(app.settings_hwnd(), Some(settings));
+            0
+        })
+    });
+    assert_eq!(code, 0);
+}
+
+/// The names of the files in the tabs of `cell`, left to right.
+fn tab_names(cell: &WindowCell) -> Vec<String> {
+    let view = cell.view.borrow();
+    view.tabs()
+        .iter()
+        .map(|tab| {
+            let path = tab.entry.path().unwrap();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// Where the tab `index` of `cell` is after a layout, in DIPs of its window.
+fn tab_rect(cell: &WindowCell, index: usize) -> Rect {
+    let engine = MonoTextEngine::default();
+    let mut view = cell.view.borrow_mut();
+    let _ = view.event(&Event::AnimationFrame(Duration::ZERO), &engine);
+    let tree = view.access_tree(&engine, "SS Writer");
+    let strip = tree.node(view.titlebar().tabs().id()).unwrap();
+    tree.node(strip.children[index]).unwrap().bounds
+}
+
+/// The point `at` of the window `onto` as client pixels of the window `from` (both DIPs count
+/// from the corner of their own window).
+fn seen_from(app: &UiApp, from: &WindowCell, onto: &WindowCell, at: Point) -> POINT {
+    let scale = onto.view.borrow().layout().scale();
+    let mut point = POINT {
+        x: dip_to_px(at.x, scale),
+        y: dip_to_px(at.y, scale),
+    };
+    // SAFETY: converts a point between two windows of this thread.
+    unsafe {
+        let _ = ClientToScreen(app.hwnd(onto.id).unwrap(), &mut point);
+        let _ = ScreenToClient(app.hwnd(from.id).unwrap(), &mut point);
+    }
+    point
+}
+
+/// Drags the tab `index` of `from` with mouse messages and lets go at the point `at` of `onto`.
+fn drag_tab(app: &UiApp, from: &WindowCell, index: usize, onto: &WindowCell, at: Point) {
+    let grab = seen_from(app, from, from, tab_rect(from, index).center());
+    let drop = seen_from(app, from, onto, at);
+    let packed = |p: POINT| ((p.y as isize & 0xFFFF) << 16) | (p.x as isize & 0xFFFF);
+    let hwnd = app.hwnd(from.id).unwrap();
+    send_message(hwnd, WM_LBUTTONDOWN, 1, packed(grab));
+    send_message(hwnd, WM_MOUSEMOVE, 1, packed(drop));
+    send_message(hwnd, WM_LBUTTONUP, 0, packed(drop));
+    app.pump();
+}
+
+#[test]
+fn a_tab_dropped_on_the_tab_row_of_another_window_moves_to_the_pointed_place() {
+    // Only windows that are shown can be found under the pointer: they are on a desktop of
+    // their own.
+    let desktop = ssw_win::testing::PrivateDesktop::create().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b, c, d] =
+        ["a.md", "b.md", "c.md", "d.md"].map(|name| note(tmp.path(), name, "text\n"));
+    let tmp_path = tmp.path().to_path_buf();
+    let code = desktop.run(move || {
+        start(&[a, b], &tmp_path, |core, _| {
+            let _ole = OleGuard::initialize().unwrap();
+            let app = UiApp::new(core, options(false, None, false)).unwrap();
+            app.pump();
+            let controller = app.controller();
+            // The lower window and the upper one, side by side with their tab rows free.
+            let lower = controller.windows()[0].clone();
+            // SAFETY: moves a window of this thread.
+            unsafe {
+                SetWindowPos(
+                    app.hwnd(lower.id).unwrap(),
+                    None,
+                    0,
+                    600,
+                    1000,
+                    400,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .unwrap();
+            let placement = WindowPlacement {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 400,
+                maximized: false,
+            };
+            let upper = controller.create_window(Some(placement), Size::new(1000.0, 400.0), 1.0);
+            controller.open_file(&upper, &c).unwrap();
+            controller.open_file(&upper, &d).unwrap();
+            app.pump();
+            assert_eq!(tab_names(&lower), ["a.md", "b.md"]);
+
+            // Let go over the row it came from the tab stays, and so does one that is gone.
+            let torn = |key: u64, at: Point| {
+                let event = TitleEvent::Tabs(TabsEvent::TornOut { key, at });
+                controller.handle_action(lower.id, ShellAction::Title(event));
+                app.pump();
+            };
+            let first = lower.view.borrow().tabs()[0].key;
+            torn(first, tab_rect(&lower, 0).center());
+            assert_eq!(controller.windows().len(), 2);
+            let target = tab_rect(&upper, 1);
+            let between = Point::new(target.x + 4.0, target.center().y);
+            let scale = lower.view.borrow().layout().scale();
+            let seen = seen_from(&app, &lower, &upper, between);
+            torn(9_999, point_px_to_dip(seen.x, seen.y, scale));
+            assert_eq!(tab_names(&lower), ["a.md", "b.md"]);
+            assert_eq!(tab_names(&upper), ["c.md", "d.md"]);
+
+            // Between two tabs of the other window it goes between them.
+            drag_tab(&app, &lower, 0, &upper, between);
+            assert_eq!(tab_names(&lower), ["b.md"]);
+            assert_eq!(tab_names(&upper), ["c.md", "a.md", "d.md"]);
+            let titles = |cell: &WindowCell| -> Vec<Option<usize>> {
+                let view = cell.view.borrow();
+                let row = view.titlebar().tabs();
+                view.tabs()
+                    .iter()
+                    .map(|tab| row.index_of(tab.key))
+                    .collect()
+            };
+            assert_eq!(titles(&upper), [Some(0), Some(1), Some(2)]);
+            let shown = upper.view.borrow().active_tab().unwrap().key;
+            assert_eq!(shown, upper.view.borrow().tabs()[1].key);
+            assert_eq!(controller.active_window().unwrap().id, upper.id);
+
+            // The last tab takes its window with it.
+            let last = tab_rect(&upper, 2);
+            let end = Point::new(last.right() - 4.0, last.center().y);
+            drag_tab(&app, &lower, 0, &upper, end);
+            assert_eq!(tab_names(&upper), ["c.md", "a.md", "d.md", "b.md"]);
+            assert_eq!(controller.windows().len(), 1);
+            assert!(app.hwnd(lower.id).is_none());
+
+            // Over the text of a window it becomes a window of its own.
+            drag_tab(&app, &upper, 0, &upper, Point::new(300.0, 250.0));
+            assert_eq!(tab_names(&upper), ["a.md", "d.md", "b.md"]);
+            let windows = controller.windows();
+            assert_eq!(windows.len(), 2);
+            assert_eq!(tab_names(&windows[1]), ["c.md"]);
+
+            // So it does where no window is at all.
+            drag_tab(&app, &upper, 0, &upper, Point::new(300.0, 9_000.0));
+            assert_eq!(tab_names(&upper), ["d.md", "b.md"]);
+            let windows = controller.windows();
+            assert_eq!(windows.len(), 3);
+            assert_eq!(tab_names(&windows[2]), ["a.md"]);
             0
         })
     });

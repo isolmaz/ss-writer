@@ -5,6 +5,11 @@
 //! keep working) but gives the whole non-client top strip back to the client area in
 //! `WM_NCCALCSIZE`. The app draws the caption buttons ([`crate::chrome`]) and answers hit tests
 //! through [`WindowHandler::hit_test`].
+//!
+//! The frame is never extended into the client area (`DwmExtendFrameIntoClientArea`): the
+//! window has a system menu, so DWM draws its own caption buttons into an extended top margin
+//! and they show through the transparent title row. The backdrop needs no margins, it fills
+//! the whole window behind the content.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -15,52 +20,59 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ssw_ui::canvas::Canvas;
-use ssw_ui::geometry::{Point, Size};
+use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{
     Cursor, Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
     PointerType, TextInput, WheelEvent, vk,
 };
+use ssw_ui::services::{TimerId, Timers};
 use ssw_ui::theme::Theme;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
-    DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
-    TRACKMOUSEEVENT_FLAGS, TrackMouseEvent,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, TRACKMOUSEEVENT_FLAGS, TrackMouseEvent,
 };
 use windows::Win32::UI::Input::Pointer::{GetPointerInfo, GetPointerType, POINTER_INFO};
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
-    IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsZoomed,
-    LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
-    RegisterClassExW, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CYSIZEFRAME,
-    SPI_GETWHEELSCROLLLINES, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_POINTERDOWN, WM_POINTERLEAVE,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IDC_WAIT, IsWindowVisible, IsZoomed, LoadCursorW, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SC_KEYMENU, SHOW_WINDOW_CMD, SIZE_MINIMIZED,
+    SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetCursor, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TITLEBARINFOEX,
+    TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETTITLEBARINFOEX, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE,
+    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WM_ENDSESSION, WM_QUERYENDSESSION,
@@ -68,7 +80,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::canvas::{CanvasAssets, D2dCanvas, TargetResources};
-use crate::chrome::{self, CaptionButton, ChromeState, paint_caption_buttons};
+use crate::chrome::{self, CaptionButton, ChromeState, paint_buttons_in_strip};
 use crate::com::{OsResultExt, WinError};
 use crate::dpi::{
     DEFAULT_DPI, dip_to_px, dpi_from_wparam, min_track_size_px, point_px_to_dip, scale_for_dpi,
@@ -76,11 +88,14 @@ use crate::dpi::{
 };
 use crate::fault::check;
 use crate::gfx::{GfxDevices, WindowSurface};
-use crate::services::timers::TimerTable;
+use crate::services::timers::{TimerTable, WindowTimers};
 use crate::theme::{SystemTheme, Win32Settings, is_theme_change, read_system_theme};
 
 /// Posted by [`WakeHandle::wake`]; delivered to [`WindowHandler::on_wake`].
 pub const WM_WAKE: u32 = WM_APP + 1;
+/// Sent by [`WakeHandle::ask`]; [`WindowHandler::on_message`] answers it with a value other
+/// than 0.
+pub const WM_ASK: u32 = WM_APP + 2;
 /// Process exit code when the OS is older than Windows 11 22H2.
 pub const EXIT_UNSUPPORTED_OS: i32 = 3;
 /// Oldest supported Windows build (Windows 11 22H2, which has `DWMWA_SYSTEMBACKDROP_TYPE`).
@@ -90,6 +105,14 @@ const CLASS_NAME: PCWSTR = w!("SSWriterWindow");
 const MESSAGE_CLASS_NAME: PCWSTR = w!("SSWriterMessageWindow");
 /// `SIZE_MAXIMIZED` etc. are not needed; only minimized windows skip rendering.
 const WHEEL_DELTA: f32 = 120.0;
+/// The character an `SC_KEYMENU` command carries for Alt+Space.
+const MENU_KEY_SPACE: isize = 0x20;
+/// Where `TITLEBARINFOEX` lists the caption buttons.
+const TITLE_BAR_SLOTS: [(usize, CaptionButton); 3] = [
+    (2, CaptionButton::Minimize),
+    (3, CaptionButton::Maximize),
+    (5, CaptionButton::Close),
+];
 
 /// A Windows version triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +265,7 @@ pub struct WindowInfo {
     pub dpi: u32,
     /// Client size in pixels.
     pub size_px: (i32, i32),
+    /// The window is maximized; in full screen, whether it is again when it leaves full screen.
     pub maximized: bool,
     pub active: bool,
 }
@@ -266,6 +290,12 @@ pub trait WindowHandler {
     fn hit_test(&self, point: Point, info: &WindowInfo) -> HitRegion {
         default_hit_region(point, info.size_dip().width)
     }
+    /// The strip the three caption buttons share (client DIPs), or `None` while the window has
+    /// none (full screen). The host paints the buttons there and reports the same rectangles to
+    /// assistive technology, so [`Self::hit_test`] has to answer for the same strip.
+    fn caption_buttons(&self, info: &WindowInfo) -> Option<Rect> {
+        Some(chrome::button_strip(info.size_dip().width))
+    }
     /// Receives translated input.
     fn on_event(&mut self, info: &WindowInfo, event: Event);
     /// Paints the window content; the caption buttons are painted on top by the host.
@@ -274,7 +304,9 @@ pub trait WindowHandler {
     fn on_resize(&mut self, _info: &WindowInfo) {}
     /// The window was activated or deactivated.
     fn on_activate(&mut self, _info: &WindowInfo, _active: bool) {}
-    /// The system theme changed (`WM_SETTINGCHANGE ImmersiveColorSet`).
+    /// The system theme changed (`WM_SETTINGCHANGE ImmersiveColorSet`). The window keeps its own
+    /// theme: whether it follows the system is the application's setting, which it applies with
+    /// [`WindowHost::set_theme`] and [`apply_dark_mode`].
     fn on_theme_changed(&mut self, _info: &WindowInfo, _theme: &SystemTheme) {}
     /// A worker called [`WakeHandle::wake`].
     fn on_wake(&mut self, _info: &WindowInfo) {}
@@ -311,7 +343,8 @@ pub trait WindowHandler {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowOptions {
     pub title: String,
-    /// Position and size in pixels; `None` uses the system default placement.
+    /// Position and size in pixels; `None` uses the system default placement. A window that no
+    /// monitor would show is moved to the nearest one, unless it is a `no_activate` window.
     pub rect: Option<(i32, i32, i32, i32)>,
     pub dark: bool,
     /// Never activate or take focus (tests, background windows).
@@ -359,6 +392,64 @@ impl ShowMode {
     }
 }
 
+/// Where a window stored at `rect` (`x`, `y`, `width`, `height`) can be reached: there, or in
+/// the work area of the nearest monitor when no monitor shows any of it (the one it was stored
+/// on is gone).
+fn reachable_rect(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x, y, width, height) = rect;
+    let bounds = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width),
+        bottom: y.saturating_add(height),
+    };
+    // SAFETY: a plain query about a valid rectangle.
+    if !unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        return rect;
+    }
+    // SAFETY: a plain query about a valid rectangle.
+    let nearest = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) };
+    let work = monitor_info(nearest).rcWork;
+    // A window larger than the work area keeps its caption in reach: its top left corner.
+    (
+        x.min(work.right.saturating_sub(width)).max(work.left),
+        y.min(work.bottom.saturating_sub(height)).max(work.top),
+        width,
+        height,
+    )
+}
+
+/// The bounds and the work area of `monitor`.
+fn monitor_info(monitor: HMONITOR) -> MONITORINFO {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a valid out structure with its size set; the callers pass a nearest monitor, which
+    // there always is.
+    let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    info
+}
+
+/// The monitor that shows most of the window, or the nearest one when none shows any of it.
+fn window_monitor(hwnd: HWND) -> MONITORINFO {
+    // SAFETY: a plain query about a window of this thread.
+    monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The screen coordinates of the `WINDOWPLACEMENT` rectangle of a window on `monitor`. Those
+/// are workspace coordinates: app bars docked at the top or the left of the monitor shift them.
+fn workspace_to_screen(rect: RECT, monitor: &MONITORINFO) -> RECT {
+    let x = monitor.rcWork.left - monitor.rcMonitor.left;
+    let y = monitor.rcWork.top - monitor.rcMonitor.top;
+    RECT {
+        left: rect.left + x,
+        top: rect.top + y,
+        right: rect.right + x,
+        bottom: rect.bottom + y,
+    }
+}
+
 /// Sets `DWMWA_USE_IMMERSIVE_DARK_MODE`.
 pub fn apply_dark_mode(hwnd: HWND, dark: bool) {
     set_dwm_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE.0, i32::from(dark));
@@ -374,6 +465,22 @@ fn set_dwm_i32(hwnd: HWND, attribute: i32, value: i32) {
             (&value as *const i32).cast(),
             size_of::<i32>() as u32,
         );
+    }
+}
+
+/// Asks the window for its client area again (`WM_NCCALCSIZE`): applies the custom frame.
+fn refresh_frame(hwnd: HWND) -> windows::core::Result<()> {
+    // SAFETY: changes nothing but the frame of our own window.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
     }
 }
 
@@ -404,6 +511,32 @@ impl WakeHandle {
             )
         }
         .is_ok()
+    }
+
+    /// Has the window handle [`WM_ASK`] and waits until it did, for `limit` at the longest.
+    /// Returns whether its handler answered.
+    ///
+    /// The message is sent, not posted: every message loop of the UI thread takes it (also the
+    /// one of a dialog, a menu or a drag), and so does a UI thread that waits for an answer to
+    /// a message it sent itself. On the UI thread the window procedure is called directly. A
+    /// window that is gone or hangs, or whose handler is running already, does not answer.
+    pub fn ask(&self, limit: Duration) -> bool {
+        let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        let mut answer = 0;
+        // SAFETY: the message carries no pointers and `answer` outlives the call; sending to a
+        // stale handle merely fails.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                HWND(self.hwnd as *mut c_void),
+                WM_ASK,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                limit,
+                Some(&mut answer),
+            )
+        };
+        sent.0 != 0 && answer != 0
     }
 }
 
@@ -557,8 +690,8 @@ fn register_classes() -> Result<(), WinError> {
 
 /// Registers the window classes of this module (again, when a registration is not known).
 fn register_all() -> Result<(), WinError> {
-    register_class(CLASS_NAME, wndproc, CS_DBLCLKS)?;
-    register_class(MESSAGE_CLASS_NAME, message_proc, WNDCLASS_STYLES(0))
+    register_class(CLASS_NAME, wndproc)?;
+    register_class(MESSAGE_CLASS_NAME, message_proc)
 }
 
 /// Makes the next window creation register the classes again (tests: the registration is
@@ -572,12 +705,12 @@ fn forget_registered_classes() {
 fn register_class(
     name: PCWSTR,
     proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    style: WNDCLASS_STYLES,
 ) -> Result<(), WinError> {
+    // No class styles. CS_HREDRAW / CS_VREDRAW force a full invalidate on every resize, and
+    // CS_DBLCLKS replaces the second press of a double click with a message of its own, while
+    // `ClickTracker` counts plain presses.
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        // No CS_HREDRAW / CS_VREDRAW: they force a full invalidate on every resize.
-        style,
         lpfnWndProc: Some(proc),
         hInstance: instance(),
         // SAFETY: loading a stock cursor.
@@ -623,6 +756,37 @@ pub fn rethrow_pending_panic() {
     let payload = PENDING_PANIC.with(|slot| slot.borrow_mut().take());
     if let Some(payload) = payload {
         resume_unwind(payload);
+    }
+}
+
+/// The top-level window that covers the client point (`x`, `y`) of `hwnd` on the screen, and the
+/// position of that point in its own client area, all in pixels. The handle is null where no
+/// window is.
+#[must_use]
+pub fn window_under(hwnd: HWND, x: i32, y: i32) -> (HWND, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+
+    let mut point = POINT { x, y };
+    // SAFETY: plain queries and coordinate conversions; a handle that is null or stale by now
+    // makes them fail and leaves the point unchanged.
+    let found = unsafe {
+        let _ = ClientToScreen(hwnd, &mut point);
+        let found = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        let _ = ScreenToClient(found, &mut point);
+        found
+    };
+    (found, point.x, point.y)
+}
+
+/// Restores the minimized window `hwnd` and brings it to the foreground.
+pub fn bring_to_front(hwnd: HWND) {
+    // SAFETY: state queries and show / foreground requests; the system may refuse the
+    // foreground change, which is not an error.
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
     }
 }
 
@@ -725,7 +889,8 @@ const GRAPHICS_RETRIES: u32 = 5;
 /// How long the window waits after the first failed rebuild; each failure doubles the wait.
 const GRAPHICS_RETRY_WAIT: Duration = Duration::from_millis(500);
 
-/// The devices of a failed rebuild: a later paint tries again from them.
+/// The devices of a failed rebuild: the first paint after `retry_at` tries again from them, and
+/// [`WindowState::graphics_timer`] asks for that paint.
 struct LostGraphics {
     devices: GfxDevices,
     /// The rebuilds that failed so far.
@@ -748,14 +913,21 @@ struct WindowState {
     graphics: Option<Graphics>,
     /// Set while `graphics` is `None` because a rebuild failed and may still be retried.
     lost: Option<LostGraphics>,
+    /// Fires once when the wait of `lost` is over.
+    graphics_timer: TimerId,
     pending_high_surrogate: Option<u16>,
     clicks: ClickTracker,
     started: Instant,
     cursor: Cursor,
     tracking_client: bool,
     tracking_nonclient: bool,
+    /// The left button went down over the client area and holds the mouse capture.
+    left_down: bool,
     timers: Rc<RefCell<TimerTable>>,
     painting: bool,
+    /// The placement to return to and the monitor it is on; set while the window is in full
+    /// screen.
+    windowed: Option<(WINDOWPLACEMENT, MONITORINFO)>,
 }
 
 /// Work to do after the state borrow of a message is released (window functions that send
@@ -774,14 +946,31 @@ impl WindowState {
             hwnd: self.hwnd,
             dpi: self.dpi,
             size_px: self.size_px,
-            // SAFETY: plain state query on our own window.
-            maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
+            maximized: match &self.windowed {
+                Some((placement, _)) => placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+                // SAFETY: plain state query on our own window.
+                None => unsafe { IsZoomed(self.hwnd) }.as_bool(),
+            },
             active: self.chrome.active,
         }
     }
 
     fn scale(&self) -> f32 {
         scale_for_dpi(self.dpi)
+    }
+
+    /// `rect` (client DIPs) in screen pixels.
+    fn screen_rect(&self, rect: Rect) -> RECT {
+        let scale = self.scale();
+        let mut origin = POINT::default();
+        // SAFETY: converts using our own window handle.
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut origin) };
+        RECT {
+            left: origin.x + dip_to_px(rect.x, scale),
+            top: origin.y + dip_to_px(rect.y, scale),
+            right: origin.x + dip_to_px(rect.right(), scale),
+            bottom: origin.y + dip_to_px(rect.bottom(), scale),
+        }
     }
 
     fn client_point(&self, screen: POINT) -> Point {
@@ -917,7 +1106,6 @@ impl WindowState {
 
     fn paint_once(&mut self) -> Result<(), WinError> {
         let info = self.info();
-        let width = info.size_dip().width;
         let chrome_state = ChromeState {
             maximized: info.maximized,
             ..self.chrome
@@ -934,13 +1122,15 @@ impl WindowState {
         surface.paint(|target| {
             let mut canvas = D2dCanvas::new(target, assets, resources);
             handler.on_paint(&info, &mut canvas);
-            paint_caption_buttons(&mut canvas, width, chrome_state, &tokens);
+            if let Some(strip) = handler.caption_buttons(&info) {
+                paint_buttons_in_strip(&mut canvas, strip, chrome_state, &tokens);
+            }
             canvas.finish()
         })
     }
 
     /// Rebuilds every device resource after a device loss; the next paint redraws. A rebuild
-    /// that fails is tried again by later paints ([`WindowState::retry_graphics`]).
+    /// that fails is tried again after a wait ([`WindowState::rebuild_graphics`]).
     fn recover_graphics(&mut self) {
         let Some(old) = self.graphics.take() else {
             return;
@@ -957,8 +1147,9 @@ impl WindowState {
     }
 
     /// Makes the devices after `lost` and a surface on them. When that fails, the window keeps
-    /// `lost` for a later try, which waits twice as long after every failure; after
-    /// [`GRAPHICS_RETRIES`] failures it stays without graphics.
+    /// `lost` and paints itself again to retry ([`WindowState::retry_graphics`]), after a wait
+    /// that doubles with every failure; after [`GRAPHICS_RETRIES`] failures it stays without
+    /// graphics.
     fn rebuild_graphics(&mut self, lost: GfxDevices, failures: u32) {
         let (width, height) = (self.size_px.0.max(1) as u32, self.size_px.1.max(1) as u32);
         let built = lost.recreate().and_then(|devices| {
@@ -977,11 +1168,16 @@ impl WindowState {
             }
             Err(_) => {
                 let failures = failures + 1;
-                self.lost = (failures < GRAPHICS_RETRIES).then(|| LostGraphics {
-                    devices: lost,
-                    failures,
-                    retry_at: Instant::now() + GRAPHICS_RETRY_WAIT * 2u32.pow(failures - 1),
-                });
+                if failures < GRAPHICS_RETRIES {
+                    let wait = GRAPHICS_RETRY_WAIT * 2u32.pow(failures - 1);
+                    self.lost = Some(LostGraphics {
+                        devices: lost,
+                        failures,
+                        retry_at: Instant::now() + wait,
+                    });
+                    let mut timers = WindowTimers::new(self.hwnd, Rc::clone(&self.timers));
+                    timers.set(self.graphics_timer, wait, false);
+                }
             }
         }
     }
@@ -990,6 +1186,17 @@ impl WindowState {
     fn retry_graphics(&mut self) {
         if let Some(lost) = self.lost.take_if(|lost| Instant::now() >= lost.retry_at) {
             self.rebuild_graphics(lost.devices, lost.failures);
+        }
+    }
+
+    /// The tick of `graphics_timer`: asks for the paint that tries again. Graphics that came back
+    /// during the wait need none.
+    fn graphics_wait_over(&mut self) {
+        if let Some(lost) = &mut self.lost {
+            // The clock of the timers is coarser than `Instant`, so a tick can come just before
+            // `retry_at`, and no other one follows it.
+            lost.retry_at = Instant::now();
+            self.invalidate();
         }
     }
 
@@ -1038,13 +1245,20 @@ impl WindowState {
             }
             WM_DPICHANGED => {
                 self.dpi = dpi_from_wparam(wparam.0);
-                // SAFETY: for WM_DPICHANGED `lparam` points to the suggested RECT.
-                let suggested = unsafe { (lparam.0 as *const RECT).as_ref() }.copied();
-                (
-                    Some(LRESULT(0)),
-                    suggested.map_or(After::None, After::SetRect),
-                )
+                let rect = if self.windowed.is_some() {
+                    // The suggestion scales the window, which has to cover its monitor.
+                    Some(window_monitor(hwnd).rcMonitor)
+                } else {
+                    // SAFETY: for WM_DPICHANGED `lparam` points to the suggested RECT.
+                    unsafe { (lparam.0 as *const RECT).as_ref() }.copied()
+                };
+                (Some(LRESULT(0)), rect.map_or(After::None, After::SetRect))
             }
+            // A new resolution moves the edges of the monitor, not those of the window.
+            WM_DISPLAYCHANGE if self.windowed.is_some() => (
+                Some(LRESULT(0)),
+                After::SetRect(window_monitor(hwnd).rcMonitor),
+            ),
             WM_NCCALCSIZE if wparam.0 != 0 => {
                 // SAFETY: with `wparam != 0`, `lparam` points to NCCALCSIZE_PARAMS.
                 let Some(params) = (unsafe { (lparam.0 as *mut NCCALCSIZE_PARAMS).as_mut() })
@@ -1089,7 +1303,8 @@ impl WindowState {
                 }
                 let point = self.client_point(point_lparam(lparam));
                 let info = self.info();
-                let region = if !info.maximized
+                let region = if self.windowed.is_none()
+                    && !info.maximized
                     && let Some(region) = top_resize_region(
                         point,
                         info.size_dip().width,
@@ -1100,6 +1315,29 @@ impl WindowState {
                     self.handler.hit_test(point, &info)
                 };
                 (Some(LRESULT(region.hit_code() as isize)), After::None)
+            }
+            // UI Automation reads the rectangles of the title bar buttons here; the system
+            // knows none for buttons it does not draw.
+            WM_GETTITLEBARINFOEX => {
+                // SAFETY: default processing with the original arguments.
+                let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                let strip = self.handler.caption_buttons(&info);
+                // SAFETY: for WM_GETTITLEBARINFOEX `lparam` points to a TITLEBARINFOEX.
+                let bar = unsafe { (lparam.0 as *mut TITLEBARINFOEX).as_mut() };
+                if let (Some(strip), Some(bar)) = (strip, bar) {
+                    for (slot, button) in TITLE_BAR_SLOTS {
+                        bar.rgrect[slot] = self.screen_rect(chrome::button_in_strip(button, strip));
+                    }
+                }
+                (Some(result), After::None)
+            }
+            // Alt or F10 alone and Alt with a letter: the window has no menu bar, so default
+            // processing beeps or enters a modal menu loop that eats the next keys, while the
+            // application opens its own menus for these keys. Alt+Space keeps the system menu.
+            WM_SYSCOMMAND
+                if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU && lparam.0 != MENU_KEY_SPACE =>
+            {
+                (Some(LRESULT(0)), After::None)
             }
             WM_NCACTIVATE => {
                 let active = wparam.0 != 0;
@@ -1129,8 +1367,6 @@ impl WindowState {
                 };
                 if is_theme_change(&setting) {
                     let system = read_system_theme(&Win32Settings);
-                    apply_dark_mode(hwnd, system.dark);
-                    self.theme = system.theme;
                     let info = self.info();
                     self.handler.on_theme_changed(&info, &system);
                     self.invalidate();
@@ -1153,10 +1389,13 @@ impl WindowState {
             }
             WM_NCMOUSELEAVE => {
                 self.tracking_nonclient = false;
+                // Without mouse capture the release of a button that is let go elsewhere never
+                // arrives here: a kept press would fire at some later release.
+                self.chrome.pressed = None;
                 self.set_hover(None);
                 (Some(LRESULT(0)), After::None)
             }
-            WM_NCLBUTTONDOWN => {
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 let hit = (wparam.0 & 0xFFFF) as u32;
                 let button = button_for_hit(hit);
                 if button.is_some() {
@@ -1220,6 +1459,16 @@ impl WindowState {
                     _ => PointerButton::X2,
                 };
                 let position = client_dip(self, lparam);
+                // A drag goes on outside the window, and the release that ends it can be there.
+                if msg == WM_LBUTTONDOWN {
+                    // SAFETY: captures the mouse for our own window on its thread.
+                    unsafe { SetCapture(hwnd) };
+                    self.left_down = true;
+                } else if msg == WM_LBUTTONUP {
+                    // SAFETY: gives back what the press captured; harmless without a capture.
+                    let _ = unsafe { ReleaseCapture() };
+                    self.left_down = false;
+                }
                 let kind = if down {
                     PointerEventKind::Down
                 } else {
@@ -1232,6 +1481,15 @@ impl WindowState {
                     0
                 };
                 (Some(LRESULT(result)), After::None)
+            }
+            // The release of a press that lost the mouse goes to another window. The system also
+            // sends this after it moved the window or showed a menu, where no press is open.
+            WM_CAPTURECHANGED => {
+                if std::mem::take(&mut self.left_down) {
+                    let position = Point::new(-1.0, -1.0);
+                    self.pointer(PointerEventKind::Cancel, None, position, PointerType::Mouse);
+                }
+                (Some(LRESULT(0)), After::None)
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
@@ -1289,7 +1547,11 @@ impl WindowState {
                             );
                         }
                     }
-                    self.dispatch(Event::Timer(fired.id));
+                    if fired.id == self.graphics_timer {
+                        self.graphics_wait_over();
+                    } else {
+                        self.dispatch(Event::Timer(fired.id));
+                    }
                 }
                 (Some(LRESULT(0)), After::None)
             }
@@ -1526,6 +1788,7 @@ impl WindowHost {
             assets: None,
             graphics: None,
             lost: None,
+            graphics_timer: TimerId::allocate(),
             pending_high_surrogate: None,
             clicks: ClickTracker::new(
                 // SAFETY: pure query.
@@ -1536,13 +1799,16 @@ impl WindowHost {
             cursor: Cursor::Arrow,
             tracking_client: false,
             tracking_nonclient: false,
+            left_down: false,
             timers,
             painting: false,
+            windowed: None,
         }));
-        let (x, y, width, height) =
-            options
-                .rect
-                .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT));
+        let (x, y, width, height) = match options.rect {
+            Some(rect) if options.no_activate => rect,
+            Some(rect) => reachable_rect(rect),
+            None => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
+        };
         let mut ex_style = WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP;
         if options.no_activate {
             ex_style |= WS_EX_NOACTIVATE;
@@ -1587,27 +1853,7 @@ impl WindowHost {
         set_dwm_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE.0, DWMSBT_TABBEDWINDOW.0);
         crate::perf::mark(crate::perf::MARK_BACKDROP_APPLIED);
         set_dwm_i32(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, DWMWCP_ROUND.0);
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        // SAFETY: valid window and margins; re-running NCCALCSIZE applies the custom frame.
-        unsafe {
-            check(DwmExtendFrameIntoClientArea(hwnd, &margins))
-                .ctx("DwmExtendFrameIntoClientArea")?;
-            check(SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            ))
-            .ctx("SetWindowPos")?;
-        }
+        check(refresh_frame(hwnd)).ctx("SetWindowPos")?;
         let mut client = RECT::default();
         // SAFETY: valid out pointer.
         check(unsafe { GetClientRect(hwnd, &mut client) }).ctx("GetClientRect")?;
@@ -1626,12 +1872,23 @@ impl WindowHost {
     /// (once it has assets, see [`WindowHost::set_assets`]). It is not repainted here: the
     /// caller of a window that is already showing asks with [`WindowHost::invalidate`].
     ///
+    /// Devices that are lost by now (the caller keeps them from the start of the process, and
+    /// the graphics driver was restarted since) are replaced like the ones of a window that is
+    /// already rendering.
+    ///
     /// # Errors
     /// Fails when the composition surface cannot be created.
     pub fn attach_graphics(&self, devices: GfxDevices) -> Result<(), WinError> {
         let mut state = self.state.borrow_mut();
         let (width, height) = (state.size_px.0.max(1) as u32, state.size_px.1.max(1) as u32);
-        let surface = WindowSurface::new(&devices, self.hwnd, width, height, state.dpi as f32)?;
+        let built = WindowSurface::new(&devices, self.hwnd, width, height, state.dpi as f32);
+        if matches!(&built, Err(error) if error.is_device_lost()) {
+            state.graphics = None;
+            state.lost = None;
+            state.rebuild_graphics(devices, 0);
+            return Ok(());
+        }
+        let surface = built?;
         let resources = TargetResources::new(devices.d2d_factory().clone(), devices.generation());
         state.graphics = Some(Graphics {
             devices,
@@ -1753,30 +2010,89 @@ impl WindowHost {
     /// Restores a minimized window and brings it to the foreground (a launch forwarded by a
     /// later process asks for it).
     pub fn bring_to_front(&self) {
-        // SAFETY: state queries and show / foreground requests for our own window; the system
-        // may refuse the foreground change, which is not an error.
-        unsafe {
-            if windows::Win32::UI::WindowsAndMessaging::IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            }
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
+        bring_to_front(self.hwnd);
+    }
+
+    /// Covers the whole monitor with the window, without frame and caption, or puts it back
+    /// where it was before. Nothing happens when the window already is as asked.
+    ///
+    /// Both ways send the window its size messages before this returns, so the handler must
+    /// not be borrowed by the caller.
+    pub fn set_full_screen(&self, full_screen: bool) {
+        let windowed = self.state.borrow().windowed;
+        match (windowed, full_screen) {
+            (None, true) => self.enter_full_screen(),
+            (Some((placement, _)), false) => self.leave_full_screen(placement),
+            _ => {}
         }
     }
 
-    /// The restored position and size of the window in pixels (`x`, `y`, `width`, `height`),
-    /// also while it is maximized or minimized: what a session stores.
-    #[must_use]
-    pub fn normal_placement(&self) -> Option<(i32, i32, i32, i32)> {
-        let mut placement = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
-            length: size_of::<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>() as u32,
+    fn enter_full_screen(&self) {
+        let Some((placement, monitor)) = self.placement_and_monitor() else {
+            return;
+        };
+        self.state.borrow_mut().windowed = Some((placement, monitor));
+        let monitor = monitor.rcMonitor;
+        set_dwm_i32(
+            self.hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE.0,
+            DWMWCP_DONOTROUND.0,
+        );
+        // Without the maximized bit the window may cover the taskbar.
+        let frame = (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE).0 as isize;
+        // SAFETY: changes the style and the bounds of our own window.
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style & !frame);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                monitor.left,
+                monitor.top,
+                monitor.right - monitor.left,
+                monitor.bottom - monitor.top,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    fn leave_full_screen(&self, mut placement: WINDOWPLACEMENT) {
+        self.state.borrow_mut().windowed = None;
+        set_dwm_i32(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, DWMWCP_ROUND.0);
+        // SAFETY: changes the style and the placement of our own window.
+        unsafe {
+            // The placement of a hidden window says "normal", which would show it.
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                placement.showCmd = SW_HIDE.0 as u32;
+            }
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+            let frame = (WS_CAPTION | WS_THICKFRAME).0 as isize;
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style | frame);
+            let _ = SetWindowPlacement(self.hwnd, &placement);
+        }
+        let _ = refresh_frame(self.hwnd);
+    }
+
+    /// The placement of the window and the monitor it is on; `None` once the window is
+    /// destroyed.
+    fn placement_and_monitor(&self) -> Option<(WINDOWPLACEMENT, MONITORINFO)> {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
         // SAFETY: a valid out structure with its length set, for our own window.
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(self.hwnd, &mut placement)
-        }
-        .ok()?;
-        let rect = placement.rcNormalPosition;
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }.ok()?;
+        Some((placement, window_monitor(self.hwnd)))
+    }
+
+    /// The restored position and size of the window in screen pixels (`x`, `y`, `width`,
+    /// `height`), also while it is maximized, minimized or in full screen: what a session
+    /// stores and [`WindowOptions::rect`] takes.
+    #[must_use]
+    pub fn normal_placement(&self) -> Option<(i32, i32, i32, i32)> {
+        let windowed = self.state.borrow().windowed;
+        let (placement, monitor) = windowed.or_else(|| self.placement_and_monitor())?;
+        let rect = workspace_to_screen(placement.rcNormalPosition, &monitor);
         Some((
             rect.left,
             rect.top,
@@ -1857,23 +2173,6 @@ pub fn run_loop(mut idle: impl FnMut() -> Option<Duration>) -> i32 {
     }
 }
 
-/// The number of lines a wheel notch scrolls (`SPI_GETWHEELSCROLLLINES`); 3 when unavailable.
-#[must_use]
-pub fn wheel_scroll_lines() -> u32 {
-    let mut lines = 3u32;
-    // A failing call leaves `lines` at its default of 3.
-    // SAFETY: `lines` is a valid u32 out buffer.
-    let _ = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            Some((&mut lines as *mut u32).cast()),
-            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    lines
-}
-
 /// Pixel size of a DIP length at the window's DPI.
 #[must_use]
 pub fn dip_len_px(info: &WindowInfo, dip: f32) -> i32 {
@@ -1911,9 +2210,14 @@ mod tests {
         log: Rc<Cell<Log>>,
         allow_close: bool,
         custom_hits: bool,
+        caption_buttons: bool,
     }
 
     impl WindowHandler for TestHandler {
+        fn caption_buttons(&self, info: &WindowInfo) -> Option<Rect> {
+            self.caption_buttons
+                .then(|| chrome::button_strip(info.size_dip().width))
+        }
         fn hit_test(&self, point: Point, info: &WindowInfo) -> HitRegion {
             if self.custom_hits && point.x < 50.0 && point.y >= 100.0 && point.y < 120.0 {
                 return HitRegion::Resize(ResizeEdge::Left);
@@ -1971,6 +2275,7 @@ mod tests {
             log: Rc::clone(&log),
             allow_close,
             custom_hits,
+            caption_buttons: true,
         });
         let host = WindowHost::create(&options, handler, Theme::light(DEFAULT_ACCENT)).unwrap();
         (host, log)
@@ -2730,7 +3035,6 @@ mod tests {
     fn message_windows_and_helpers() {
         let owner = MessageWindow::new().unwrap();
         assert!(!owner.hwnd().is_invalid());
-        assert!(wheel_scroll_lines() >= 1);
         let info = WindowInfo {
             hwnd: owner.hwnd(),
             dpi: 144,
@@ -2925,6 +3229,10 @@ mod tests {
             handler.hit_test(top_left, &info),
             default_hit_region(top_left, info.size_dip().width)
         );
+        assert_eq!(
+            handler.caption_buttons(&info),
+            Some(chrome::button_strip(info.size_dip().width))
+        );
         handler.on_event(&info, Event::Timer(ssw_ui::services::TimerId::new(1)));
         let mut canvas = ssw_ui::canvas::RecordingCanvas::default();
         handler.on_paint(&info, &mut canvas);
@@ -2944,6 +3252,452 @@ mod tests {
             None,
             "messages are not answered by default"
         );
+    }
+
+    /// A window at `rect` whose handler gives the default answers.
+    fn host_at(rect: (i32, i32, i32, i32)) -> WindowHost {
+        let options = WindowOptions {
+            title: "test".to_owned(),
+            rect: Some(rect),
+            dark: true,
+            no_activate: true,
+        };
+        WindowHost::create(&options, Box::new(Minimal), Theme::light(DEFAULT_ACCENT)).unwrap()
+    }
+
+    /// The rectangles UI Automation gets for the title bar of `host`.
+    fn title_bar_info(host: &WindowHost) -> TITLEBARINFOEX {
+        let mut bar = TITLEBARINFOEX {
+            cbSize: size_of::<TITLEBARINFOEX>() as u32,
+            ..Default::default()
+        };
+        send(host, WM_GETTITLEBARINFOEX, 0, (&raw mut bar) as isize);
+        bar
+    }
+
+    #[test]
+    fn only_the_painted_caption_buttons_exist_and_everyone_agrees_where_they_are() {
+        use crate::testing::PrivateDesktop;
+        use windows::Win32::Graphics::Dwm::DwmDefWindowProc;
+
+        // DWM answers for the buttons it draws only while the window is shown, and tests show
+        // windows on a desktop of their own.
+        let desktop = PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let host = host_at((-20000, -20000, 900, 600));
+            for mode in [ShowMode::NoActivate, ShowMode::Maximized] {
+                host.show_mode(mode);
+                pump();
+                let info = host.info();
+                assert_eq!(info.maximized, mode == ShowMode::Maximized);
+                let bar = title_bar_info(&host);
+                for (slot, button) in TITLE_BAR_SLOTS {
+                    let painted = chrome::button_rect(button, info.size_dip().width);
+                    let px = |dip: f32| dip_to_px(dip, info.scale());
+                    let (left, top) = host.client_to_screen(px(painted.x), px(painted.y));
+                    let (right, bottom) =
+                        host.client_to_screen(px(painted.right()), px(painted.bottom()));
+                    let expected = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    assert_eq!(bar.rgrect[slot], expected, "{button:?}, {mode:?}");
+
+                    let (x, y) = (i32::midpoint(left, right), i32::midpoint(top, bottom));
+                    let at = ((y as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF);
+                    let hit = send(&host, WM_NCHITTEST, 0, at) as u32;
+                    assert_eq!(button_for_hit(hit), Some(button), "{mode:?}");
+                    let mut answer = LRESULT(0);
+                    // SAFETY: a hit test of our own window with a valid out pointer.
+                    let system_button = unsafe {
+                        DwmDefWindowProc(
+                            host.hwnd(),
+                            WM_NCHITTEST,
+                            WPARAM(0),
+                            LPARAM(at),
+                            &mut answer,
+                        )
+                    };
+                    assert!(
+                        !system_button.as_bool(),
+                        "DWM draws a button of its own over {button:?} ({mode:?}): {answer:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_window_without_caption_buttons_reports_none() {
+        let options = WindowOptions {
+            title: "bare".to_owned(),
+            rect: Some((-32000, -32000, 800, 600)),
+            dark: false,
+            no_activate: true,
+        };
+        let handler = Box::new(TestHandler {
+            log: Rc::default(),
+            allow_close: true,
+            custom_hits: false,
+            caption_buttons: false,
+        });
+        let host = WindowHost::create(&options, handler, Theme::light(DEFAULT_ACCENT)).unwrap();
+        let strip = chrome::button_strip(host.info().size_dip().width);
+        let bar = title_bar_info(&host);
+        for (slot, button) in TITLE_BAR_SLOTS {
+            let painted = host
+                .state
+                .borrow()
+                .screen_rect(chrome::button_in_strip(button, strip));
+            assert_ne!(bar.rgrect[slot], painted, "{button:?}");
+        }
+    }
+
+    #[test]
+    fn full_screen_covers_the_monitor_and_ends_where_the_window_was() {
+        use crate::testing::PrivateDesktop;
+
+        /// The bounds, client size and maximized state of the window.
+        fn shape(host: &WindowHost) -> (RECT, (i32, i32), bool) {
+            let mut rect = RECT::default();
+            // SAFETY: a valid out pointer for a window of this thread.
+            unsafe { GetWindowRect(host.hwnd(), &mut rect) }.unwrap();
+            let info = host.info();
+            (rect, info.size_px, info.maximized)
+        }
+
+        // Windows are shown and maximized only on a desktop of their own.
+        let desktop = PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let host = host_at((100, 100, 800, 600));
+            let monitor = window_monitor(host.hwnd()).rcMonitor;
+            let size = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+            for mode in [ShowMode::NoActivate, ShowMode::Maximized] {
+                host.show_mode(mode);
+                let maximized = mode == ShowMode::Maximized;
+                let before = shape(&host);
+                assert_eq!(before.2, maximized);
+                let stored = host.normal_placement();
+                assert!(stored.is_some());
+
+                host.set_full_screen(true);
+                assert_eq!(shape(&host), (monitor, size, maximized), "{mode:?}");
+                assert_eq!(host.normal_placement(), stored, "a session stores this");
+                assert_eq!(hit(&host, 200, 1), HTCAPTION, "there is no edge to drag");
+                host.set_full_screen(true);
+                assert_eq!(shape(&host), (monitor, size, maximized), "already there");
+
+                host.set_full_screen(false);
+                assert_eq!(shape(&host), before, "{mode:?}");
+                assert_eq!(host.normal_placement(), stored);
+                host.set_full_screen(false);
+                assert_eq!(shape(&host), before, "already back");
+            }
+        });
+    }
+
+    #[test]
+    fn a_window_stored_on_a_monitor_that_is_gone_is_placed_on_the_nearest_one() {
+        let bounds = |rect: (i32, i32, i32, i32), no_activate: bool| {
+            let options = WindowOptions {
+                title: "stored".to_owned(),
+                rect: Some(rect),
+                dark: false,
+                no_activate,
+            };
+            let theme = Theme::light(DEFAULT_ACCENT);
+            let host = WindowHost::create(&options, Box::new(Minimal), theme).unwrap();
+            let mut placed = RECT::default();
+            // SAFETY: a valid out pointer for a window of this thread.
+            unsafe { GetWindowRect(host.hwnd(), &mut placed) }.unwrap();
+            (placed, window_monitor(host.hwnd()).rcMonitor)
+        };
+        for (x, y) in [(-30000, 100), (30000, 30000)] {
+            let (placed, monitor) = bounds((x, y, 700, 500), false);
+            assert_eq!(
+                (placed.right - placed.left, placed.bottom - placed.top),
+                (700, 500)
+            );
+            assert!(
+                placed.left >= monitor.left
+                    && placed.top >= monitor.top
+                    && placed.right <= monitor.right
+                    && placed.bottom <= monitor.bottom,
+                "{placed:?} on {monitor:?}"
+            );
+        }
+        // Larger than any monitor: its caption has to be in reach, so it starts at the corner a
+        // small window from the same place is moved to.
+        let (placed, _) = bounds((-30000, -30000, 700, 500), false);
+        assert_eq!(
+            reachable_rect((-30000, -30000, 20000, 20000)),
+            (placed.left, placed.top, 20000, 20000)
+        );
+        // A window that is on a monitor stays there, and so does a parked background window.
+        let (placed, _) = bounds((120, 90, 700, 500), false);
+        assert_eq!((placed.left, placed.top), (120, 90));
+        let (placed, _) = bounds((-30000, 100, 700, 500), true);
+        assert_eq!((placed.left, placed.top), (-30000, 100));
+    }
+
+    #[test]
+    fn a_stored_placement_counts_from_the_monitor_and_not_from_its_work_area() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = |bounds, work| MONITORINFO {
+            rcMonitor: bounds,
+            rcWork: work,
+            ..Default::default()
+        };
+        // A taskbar at the bottom does not move the origin of the workspace.
+        let bottom = monitor(rect(0, 0, 1920, 1080), rect(0, 0, 1920, 1032));
+        let placed = rect(100, 50, 900, 650);
+        assert_eq!(workspace_to_screen(placed, &bottom), placed);
+        // Bars at the left and the top do, here on a monitor left of the primary one.
+        let docked = monitor(rect(-1920, -200, 0, 880), rect(-1850, -160, 0, 880));
+        assert_eq!(
+            workspace_to_screen(rect(-1800, -100, -1000, 500), &docked),
+            rect(-1730, -60, -930, 540)
+        );
+    }
+
+    #[test]
+    fn a_stored_placement_counts_from_the_monitor_the_window_was_on() {
+        let host = host_at((100, 100, 800, 600));
+        let (mut placement, mut monitor) = host.placement_and_monitor().unwrap();
+        // The window is on the right one of two monitors, which has a bar at its left. Taken for
+        // screen coordinates, most of its rectangle is on the left one, which has none.
+        let rect = |left, right| RECT {
+            left,
+            top: 0,
+            right,
+            bottom: 1080,
+        };
+        (monitor.rcMonitor, monitor.rcWork) = (rect(1920, 3840), rect(1990, 3840));
+        placement.rcNormalPosition = rect(1330, 2390);
+        host.state.borrow_mut().windowed = Some((placement, monitor));
+        assert_eq!(host.normal_placement(), Some((1400, 0, 1060, 1080)));
+    }
+
+    #[test]
+    fn a_new_resolution_in_full_screen_leaves_the_monitor_covered() {
+        // The window is moved over a monitor, on a desktop of its own.
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let host = host_at((100, 100, 800, 600));
+            let monitor = window_monitor(host.hwnd()).rcMonitor;
+            // The bounds after a new resolution found the window on a part of its monitor.
+            let change_resolution = || {
+                let mut rect = RECT::default();
+                // SAFETY: moves a window of this thread and reads its bounds; valid out pointer.
+                unsafe {
+                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    SetWindowPos(host.hwnd(), None, 50, 50, 1000, 700, flags).unwrap();
+                    send(&host, WM_DISPLAYCHANGE, 32, 0);
+                    GetWindowRect(host.hwnd(), &mut rect).unwrap();
+                }
+                rect
+            };
+            host.set_full_screen(true);
+            assert_eq!(change_resolution(), monitor);
+            // A window that is not in full screen stays where it is.
+            host.set_full_screen(false);
+            let part = RECT {
+                left: 50,
+                top: 50,
+                right: 1050,
+                bottom: 750,
+            };
+            assert_eq!(change_resolution(), part);
+        });
+    }
+
+    #[test]
+    fn a_new_dpi_in_full_screen_leaves_the_monitor_covered() {
+        // The window is moved over a monitor, on a desktop of its own.
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let host = host_at((100, 100, 800, 600));
+            let bounds = || {
+                let mut rect = RECT::default();
+                // SAFETY: a valid out pointer for a window of this thread.
+                unsafe { GetWindowRect(host.hwnd(), &mut rect) }.unwrap();
+                rect
+            };
+            let suggested = RECT {
+                left: 50,
+                top: 50,
+                right: 1050,
+                bottom: 750,
+            };
+            let change_dpi = |dpi: usize| {
+                let rect = (&raw const suggested) as isize;
+                send(&host, WM_DPICHANGED, (dpi << 16) | dpi, rect);
+            };
+            let monitor = window_monitor(host.hwnd()).rcMonitor;
+            host.set_full_screen(true);
+            change_dpi(192);
+            assert_eq!(host.info().dpi, 192);
+            assert_eq!(bounds(), monitor);
+            // A window that is not in full screen takes the suggestion.
+            host.set_full_screen(false);
+            change_dpi(144);
+            assert_eq!(bounds(), suggested);
+        });
+    }
+
+    #[test]
+    fn full_screen_never_shows_a_hidden_window_and_needs_a_window() {
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let host = host_at((100, 100, 800, 600));
+            host.set_full_screen(true);
+            assert!(host.state.borrow().windowed.is_some());
+            host.set_full_screen(false);
+            // SAFETY: a plain query of a window of this thread.
+            assert!(!unsafe { IsWindowVisible(host.hwnd()) }.as_bool());
+            host.destroy();
+            host.set_full_screen(true);
+            assert!(host.state.borrow().windowed.is_none());
+        });
+    }
+
+    #[test]
+    fn the_left_button_captures_the_mouse_until_it_is_released() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+
+        let (host, _log) = host(true, false);
+        // SAFETY: a plain query of the calling thread.
+        let captured = || unsafe { GetCapture() } == host.hwnd();
+        send(&host, WM_RBUTTONDOWN, 2, 0);
+        assert!(!captured(), "only left button drags leave the window");
+        send(&host, WM_LBUTTONDOWN, 1, (20 << 16) | 10);
+        assert!(captured());
+        // A move outside of the window still belongs to the drag.
+        send(&host, WM_MOUSEMOVE, 1, (20 << 16) | 0xFFF0);
+        assert!(captured());
+        send(&host, WM_LBUTTONUP, 0, (20 << 16) | 0xFFF0);
+        assert!(!captured());
+    }
+
+    #[test]
+    fn a_press_that_loses_the_mouse_is_cancelled_once() {
+        let (host, log) = host(true, false);
+        let kinds = || -> Vec<PointerEventKind> {
+            let events = std::mem::take(&mut log.borrow_mut().events);
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Pointer(pointer) => Some(pointer.kind),
+                    _ => None,
+                })
+                .collect()
+        };
+        // SAFETY: gives back the capture of this thread, as a dialog that opens does.
+        let lose = || unsafe { ReleaseCapture() }.unwrap();
+        send(&host, WM_LBUTTONDOWN, 1, (20 << 16) | 10);
+        // A key leaves the press alone.
+        send(&host, WM_KEYDOWN, usize::from(vk::RETURN), 0x001C_0001);
+        lose();
+        rethrow_pending_panic();
+        assert_eq!(kinds(), [PointerEventKind::Down, PointerEventKind::Cancel]);
+        // No press is open any more, and a release ends its press itself.
+        send(&host, WM_CAPTURECHANGED, 0, 0);
+        assert_eq!(kinds(), []);
+        send(&host, WM_LBUTTONDOWN, 1, (20 << 16) | 10);
+        send(&host, WM_LBUTTONUP, 0, (20 << 16) | 10);
+        send(&host, WM_CAPTURECHANGED, 0, 0);
+        assert_eq!(kinds(), [PointerEventKind::Down, PointerEventKind::Up]);
+    }
+
+    #[test]
+    fn the_window_on_top_is_found_under_a_point_of_another_one() {
+        // Windows are shown only on a desktop of their own.
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let (left, right) = (host_at((0, 0, 400, 300)), host_at((500, 0, 400, 300)));
+            left.show_mode(ShowMode::NoActivate);
+            right.show_mode(ShowMode::NoActivate);
+            let origin = left.client_to_screen(0, 0);
+            let target = right.client_to_screen(50, 60);
+            let (x, y) = (target.0 - origin.0, target.1 - origin.1);
+            assert_eq!(
+                window_under(left.hwnd(), x, y),
+                (right.hwnd(), 50, 60),
+                "the point is outside of the left window"
+            );
+            assert_eq!(window_under(left.hwnd(), 70, 80), (left.hwnd(), 70, 80));
+            // Between the two there is none of them.
+            let gap = window_under(left.hwnd(), 450, 60).0;
+            assert!(gap != left.hwnd() && gap != right.hwnd());
+        });
+    }
+
+    #[test]
+    fn the_second_press_of_a_double_click_arrives_as_a_press() {
+        use windows::Win32::UI::WindowsAndMessaging::{CS_DBLCLKS, GCL_STYLE, GetClassLongPtrW};
+
+        let (host, _log) = host(true, false);
+        // With CS_DBLCLKS the system turns it into WM_LBUTTONDBLCLK, which no click count sees.
+        // SAFETY: a plain query of the class of our own window.
+        let style = unsafe { GetClassLongPtrW(host.hwnd(), GCL_STYLE) };
+        assert_eq!(style & CS_DBLCLKS.0 as usize, 0);
+        // The non-client messages do not depend on the class: a second press on a caption
+        // button is a press too, and one on the caption maximizes (default processing).
+        let (result, _) = feed(&host, WM_NCLBUTTONDBLCLK, HTMAXBUTTON as usize, 0);
+        assert_eq!(result, Some(0));
+        assert_eq!(
+            host.state.borrow().chrome.pressed,
+            Some(CaptionButton::Maximize)
+        );
+        let (result, _) = feed(&host, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn a_caption_press_ends_when_the_pointer_leaves_the_caption() {
+        let (host, log) = host(false, false);
+        send(&host, WM_NCLBUTTONDOWN, HTCLOSE as usize, 0);
+        // Let go over the content or another window: the release never arrives here.
+        send(&host, WM_NCMOUSELEAVE, 0, 0);
+        assert_eq!(host.state.borrow().chrome.pressed, None);
+        let (_, after) = feed(&host, WM_NCLBUTTONUP, HTCLOSE as usize, 0);
+        assert_eq!(after, After::None);
+        pump();
+        assert_eq!(log.borrow().closes, 0);
+    }
+
+    #[test]
+    fn only_alt_space_reaches_the_system_menu_from_the_keyboard() {
+        use windows::Win32::UI::WindowsAndMessaging::SC_CLOSE;
+
+        let (host, _log) = host(true, false);
+        let command = |command: u32, key: isize| {
+            let (result, after) = feed(&host, WM_SYSCOMMAND, command as usize, key);
+            assert_eq!(after, After::None);
+            result
+        };
+        assert_eq!(command(SC_KEYMENU, 0), Some(0), "Alt or F10 alone");
+        assert_eq!(command(SC_KEYMENU, 'f' as isize), Some(0), "Alt+F");
+        assert_eq!(command(SC_KEYMENU, ' ' as isize), None, "Alt+Space");
+        assert_eq!(command(SC_CLOSE, 0), None);
+    }
+
+    #[test]
+    fn a_system_theme_change_leaves_the_theme_of_the_window_to_the_handler() {
+        let (host, log) = host(true, false);
+        let chosen = Theme::dark(ssw_ui::geometry::Color::from_rgb_u32(0x0012_3456));
+        host.set_theme(chosen);
+        let setting = to_wide("ImmersiveColorSet");
+        send(&host, WM_SETTINGCHANGE, 0, setting.as_ptr() as isize);
+        assert_eq!(log.borrow().themes, 1);
+        assert_eq!(host.state.borrow().theme, chosen);
     }
 
     #[test]
@@ -2981,7 +3735,7 @@ mod tests {
             _wparam: WPARAM,
             _lparam: LPARAM,
         ) -> Option<LRESULT> {
-            (msg == WM_APP + 7).then_some(LRESULT(7))
+            (msg == WM_APP + 7 || msg == WM_ASK).then_some(LRESULT(7))
         }
     }
 
@@ -3003,6 +3757,37 @@ mod tests {
         assert_eq!(result, Some(0));
         // The handler's own answer reaches the sender through the real window procedure.
         assert_eq!(send_message(host.hwnd(), WM_APP + 7, 0, 0), 7);
+    }
+
+    #[test]
+    fn a_question_to_the_window_is_answered_from_every_thread_within_its_limit() {
+        let options = WindowOptions {
+            title: "asked".to_owned(),
+            rect: Some((-32000, -32000, 800, 600)),
+            dark: false,
+            no_activate: true,
+        };
+        let host = WindowHost::create(&options, Box::new(Answering), Theme::light(DEFAULT_ACCENT))
+            .unwrap();
+        let wake = host.wake_handle();
+        let patient = Duration::from_secs(30);
+        // The thread of the window does not wait for itself.
+        assert!(wake.ask(patient));
+        // Another thread gets the answer as soon as this one takes messages.
+        let asker = std::thread::spawn(move || wake.ask(patient));
+        while !asker.is_finished() {
+            pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(asker.join().unwrap());
+        // While this thread waits for the asker it takes none: the limit ends both waits.
+        let asker = std::thread::spawn(move || wake.ask(Duration::from_millis(50)));
+        assert!(!asker.join().unwrap());
+        // A window whose handler does not know the question, and one that is gone.
+        let (deaf, _log) = self::host(true, false);
+        assert!(!deaf.wake_handle().ask(patient));
+        drop(host);
+        assert!(!wake.ask(patient));
     }
 
     /// While it handles `WM_APP + 8`, sends `WM_APP + 7` (which it answers with 7) to its own
@@ -3201,10 +3986,10 @@ mod tests {
 
     #[test]
     fn classes_register_once_and_an_unnamed_one_is_refused() {
-        register_class(CLASS_NAME, wndproc, CS_DBLCLKS).unwrap();
+        register_class(CLASS_NAME, wndproc).unwrap();
         // The same class again is the class already there.
-        register_class(CLASS_NAME, wndproc, CS_DBLCLKS).unwrap();
-        let refused = register_class(PCWSTR::null(), wndproc, CS_DBLCLKS).unwrap_err();
+        register_class(CLASS_NAME, wndproc).unwrap();
+        let refused = register_class(PCWSTR::null(), wndproc).unwrap_err();
         assert!(
             refused.to_string().starts_with("RegisterClassExW failed"),
             "{refused}"
@@ -3249,7 +4034,6 @@ mod tests {
                 "RegisterClassExW",
                 "CreateWindowExW",
                 "GetClientRect",
-                "DwmExtendFrameIntoClientArea",
                 "SetWindowPos",
                 "GetClientRect",
             ])
@@ -3284,6 +4068,21 @@ mod tests {
             "{error}"
         );
         assert_eq!(host.graphics_generation(), None);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn devices_that_were_lost_before_a_window_attaches_them_are_replaced() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+        let _com = crate::com::ComGuard::apartment_threaded().unwrap();
+        let (host, _log) = host(true, false);
+        let devices = crate::gfx::GfxDevices::create(1).unwrap();
+        crate::fault::arm_with(0, DXGI_ERROR_DEVICE_REMOVED);
+        let attached = host.attach_graphics(devices);
+        crate::fault::disarm();
+        attached.unwrap();
+        assert_eq!(host.graphics_generation(), Some(2));
     }
 
     #[cfg(feature = "fault-injection")]
@@ -3452,6 +4251,57 @@ mod tests {
         host.state.borrow_mut().paint();
         assert_eq!(host.graphics_generation(), Some(1));
         assert_eq!(log.borrow().paints, paints + 1);
+
+        // The timer of the wait still ticks once, which is nothing for the handler.
+        let events = log.borrow().events.len();
+        let timers = Rc::clone(&host.state.borrow().timers);
+        let id = host.state.borrow().graphics_timer;
+        let timer = timers.borrow_mut().register(id, false);
+        assert_eq!(send(&host, WM_TIMER, timer, 0), 0);
+        assert!(timers.borrow().is_empty(), "no other tick follows");
+        assert_eq!(log.borrow().events.len(), events);
+        assert_eq!(host.graphics_generation(), Some(1));
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_window_without_graphics_paints_itself_when_each_wait_is_over() {
+        // Only a window that is shown is painted, and tests show windows on a desktop of their
+        // own.
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let _com = crate::com::ComGuard::apartment_threaded().unwrap();
+            let (host, log) = host(true, false);
+            attach(&host);
+            host.show_mode(ShowMode::NoActivate);
+            pump();
+            let pump_until = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done() && Instant::now() < deadline {
+                    pump();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(done(), "the window did not paint itself");
+            };
+
+            // Nobody asks for a paint: the first two rebuilds fail, the third gets through.
+            let lost_at = Instant::now();
+            crate::fault::arm_from(0);
+            host.state.borrow_mut().recover_graphics();
+            pump_until(&|| failed_rebuilds(&host) == Some(2));
+            crate::fault::disarm();
+            let paints = log.borrow().paints;
+            pump_until(&|| host.graphics_generation() == Some(2));
+            assert_eq!(log.borrow().paints, paints + 1);
+            // One wait and one twice as long, less what a coarse timer clock may take off.
+            assert!(lost_at.elapsed() > GRAPHICS_RETRY_WAIT * 5 / 2);
+
+            // The window rests again, and its handler heard of no timer.
+            let state = host.state.borrow();
+            assert!(state.lost.is_none() && state.timers.borrow().is_empty());
+            let tick = Event::Timer(state.graphics_timer);
+            assert!(!log.borrow().events.contains(&tick));
+        });
     }
 
     #[test]

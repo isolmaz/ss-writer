@@ -101,7 +101,8 @@ impl TextBlock {
     ) -> Self {
         let source = cx.buffer.slice(range);
         let composition = composition_in(cx, range);
-        let display = raw(&source, range, composition);
+        let mut display = raw(&source, range, composition);
+        display.color_selection(cx.reveal, &cx.theme.tokens, base);
         let layout = display.layout(cx.text, base, (cx.width - 2.0 * pad).max(1.0));
         let height = layout.size().height + 2.0 * pad;
         Self {

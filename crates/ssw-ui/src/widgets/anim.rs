@@ -169,6 +169,13 @@ impl Transition {
         true
     }
 
+    /// Moves the value and its target by `delta`; a running transition goes on.
+    pub fn shift(&mut self, delta: f32) {
+        self.from += delta;
+        self.to += delta;
+        self.value += delta;
+    }
+
     /// Jumps to the target.
     pub fn snap(&mut self) {
         self.value = self.to;

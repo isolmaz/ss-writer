@@ -277,6 +277,37 @@ fn a_clean_quit_ends_the_loop_through_the_idle_handler() {
 }
 
 #[test]
+fn a_quit_during_an_export_still_writes_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = note(tmp.path(), "a.md", "# Title\n");
+    let services = ScriptedServices::new();
+    // More exports than workers: some still wait for one when the user quits.
+    let targets: Vec<PathBuf> = (0..12)
+        .map(|n| tmp.path().join(format!("out-{n}.txt")))
+        .collect();
+    let code = start(&[file], tmp.path(), |core, _| {
+        let _ole = OleGuard::initialize().unwrap();
+        let app = UiApp::new(core, options(&services, None)).unwrap();
+        app.pump();
+        let id = app.controller().windows()[0].id;
+        for target in &targets {
+            services.answer(DialogKind::SaveFile, Answer::Paths(vec![target.clone()]));
+            app.controller().run_command(id, CommandId::ExportTxt);
+        }
+        app.controller().push(Request::Quit);
+        app.pump();
+        assert_eq!(app.exit_code(), Some(0));
+        app.finish();
+        for target in &targets {
+            assert!(target.is_file(), "{} was lost", target.display());
+        }
+        0
+    });
+    assert_eq!(code, 0);
+    assert_eq!(services.take_unexpected(), None, "nothing to tell");
+}
+
+#[test]
 fn text_of_an_untitled_buffer_survives_the_quit_that_closes_its_window() {
     let tmp = tempfile::tempdir().unwrap();
     let services = ScriptedServices::new();
@@ -470,6 +501,38 @@ fn the_settings_window_opens_without_an_owner_takes_events_and_closes_when_destr
         app.pump();
         assert!(app.settings_hwnd().is_none());
         assert!(app.controller().settings_cell().is_none());
+        0
+    });
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn leaving_ends_the_index_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let file = note(&work, "a.md", "a");
+    let services = ScriptedServices::new();
+    let code = start(&[file], tmp.path(), |core, _| {
+        let _ole = OleGuard::initialize().unwrap();
+        let app = UiApp::new(core, options(&services, None)).unwrap();
+        app.pump();
+        app.finish();
+
+        // A run from here on ends before its first file.
+        let controller = app.controller();
+        controller.show_workspace(&controller.windows()[0], &work);
+        controller.pump_files();
+        let pending = || controller.core().borrow().workers.pending();
+        assert!(pending() > 0, "an index run started");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pending() > 0 {
+            controller.core().borrow_mut().pump();
+            assert!(Instant::now() < deadline, "the index run did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let store = controller.docs().env().store.borrow();
+        assert!(store.index_files(&work).unwrap().is_empty());
         0
     });
     assert_eq!(code, 0);

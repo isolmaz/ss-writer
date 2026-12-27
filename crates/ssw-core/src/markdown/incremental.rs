@@ -19,14 +19,10 @@
 //!    re-synchronize or the end of the document is reached. Everything after the window is
 //!    byte-identical text in an equivalent parser state, so those blocks are reused with their
 //!    ranges shifted by the length delta.
-//! 3. **Window parse.** The window text is parsed with [`parse_document`]. A leading blank line
-//!    keeps front matter from being recognized away from the document start. Link reference and
-//!    footnote definitions that live outside the window are supplied as synthetic definition
-//!    blocks in front of the window text so references inside the window
-//!    resolve exactly as they do in the whole document. Each synthetic block is closed by the
-//!    blank line behind it (a footnote has no content, because one with content would stay open
-//!    and take indented lines of the window for continuations), so the window itself is parsed
-//!    in the state of a fresh parser.
+//! 3. **Window parse.** The window text is parsed by the reference parser. A leading blank line
+//!    keeps front matter from being recognized away from the document start. The parser is given
+//!    the link reference and footnote definitions that live outside the window, so references
+//!    inside the window resolve exactly as they do in the whole document.
 //! 4. **Front matter** is the only construct that looks ahead across blank lines. When its
 //!    presence or extent may differ between old and new text the window starts at offset 0 and
 //!    covers the whole front matter.
@@ -47,7 +43,7 @@ use super::ast::{
 use super::definitions::{
     Definitions, LabelKey, LabelKind, LabelUse, LinkDefinition, normalize_label,
 };
-use super::parse_document;
+use super::parse::{parse_document, parse_with_definitions};
 
 /// What [`IncrementalParser::apply`] re-parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,52 +526,11 @@ fn build_definitions(blocks: &[Block], infos: &[BlockInfo]) -> Definitions {
     defs
 }
 
-/// What a definition looks like, enough to write it down again.
+/// A definition as far as references to it are concerned.
 #[derive(Clone, Debug)]
 enum Def {
     Link(LinkDefinition),
     Note,
-}
-
-impl Def {
-    /// Source of a definition block for the normalized `label` that resolves like the original.
-    fn source(&self, label: &str) -> String {
-        match self {
-            // The spaces keep a label that starts with `^` from reading as a footnote.
-            Def::Link(link) => {
-                let mut out = format!("[ {label} ]: <{}>", escape(&link.dest, &['<', '>']));
-                if let Some(title) = &link.title {
-                    out.push_str(" \"");
-                    out.push_str(&escape(title, &['"']));
-                    out.push('"');
-                }
-                out
-            }
-            // No content: a footnote that already has content stays open across blank lines and
-            // would take an indented first line of the window for a continuation (and swallow
-            // the lines after it lazily). An empty one is closed by the blank line behind it.
-            Def::Note => format!("[^{label}]:"),
-        }
-    }
-}
-
-/// Escapes `text` so that resolving backslash escapes and entities yields `text` again.
-fn escape(text: &str, specials: &[char]) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '&' => out.push_str("&amp;"),
-            '\n' => out.push_str("&#10;"),
-            '\r' => out.push_str("&#13;"),
-            c if specials.contains(&c) => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Every definition of the document by label; entries are ordered by top-level block index.
@@ -609,21 +564,20 @@ struct Outside<'a> {
 }
 
 impl Outside<'_> {
-    /// Source of the definition that has to precede the window so `key` resolves inside it as
-    /// it does in the whole document, if that definition lies outside the window. The first
-    /// definition of a label wins: one before the window beats the window's own, one behind the
-    /// window only matters when the window defines nothing under that label.
-    fn external(&self, key: &LabelKey, window_defs: &HashSet<LabelKey>) -> Option<String> {
+    /// The definition the window needs so `key` resolves inside it as it does in the whole
+    /// document, if that definition lies outside the window. The first definition of a label
+    /// wins: one before the window beats the window's own, one behind the window only matters
+    /// when the window defines nothing under that label.
+    fn external(&self, key: &LabelKey, window_defs: &HashSet<LabelKey>) -> Option<&Def> {
         let entries = self.index.0.get(key)?;
-        let pick = match entries.first() {
+        match entries.first() {
             Some((block, def)) if *block < self.replaced.start => Some(def),
             _ if window_defs.contains(key) => None,
             _ => entries
                 .iter()
                 .find(|(block, _)| *block >= self.replaced.end)
                 .map(|(_, def)| def),
-        };
-        pick.map(|def| def.source(&key.1))
+        }
     }
 }
 
@@ -647,34 +601,39 @@ fn parse_region(
     outside: &Outside<'_>,
     reject_unsealed: bool,
 ) -> Region {
-    let window = &text[ws..we];
-    let mut externals: Vec<(LabelKey, String)> = Vec::new();
+    // Away from the document start a blank line comes first, so the window cannot be taken for
+    // front matter.
+    let prefix = usize::from(ws > 0);
+    let window = format!("{}{}", &"\n"[..prefix], &text[ws..we]);
+    let mut externals = Definitions::new();
+    let mut asked: HashSet<LabelKey> = HashSet::new();
     loop {
-        let (prefix, assembled) = assemble(ws, window, &externals);
-        let mut doc = parse_document(&assembled);
-        let limit = prefix + window.len();
-        let head = doc.blocks.partition_point(|b| b.range.start < prefix);
-        let tail = doc.blocks.partition_point(|b| b.range.start < limit);
-        let infos = collect_infos(&doc.blocks[head..tail], doc.definitions.uses());
-        let sealed = doc.blocks[head..tail].last().is_none_or(is_sealed);
+        let doc = parse_with_definitions(&window, externals.clone());
+        let infos = collect_infos(&doc.blocks, doc.definitions.uses());
+        let sealed = doc.blocks.last().is_none_or(is_sealed);
 
-        let mut needed: Vec<(LabelKey, String)> = Vec::new();
+        let mut complete = true;
         if sealed || !reject_unsealed {
             let window_defs: HashSet<LabelKey> =
                 infos.iter().flat_map(BlockInfo::defined).collect();
-            let mut seen: HashSet<LabelKey> = HashSet::new();
             for used in doc.definitions.uses() {
                 let key = (used.kind, used.label.clone());
-                if externals.iter().any(|(known, _)| *known == key) || !seen.insert(key.clone()) {
+                if asked.contains(&key) {
                     continue;
                 }
-                if let Some(source) = outside.external(&key, &window_defs) {
-                    needed.push((key, source));
-                }
+                let definition = outside.external(&key, &window_defs);
+                asked.insert(key);
+                match definition {
+                    Some(Def::Link(link)) => externals.define_link(link.clone()),
+                    // References only need to know that the footnote exists.
+                    Some(Def::Note) => externals.define_footnote(&used.label, TextRange::at(0)),
+                    None => continue,
+                };
+                complete = false;
             }
         }
-        if needed.is_empty() {
-            let mut blocks: Vec<Block> = doc.blocks.drain(head..tail).collect();
+        if complete {
+            let mut blocks = doc.blocks;
             let shift = ws as isize - prefix as isize;
             if shift != 0 {
                 for block in &mut blocks {
@@ -687,37 +646,6 @@ fn parse_region(
                 sealed,
             };
         }
-        externals.extend(needed);
-    }
-}
-
-/// Text to parse for a window: the length of everything before the window text, and the text.
-///
-/// Away from the document start a blank line comes first so the window cannot be taken for
-/// front matter, followed by the outside definitions (all sealed by blank lines). At the
-/// document start the window must stay first; outside definitions can then only come from
-/// behind the window, which ends in a blank line, so they are appended.
-fn assemble(ws: usize, window: &str, externals: &[(LabelKey, String)]) -> (usize, String) {
-    let mut defs = String::new();
-    for (_, source) in externals {
-        defs.push_str(source);
-        defs.push_str("\n\n");
-    }
-    if ws == 0 {
-        let mut text = String::with_capacity(window.len() + defs.len() + 1);
-        text.push_str(window);
-        if !defs.is_empty() {
-            text.push('\n');
-            text.push_str(&defs);
-        }
-        (0, text)
-    } else {
-        let mut text = String::with_capacity(window.len() + defs.len() + 1);
-        text.push('\n');
-        text.push_str(&defs);
-        let prefix = text.len();
-        text.push_str(window);
-        (prefix, text)
     }
 }
 
@@ -860,7 +788,7 @@ fn shift_inline(inline: &mut Inline, delta: isize) {
         | InlineKind::Highlight { .. }
         | InlineKind::Code { .. }
         | InlineKind::FootnoteRef { .. }
-        | InlineKind::InlineMath
+        | InlineKind::InlineMath { .. }
         | InlineKind::HardBreak
         | InlineKind::SoftBreak
         | InlineKind::RawHtml => {}

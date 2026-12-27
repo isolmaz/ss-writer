@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ssw_io::folder_search::{
     FileMatches, MAX_PREVIEW_BYTES, SearchError, SearchOptions, SearchSummary, search_folder,
 };
+use ssw_io::fs::{Attributes, FileSystem, RealFs};
 use tempfile::{TempDir, tempdir};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -187,10 +188,38 @@ fn invalid_and_empty_patterns_are_rejected_before_searching() {
     assert!(matches!(error, SearchError::InvalidPattern(_)));
     assert!(error.to_string().starts_with("invalid search pattern"));
 
+    // The search goes line by line, so a pattern that spans two lines cannot match.
+    let spanning = SearchOptions {
+        regex: true,
+        ..SearchOptions::literal("a\\nb")
+    };
+    let error = try_search(tmp.path(), &spanning, &|_| false, &cancel).unwrap_err();
+    assert!(matches!(error, SearchError::InvalidPattern(_)));
+
     let error =
         try_search(tmp.path(), &SearchOptions::literal(""), &|_| false, &cancel).unwrap_err();
     assert!(matches!(error, SearchError::EmptyPattern));
     assert!(error.to_string().contains("empty"));
+}
+
+#[test]
+fn line_anchors_hold_for_both_kinds_of_line_ends() {
+    let tmp = tempdir().unwrap();
+    write(tmp.path(), "dos.md", b"foo\r\nfoo bar\r\nbar foo\r\n");
+    write(tmp.path(), "unix.md", b"foo\nfoo bar\nbar foo\n");
+    for (pattern, expected) in [
+        ("foo$", vec![1, 3]),
+        ("^foo", vec![1, 2]),
+        ("^foo$", vec![1]),
+    ] {
+        let options = SearchOptions {
+            regex: true,
+            ..SearchOptions::literal(pattern)
+        };
+        let (found, _) = search(tmp.path(), &options);
+        let hits: Vec<Vec<u64>> = found.iter().map(lines).collect();
+        assert_eq!(hits, [expected.clone(), expected], "{pattern}");
+    }
 }
 
 #[test]
@@ -228,9 +257,10 @@ fn long_lines_are_cut_on_a_character_boundary() {
     assert_eq!(ascii_match.preview.len(), MAX_PREVIEW_BYTES);
     // The match lies beyond the preview, so it has no range there.
     assert!(ascii_match.ranges.is_empty());
-    assert_eq!(ascii_match.column, 0);
+    assert_eq!(ascii_match.column, 500, "where the editor has to go");
 
     let wide_match = &found[1].matches[0];
+    assert_eq!(wide_match.column, 501);
     assert_eq!(wide_match.preview.len(), MAX_PREVIEW_BYTES - 1);
     assert!(wide_match.preview.starts_with("aü"));
 }
@@ -318,6 +348,11 @@ fn big_files_and_placeholders_are_not_read() {
         format!("hit\n{}", "x".repeat(200)).as_bytes(),
     );
     let cloud = write(root, "cloud.txt", b"hit\n");
+    // What the attributes of a file say needs no help from the caller.
+    let offline = write(root, "offline.txt", b"hit\n");
+    RealFs
+        .set_attributes(&offline, Attributes(Attributes::OFFLINE))
+        .unwrap();
 
     let options = SearchOptions {
         max_file_bytes: 100,
@@ -326,7 +361,7 @@ fn big_files_and_placeholders_are_not_read() {
     let (found, summary) = search_with(root, &options, &|path| path == cloud);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].path, root.join("small.txt"));
-    assert_eq!(summary.placeholders_skipped, 1);
+    assert_eq!(summary.placeholders_skipped, 2);
     assert_eq!(summary.files_searched, 1);
 }
 

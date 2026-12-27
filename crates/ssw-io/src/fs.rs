@@ -1,7 +1,7 @@
 //! The OS file seam: every file call the editor makes goes through [`FileSystem`].
 //!
-//! [`RealFs`] talks to Win32 (`ReplaceFileW`, `MoveFileExW`, `FindFirstFileExW`,
-//! `IFileOperation`, …). [`FaultFs`] wraps a [`RealFs`] and fails scripted calls with real Win32
+//! [`RealFs`] talks to Win32 (`ReplaceFileW`, `MoveFileExW`, `FindFirstFileExW`, …).
+//! [`FaultFs`] wraps a [`RealFs`] and fails scripted calls with real Win32
 //! error codes, so the production error handling (retry, fallback, cleanup) runs against it.
 
 use std::collections::HashMap;
@@ -29,16 +29,7 @@ use windows::Win32::Storage::FileSystem::{
     REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
     WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    IBindCtx,
-};
-use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
-use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
-};
-use windows::core::{IUnknown, PCWSTR};
+use windows::core::PCWSTR;
 
 use crate::fault::check;
 
@@ -340,8 +331,9 @@ pub struct FileMeta {
     pub modified: FileTime,
     /// Attribute bits.
     pub attrs: Attributes,
-    /// A symbolic link or a junction: it stands for another file or folder that operations on
-    /// whole trees must not follow. Cloud placeholders are reparse points but not links.
+    /// A symbolic link, a junction or a link made in WSL: it stands for another file or folder
+    /// that operations on whole trees must not follow. Cloud placeholders are reparse points but
+    /// not links.
     pub link: bool,
 }
 
@@ -463,16 +455,41 @@ pub trait FileSystem: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// [`FsError::NotFound`] and other non-access failures.
     fn is_writable(&self, path: &Path) -> Result<bool, FsError>;
-
-    /// Moves files and folders to the Recycle Bin through `IFileOperation` (undo-able, no UI).
-    ///
-    /// # Errors
-    /// [`FsError::NotFound`] for missing items, [`FsError::AccessDenied`] when the shell aborts.
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), FsError>;
 }
 
-/// NUL-terminated UTF-16 for Win32.
+/// Longest path every Win32 file function takes as it is. The limit of a folder is the lower one:
+/// it leaves room for a short file name within `MAX_PATH`.
+const MAX_PLAIN_PATH: usize = 247;
+
+/// NUL-terminated UTF-16 for the Win32 file functions. An absolute path near or beyond `MAX_PATH`
+/// gets the `\\?\` prefix: without it those functions fail unless long paths are switched on in
+/// the registry.
 pub(crate) fn wide(path: &Path) -> Vec<u16> {
+    if path.as_os_str().len() <= MAX_PLAIN_PATH || !path.is_absolute() {
+        return wide_as_is(path);
+    }
+    // The prefix also switches off the normalization of `/`, `.` and `..`, so it is done here.
+    // It fails for the empty path only, which is not absolute.
+    let full = std::path::absolute(path).unwrap_or(path.to_path_buf());
+    let text = full.as_os_str().as_encoded_bytes();
+    let (prefix, replaced) = if text.starts_with(br"\\?\") {
+        ("", 0)
+    } else if text.starts_with(br"\\.\") {
+        (r"\\?\", 4)
+    } else if text.starts_with(br"\\") {
+        (r"\\?\UNC\", 2)
+    } else {
+        (r"\\?\", 0)
+    };
+    prefix
+        .encode_utf16()
+        .chain(wide_as_is(&full).into_iter().skip(replaced))
+        .collect()
+}
+
+/// NUL-terminated UTF-16 of `path`, however long it is: what the shell takes, which handles long
+/// paths itself and rejects the `\\?\` prefix.
+fn wide_as_is(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str()
         .encode_wide()
@@ -509,11 +526,13 @@ impl RealFs {
     }
 }
 
-/// Whether an item with `attributes` and the reparse `tag` of its directory entry is a symbolic
-/// link or a junction (a mount point): the reparse points that name another path.
+/// Whether an item with `attributes` and the reparse `tag` of its directory entry is a reparse
+/// point that names another path, such as a symbolic link or a junction. This is the rule of
+/// `is_symlink` in `std`, which `metadata` asks: the two have to agree on every tag.
 fn is_link(attributes: u32, tag: u32) -> bool {
-    attributes & Attributes::REPARSE_POINT != 0
-        && matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+    /// The bit `IsReparseTagNameSurrogate` tests.
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    attributes & Attributes::REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0
 }
 
 impl FileSystem for RealFs {
@@ -678,13 +697,19 @@ impl FileSystem for RealFs {
                 });
             }
             // SAFETY: `find` holds the live handle returned by `FindFirstFileExW` and `data`
-            // is a valid `WIN32_FIND_DATAW`. Any failure (normally `ERROR_NO_MORE_FILES`) ends
-            // the enumeration.
-            if unsafe { FindNextFileW(find.0, &mut data) }.is_err() {
-                break;
+            // is a valid `WIN32_FIND_DATAW`.
+            if let Err(error) = check(unsafe { FindNextFileW(find.0, &mut data) }) {
+                // A listing that breaks off (a share that went away) must not pass for the whole
+                // folder: a move to another volume deletes what it copied.
+                return match FsError::from_windows(&error, path) {
+                    FsError::Os {
+                        code: win32::NO_MORE_FILES,
+                        ..
+                    } => Ok(entries),
+                    broken => Err(broken),
+                };
             }
         }
-        Ok(entries)
     }
 
     fn set_attributes(&self, path: &Path, attrs: Attributes) -> Result<(), FsError> {
@@ -709,19 +734,6 @@ impl FileSystem for RealFs {
             Err(error) => Err(error),
         }
     }
-
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), FsError> {
-        let Some(first) = paths.first() else {
-            return Ok(());
-        };
-        // IFileOperation wants a single-threaded apartment; a short-lived thread gives it one
-        // without touching the caller's COM state. A panic inside propagates out of `scope`.
-        let mut result = Ok(());
-        std::thread::scope(|scope| {
-            scope.spawn(|| result = recycle_on_sta(paths, first));
-        });
-        result
-    }
 }
 
 struct FindGuard(HANDLE);
@@ -732,76 +744,6 @@ impl Drop for FindGuard {
         // A failing close leaves nothing to recover.
         let _ = unsafe { FindClose(self.0) };
     }
-}
-
-struct ComApartment;
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        // SAFETY: balanced with the successful `CoInitializeEx` in `enter_sta`.
-        unsafe { CoUninitialize() };
-    }
-}
-
-/// Enters a single-threaded apartment on the calling thread; leaving it is the guard's drop.
-fn enter_sta(first: &Path) -> Result<ComApartment, FsError> {
-    // SAFETY: initializes COM for this thread; balanced by `ComApartment::drop`.
-    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    win(check(init.ok()), first)?;
-    Ok(ComApartment)
-}
-
-/// A silent, undo-able (Recycle Bin) `IFileOperation` with nothing queued yet.
-fn new_operation(first: &Path) -> Result<IFileOperation, FsError> {
-    // SAFETY: `FileOperation` is the registered CLSID of `IFileOperation`.
-    let operation: IFileOperation = win(
-        check(unsafe { CoCreateInstance(&FileOperation, None::<&IUnknown>, CLSCTX_ALL) }),
-        first,
-    )?;
-    // SAFETY: valid COM object on its owning thread.
-    let flags_set = unsafe {
-        operation.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT)
-    };
-    win(check(flags_set), first)?;
-    Ok(operation)
-}
-
-/// Queues the deletion of `path`; nothing happens to the item before `perform`.
-fn queue_delete(operation: &IFileOperation, path: &Path) -> Result<(), FsError> {
-    let name = wide(path);
-    // SAFETY: `name` is NUL-terminated and outlives the call.
-    let item: IShellItem = win(
-        check(unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>) }),
-        path,
-    )?;
-    // SAFETY: `item` is a valid shell item; no progress sink is used.
-    let deleted = unsafe { operation.DeleteItem(&item, None::<&IFileOperationProgressSink>) };
-    win(check(deleted), path)
-}
-
-/// Runs the queued operations and reports a shell abort.
-fn perform(operation: &IFileOperation, first: &Path) -> Result<(), FsError> {
-    // SAFETY: valid COM object on its owning thread.
-    win(check(unsafe { operation.PerformOperations() }), first)?;
-    ensure_not_aborted(operation, first)
-}
-
-/// [`FsError::AccessDenied`] when the shell stopped a queued operation before it finished.
-fn ensure_not_aborted(operation: &IFileOperation, first: &Path) -> Result<(), FsError> {
-    // SAFETY: valid COM object on its owning thread.
-    let aborted = win(check(unsafe { operation.GetAnyOperationsAborted() }), first)?;
-    (!aborted.as_bool())
-        .then_some(())
-        .ok_or(FsError::AccessDenied(first.to_path_buf()))
-}
-
-fn recycle_on_sta(paths: &[PathBuf], first: &Path) -> Result<(), FsError> {
-    let _apartment = enter_sta(first)?;
-    let operation = new_operation(first)?;
-    for path in paths {
-        queue_delete(&operation, path)?;
-    }
-    perform(&operation, first)
 }
 
 /// The kind of call a [`FaultFs`] script targets.
@@ -835,8 +777,6 @@ pub enum FsOp {
     SetAttributes,
     /// [`FileSystem::is_writable`].
     IsWritable,
-    /// [`FileSystem::recycle`].
-    Recycle,
 }
 
 /// The failure a [`FaultFs`] injects, as the Win32 error code the real call would report.
@@ -1043,30 +983,76 @@ impl FileSystem for FaultFs {
         self.check(FsOp::IsWritable, path)?;
         self.inner.is_writable(path)
     }
-
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), FsError> {
-        self.check(
-            FsOp::Recycle,
-            paths.first().map_or(Path::new(""), PathBuf::as_path),
-        )?;
-        self.inner.recycle(paths)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
     use super::*;
 
     #[test]
-    fn only_symbolic_links_and_junctions_are_links() {
+    fn only_reparse_points_that_name_another_path_are_links() {
         let reparse = Attributes::REPARSE_POINT;
         let junction = reparse | Attributes::DIRECTORY;
         assert!(is_link(junction, IO_REPARSE_TAG_MOUNT_POINT));
         assert!(is_link(reparse, IO_REPARSE_TAG_SYMLINK));
-        // A cloud placeholder is a reparse point as well, with the tag IO_REPARSE_TAG_CLOUD.
-        assert!(!is_link(reparse, 0x9000_001A));
+        // IO_REPARSE_TAG_LX_SYMLINK: a link made in WSL.
+        assert!(is_link(junction, 0xA000_001D));
+        // Placeholders of OneDrive (IO_REPARSE_TAG_CLOUD, _CLOUD_7 and _ONEDRIVE) and folders of
+        // DFS (_DFS and _DFSR) are reparse points as well.
+        for tag in [
+            0x9000_001A,
+            0x9000_701A,
+            0x8000_0021,
+            0x8000_000A,
+            0x8000_0012,
+        ] {
+            assert!(!is_link(junction, tag), "{tag:#X}");
+        }
         // Without the attribute the field holds no tag.
         assert!(!is_link(Attributes::DIRECTORY, IO_REPARSE_TAG_SYMLINK));
+    }
+
+    /// The path a Win32 file function gets for `path`.
+    fn passed(path: &str) -> String {
+        let name = wide(Path::new(path));
+        let (end, text) = name.split_last().unwrap();
+        assert_eq!(*end, 0);
+        String::from_utf16(text).unwrap()
+    }
+
+    #[test]
+    fn long_absolute_paths_get_the_extended_prefix() {
+        let deep = "folder\\".repeat(40);
+        // Up to the limit, and for anything that is no absolute path, nothing changes.
+        let limit = format!("C:\\{}", "x".repeat(MAX_PLAIN_PATH - 3));
+        for same in ["C:/short/../a.md", "", limit.as_str(), deep.as_str()] {
+            assert_eq!(passed(same), same);
+        }
+        assert_eq!(
+            passed(&format!("{limit}y")),
+            format!("\\\\?\\{limit}y"),
+            "one unit over the limit"
+        );
+        assert_eq!(
+            passed(&format!("C:\\{deep}sub/./x/../a.md")),
+            format!("\\\\?\\C:\\{deep}sub\\a.md"),
+            "the prefix comes with the normalization it switches off"
+        );
+        assert_eq!(
+            passed(&format!("\\\\server\\share\\{deep}a.md")),
+            format!("\\\\?\\UNC\\server\\share\\{deep}a.md")
+        );
+        let extended = format!("\\\\?\\C:\\{deep}a.md");
+        assert_eq!(passed(&extended), extended);
+        assert_eq!(
+            passed(&format!("\\\\.\\C:\\{deep}a.md")),
+            extended,
+            "a device path is no share"
+        );
     }
 
     #[test]
@@ -1093,33 +1079,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
-    /// Runs `body` on a fresh thread: COM state and the failure countdown are per thread.
-    fn on_thread<T: Send>(body: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| scope.spawn(body).join().unwrap())
-    }
-
-    #[test]
-    fn performing_a_queued_deletion_runs_it_and_reports_no_abort() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("gone.txt");
-        std::fs::write(&file, b"x").unwrap();
-        let result = on_thread(|| {
-            let _apartment = enter_sta(&file).unwrap();
-            let operation = new_operation(&file).unwrap();
-            // The flags of `new_operation` minus undo: this deletes for good, so the Recycle
-            // Bin is never involved.
-            // SAFETY: valid COM object on its owning thread.
-            unsafe { operation.SetOperationFlags(FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) }
-                .unwrap();
-            queue_delete(&operation, &file).unwrap();
-            perform(&operation, &file)
-        });
-        assert_eq!(result, Ok(()));
-        assert!(!file.exists());
-    }
-
     #[cfg(feature = "fault-injection")]
-    mod com_faults {
+    mod faults {
         use windows::Win32::Foundation::E_FAIL;
 
         use super::*;
@@ -1133,94 +1094,25 @@ mod tests {
         }
 
         #[test]
-        fn every_step_of_a_recycle_reports_the_injected_failure() {
-            let first = Path::new("C:\\ssw-io-never-recycled.txt");
-            // Checked calls of an empty recycle, in order: CoInitializeEx, CoCreateInstance,
-            // SetOperationFlags, PerformOperations. Nothing is queued, so no step of this sweep
-            // can move a real item to the Recycle Bin. (The shell rejects an empty queue
-            // itself, so the abort query after it is tested on its own below.)
+        fn a_listing_that_breaks_off_is_an_error_and_not_a_shorter_folder() {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a.md", "b.md"] {
+                std::fs::write(dir.path().join(name), "x").unwrap();
+            }
+            // Four entries (`.` and `..` included): three steps to the next one, then the end.
             for call in 0..4 {
-                let (result, tripped) = on_thread(|| {
-                    fault::arm(call);
-                    let result = recycle_on_sta(&[], first);
-                    (result, fault::tripped())
-                });
-                assert!(tripped, "checked call {call} was reached");
-                assert_eq!(result, Err(injected(first)), "checked call {call}");
+                fault::arm(call);
+                assert_eq!(
+                    RealFs.list_dir(dir.path()),
+                    Err(injected(dir.path())),
+                    "step {call}"
+                );
+                assert!(fault::tripped());
             }
-        }
-
-        #[test]
-        fn a_failing_queue_step_ends_a_recycle_before_anything_is_performed() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("kept.txt");
-            std::fs::write(&file, b"kept").unwrap();
-            // Checked calls of a one-item recycle before `PerformOperations`: CoInitializeEx,
-            // CoCreateInstance, SetOperationFlags, SHCreateItemFromParsingName, DeleteItem.
-            // Failing either of the last two stops the recycle while the item is only queued,
-            // so the Recycle Bin is never involved.
-            for call in 3..5 {
-                let (result, tripped) = on_thread(|| {
-                    fault::arm(call);
-                    let result = recycle_on_sta(std::slice::from_ref(&file), &file);
-                    (result, fault::tripped())
-                });
-                assert!(tripped, "checked call {call} was reached");
-                assert_eq!(result, Err(injected(&file)), "checked call {call}");
-            }
-            assert_eq!(std::fs::read(&file).unwrap(), b"kept");
-        }
-
-        #[test]
-        fn the_abort_query_reports_its_failure_and_a_clean_run() {
-            let first = Path::new("C:\\ssw-io-never-recycled.txt");
-            // Nothing was performed, so nothing was aborted.
-            let (failed, tripped, clean) = on_thread(|| {
-                let _apartment = enter_sta(first).unwrap();
-                let operation = new_operation(first).unwrap();
-                fault::arm(0);
-                let failed = ensure_not_aborted(&operation, first);
-                let tripped = fault::tripped();
-                fault::arm(1);
-                let clean = ensure_not_aborted(&operation, first);
-                (failed, tripped, clean)
-            });
-            assert!(tripped);
-            assert_eq!(failed, Err(injected(first)));
-            assert_eq!(clean, Ok(()));
-        }
-
-        #[test]
-        fn a_failing_queue_step_names_the_item_and_leaves_it_alone() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("kept.txt");
-            std::fs::write(&file, b"kept").unwrap();
-            // Checked calls of `queue_delete`: SHCreateItemFromParsingName, DeleteItem. The
-            // operation is never performed, so the file stays where it is.
-            for call in 0..2 {
-                let (result, tripped) = on_thread(|| {
-                    let _apartment = enter_sta(&file).unwrap();
-                    let operation = new_operation(&file).unwrap();
-                    fault::arm(call);
-                    let result = queue_delete(&operation, &file);
-                    (result, fault::tripped())
-                });
-                assert!(tripped, "checked call {call} was reached");
-                assert_eq!(result, Err(injected(&file)), "checked call {call}");
-            }
-            let (result, tripped) = on_thread(|| {
-                let _apartment = enter_sta(&file).unwrap();
-                let operation = new_operation(&file).unwrap();
-                fault::arm(2);
-                let result = queue_delete(&operation, &file);
-                (result, fault::tripped())
-            });
-            assert_eq!(result, Ok(()));
-            assert!(
-                !tripped,
-                "queueing a deletion makes exactly two checked calls"
-            );
-            assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+            assert_eq!(RealFs.list_dir(dir.path()).unwrap().len(), 2);
+            // A folder that is gone breaks off before the first entry.
+            let gone = dir.path().join("gone");
+            assert_eq!(RealFs.list_dir(&gone), Err(FsError::NotFound(gone.clone())));
         }
     }
 }

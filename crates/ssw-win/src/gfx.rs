@@ -590,9 +590,12 @@ impl WindowSurface {
     /// Draws one frame: clears to transparent (so the backdrop shows through), runs `draw` in
     /// DIP space and presents.
     ///
+    /// A frame whose `draw` failed is presented too: it lacks what could not be drawn, but
+    /// withholding it would freeze the window for as long as that is in view.
+    ///
     /// # Errors
-    /// Returns the first drawing error; [`WinError::DeviceLost`] means the caller must
-    /// recreate the devices and this surface.
+    /// Returns why the frame could not be presented, else the error of `draw`;
+    /// [`WinError::DeviceLost`] means the caller must recreate the devices and this surface.
     pub fn paint<R>(
         &mut self,
         draw: impl FnOnce(&ID2D1RenderTarget) -> Result<R, WinError>,
@@ -632,12 +635,11 @@ impl WindowSurface {
             let ended = scope.end();
             drop(back_buffer);
             timer.drawn();
-            let value = drawn?;
             ended.ctx("EndDraw")?;
             let status = self.swap.Present(1, DXGI_PRESENT(0));
             classify_present(status)?;
             timer.presented();
-            Ok(value)
+            drawn
         }
     }
 }
@@ -1279,6 +1281,10 @@ mod tests {
         broken.set(true);
         let error = surface.paint(frame).unwrap_err();
         assert_eq!(error.to_string(), "draw failed");
+        // The frame is shown all the same: it gets as far as `Present`, the fifth step.
+        crate::fault::arm(4);
+        let error = surface.paint(frame).unwrap_err();
+        assert!(error.to_string().starts_with("Present failed"), "{error}");
         broken.set(false);
         surface.paint(frame).unwrap();
         assert_eq!(surface.paint(|_| Ok(1)).unwrap(), 1);

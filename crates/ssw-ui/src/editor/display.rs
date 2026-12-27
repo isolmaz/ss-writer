@@ -164,13 +164,25 @@ impl DisplayMap {
 pub struct Reveal {
     all: bool,
     ranges: Vec<TextRange>,
+    selected: Vec<TextRange>,
 }
 
 impl Reveal {
     /// `all` reveals everything (Auto-hide Markdown off); `ranges` are the selections.
     #[must_use]
     pub fn new(all: bool, ranges: Vec<TextRange>) -> Self {
-        Self { all, ranges }
+        Self {
+            all,
+            ranges,
+            selected: Vec::new(),
+        }
+    }
+
+    /// With the ranges that are painted as selected, whether or not they reveal markers.
+    #[must_use]
+    pub fn with_selected(mut self, selected: Vec<TextRange>) -> Self {
+        self.selected = selected;
+        self
     }
 
     /// True when `range` touches a selection with inclusive bounds (a caret at either edge
@@ -187,6 +199,39 @@ impl Reveal {
             .iter()
             .any(|sel| sel.start <= range.end && range.start <= sel.end)
     }
+
+    /// The color of `range` drawn as one shape: the one of selected text when a part of `range` is
+    /// selected and the theme has such a color.
+    pub(crate) fn selection_color(&self, range: TextRange, tokens: &ThemeTokens) -> Option<Color> {
+        selection_text(tokens).filter(|_| self.selected.iter().any(|sel| sel.intersects(range)))
+    }
+
+    /// The styles that [`Display::color_selection`] gives to `range`, for source that is shown
+    /// unchanged in the style `base`.
+    pub(crate) fn selection_styles(
+        &self,
+        range: TextRange,
+        tokens: &ThemeTokens,
+        base: &TextStyle,
+    ) -> Vec<StyledRange> {
+        let Some(color) = selection_text(tokens) else {
+            return Vec::new();
+        };
+        self.selected
+            .iter()
+            .filter_map(|selected| selected.intersection(range))
+            .map(|part| StyledRange {
+                range: part.start - range.start..part.end - range.start,
+                style: base.clone().with_color(color),
+            })
+            .collect()
+    }
+}
+
+/// The color of the text on the selection fill. Only high contrast has one: every other theme
+/// selects with a tint that all text stays readable on.
+fn selection_text(tokens: &ThemeTokens) -> Option<Color> {
+    (tokens.selection_text != tokens.text).then_some(tokens.selection_text)
 }
 
 /// What to do with source bytes no inline node covers.
@@ -270,6 +315,36 @@ impl Display {
         width: f32,
     ) -> Box<dyn TextLayout> {
         engine.layout(&self.text, base, &self.styles, &self.objects, width)
+    }
+
+    /// Gives the selected text the color that belongs to the selection fill ([`selection_text`]).
+    pub(crate) fn color_selection(
+        &mut self,
+        reveal: &Reveal,
+        tokens: &ThemeTokens,
+        base: &TextStyle,
+    ) {
+        let Some(color) = selection_text(tokens) else {
+            return;
+        };
+        let colored = |range: Range<usize>, style: &TextStyle| StyledRange {
+            range,
+            style: style.clone().with_color(color),
+        };
+        for selected in &reveal.selected {
+            let start = self.map.source_to_display(selected.start);
+            let end = self.map.source_to_display(selected.end);
+            if start >= end {
+                continue;
+            }
+            // A range replaces the whole style of its text, so each one below is repeated.
+            let mut recolored = vec![colored(start..end, base)];
+            recolored.extend(self.styles.iter().filter_map(|styled| {
+                let range = styled.range.start.max(start)..styled.range.end.min(end);
+                (range.start < range.end).then(|| colored(range, &styled.style))
+            }));
+            self.styles.extend(recolored);
+        }
     }
 
     /// The link under display offset `offset`, if any.
@@ -521,7 +596,7 @@ pub fn build(params: &DisplayParams<'_>) -> Display {
         b.insert_composition(comp);
     }
     let len = b.text.len();
-    Display {
+    let mut display = Display {
         text: b.text,
         map: DisplayMap {
             segments: b.segments,
@@ -534,7 +609,9 @@ pub fn build(params: &DisplayParams<'_>) -> Display {
         pills: b.pills,
         links: b.links,
         composition: b.composition,
-    }
+    };
+    display.color_selection(params.reveal, params.tokens, params.base);
+    display
 }
 
 impl Builder<'_> {
@@ -864,11 +941,10 @@ impl Builder<'_> {
                 };
                 self.object(node, &request, fmt, reveal);
             }
-            InlineKind::InlineMath => {
-                let tex = self.src_text(node.content).to_owned();
+            InlineKind::InlineMath { text } => {
                 let request = ObjectRequest {
                     kind: ObjectKind::Math,
-                    source: &tex,
+                    source: text,
                     alt: "",
                     width: None,
                     height: None,
@@ -1297,6 +1373,61 @@ mod tests {
         assert_eq!(touched.text, "x[^1]");
         assert!(touched.styles.iter().all(|s| s.style.baseline_shift == 0.0));
         assert_eq!(touched.links[0].target, LinkTarget::Footnote("1".into()));
+    }
+
+    #[test]
+    fn high_contrast_recolors_the_selected_text_and_keeps_its_formatting() {
+        let hex = |text: &str| Color::from_hex(text).expect("a color");
+        let theme = Theme::high_contrast(crate::theme::SystemColors {
+            window: hex("#000000"),
+            window_text: hex("#FFFFFF"),
+            gray_text: hex("#3FF23F"),
+            highlight: hex("#1AEBFF"),
+            highlight_text: hex("#000000"),
+            button_face: hex("#202020"),
+            button_text: hex("#FFFFFF"),
+            hotlight: hex("#FFFF00"),
+        });
+        let doc = Document::new("a **bold** b");
+        let block = &doc.ast().blocks[0];
+        let base = TextStyle::new("Body", 10.0);
+        let mono: Arc<str> = Arc::from("Mono");
+        let styles = |selected: TextRange| {
+            let reveal = Reveal::new(false, Vec::new()).with_selected(vec![selected]);
+            let built = build(&DisplayParams {
+                src: "a **bold** b",
+                range: block.range,
+                inlines: &block.inlines,
+                tokens: &theme.tokens,
+                base: &base,
+                mono_family: &mono,
+                reveal: &reveal,
+                gap: GapPolicy::Raw,
+                objects: &NoObjects,
+                max_width: 400.0,
+                composition: None,
+            });
+            assert_eq!(
+                built.text, "a bold b",
+                "a selection of its own reveals nothing"
+            );
+            built.styles
+        };
+        // `a bo` is selected: the plain part and the bold part both take the selection color.
+        let selected = styles(TextRange::new(0, 6));
+        let color = Some(theme.tokens.selection_text);
+        let plain = selected
+            .iter()
+            .find(|s| s.range == (0..4))
+            .expect("the whole selection");
+        assert_eq!(plain.style.color, color);
+        let last = selected.last().expect("the bold part");
+        assert_eq!(last.range, 2..4);
+        assert_eq!(last.style.color, color);
+        assert_eq!(last.style.weight, FontWeight::BOLD);
+        // A selection in another block leaves this one alone.
+        let elsewhere = styles(TextRange::new(40, 50));
+        assert!(elsewhere.iter().all(|s| s.style.color != color));
     }
 
     #[test]

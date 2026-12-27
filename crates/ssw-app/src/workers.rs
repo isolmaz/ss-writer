@@ -12,15 +12,24 @@
 //!
 //! Running jobs see both through their [`CancelToken`] and can stop early. A panic inside a job
 //! is caught and delivered as [`JobError::Panicked`]; it never reaches the UI thread.
+//!
+//! Dropping the pool discards the queued jobs and waits a moment for the running ones. A thread
+//! that hangs then, in a drive or share that does not answer, is left behind and ends with the
+//! process. So a job that writes does it through a temporary file or a database transaction.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long dropping the pool waits for the jobs that run. Nobody gets their results any more:
+/// the time is for work that is about to end, like an index run that stops at its next file.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 /// Wakes the UI thread's message loop after a worker result is ready; the app implements it
 /// with `PostMessageW(hwnd, WM_APP + n, ..)`. Called from pool threads.
@@ -193,6 +202,9 @@ struct Pending {
 pub struct Workers {
     queue: Arc<Queue>,
     threads: Vec<JoinHandle<()>>,
+    /// [`SHUTDOWN_LIMIT`], less in tests.
+    limit: Duration,
+    /// Every pool thread holds a sender: the channel closes when the last one ends.
     results: Receiver<(JobId, Outcome)>,
     pending: RefCell<HashMap<JobId, Pending>>,
     latest: RefCell<HashMap<JobKey, Arc<AtomicU64>>>,
@@ -274,6 +286,7 @@ impl Workers {
         Self {
             queue,
             threads,
+            limit: SHUTDOWN_LIMIT,
             results,
             pending: RefCell::new(HashMap::new()),
             latest: RefCell::new(HashMap::new()),
@@ -459,9 +472,19 @@ impl Drop for Workers {
             guard.1 = true;
         }
         self.queue.ready.notify_all();
-        for thread in self.threads.drain(..) {
-            // A pool thread only ends abnormally when `catch_unwind` itself failed.
-            let _ = thread.join();
+        let deadline = Instant::now() + self.limit;
+        let ended = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Err(error) = self.results.recv_timeout(left) {
+                break error == RecvTimeoutError::Disconnected;
+            }
+        };
+        // A thread that is not joined is left behind (see the module documentation).
+        if ended {
+            for thread in self.threads.drain(..) {
+                // A pool thread only ends abnormally when `catch_unwind` itself failed.
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -470,7 +493,6 @@ impl Drop for Workers {
 mod tests {
     use std::rc::Rc;
     use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -845,5 +867,21 @@ mod tests {
         drop(workers);
         helper.join().unwrap();
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_the_pool_leaves_a_job_that_hangs_behind() {
+        let (release, gate) = channel::<()>();
+        let (started, running) = channel::<()>();
+        let mut workers = Workers::new(2, Arc::new(CountingWaker::default()));
+        workers.limit = Duration::ZERO;
+        let hang = move |_: &CancelToken| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5))
+        };
+        workers.submit(spec(1, 1), hang, |_| ()).unwrap();
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(workers);
+        release.send(()).expect("the job still waits");
     }
 }

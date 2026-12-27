@@ -7,7 +7,7 @@
 //! [`Controller::handle_action`] outside of any window procedure.
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -20,15 +20,16 @@ use ssw_core::format_text::{
 };
 use ssw_core::i18n::{Arg, Localizer};
 use ssw_core::keymap::Keymap;
+use ssw_core::links::percent_decode;
 use ssw_core::settings::{Settings, StartupBehavior};
 use ssw_io::logging::Logger;
-use ssw_io::session::{Session, ViewState, WindowPlacement};
+use ssw_io::session::{RecentKind, Session, ViewState, WindowPlacement};
 use ssw_ui::editor::blocks_media::MediaEvent;
 use ssw_ui::editor::highlight::Language;
 use ssw_ui::editor::{
     DocumentKind, EditorEvent, LinkTarget, MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT, ZOOM_STEP_PERCENT,
 };
-use ssw_ui::geometry::Size;
+use ssw_ui::geometry::{Point, Size};
 use ssw_ui::input::Cursor;
 use ssw_ui::services::{
     ClipboardContent, Clock, Dialogs, FileFilter, MessageBoxButtons, MessageBoxIcon,
@@ -41,17 +42,24 @@ use ssw_ui::shell::sidebar::SidebarEvent;
 use ssw_ui::shell::tabs::TabsEvent;
 use ssw_ui::shell::titlebar::{FormatToggle, TitleEvent};
 use ssw_ui::shortcuts::{CharProbe, ShortcutOutcome, ShortcutRouter};
+use ssw_ui::text::TextLayoutEngine;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widgets::SharedClipboard;
+use ssw_win::dpi::{dip_to_px, point_px_to_dip};
+use ssw_win::window::{bring_to_front, window_under};
+use windows::Win32::Foundation::HWND;
 
 use super::context_menus::{SidebarCommand, selected_sidebar_entry};
-use super::menus::MenuState;
-use super::overlays::{OverlayAction, list_workspace_files, panel_files};
+use super::files::{DragOut, relative_to, system_drag_out};
+use super::menus::{MenuState, edits_text, text_box_key};
+use super::overlays::{OverlayAction, panel_files};
 use super::shell_view::{ShellAction, ShellView, TabView, ViewConfig, sidebar_options};
 use super::tree_source::{TreePaths, WorkspaceTree};
 use crate::app::AppCore;
 use crate::commands::{AppActions, Dispatch};
-use crate::documents::{DocEntry, DocError, DocId, DocMode, LoadError, replace_text};
+use crate::documents::{
+    DocEntry, DocError, DocId, DocMode, ExternalState, LoadError, replace_text,
+};
 use crate::emergency::EmergencyCache;
 use crate::session::{PlannedDocument, SessionManager, StartupPlan, TabState, WindowState};
 use crate::workers::{JobKey, JobKind, JobSpec, WindowId};
@@ -64,6 +72,9 @@ pub const DEFAULT_PLACEMENT: WindowPlacement = WindowPlacement {
     height: 800,
     maximized: false,
 };
+
+/// How far a new window opens from the active one, right and down, in DIPs.
+const CASCADE_STEP: f32 = 32.0;
 
 /// Work a window callback hands to the owner of the message loop.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +106,20 @@ pub enum Request {
     /// Files were dropped on a window: open them there, as File → Open does. The drop only
     /// queues them, so the drag source (Explorer) is not held up by a dialog.
     OpenFiles(WindowId, Vec<PathBuf>),
+    /// Files were dropped on a folder of the tree of a window: copy or move them into it.
+    FilesIntoFolder {
+        /// The window; the links to files that move are looked up in its workspace.
+        window: WindowId,
+        /// The folder the files go to.
+        folder: PathBuf,
+        /// The dropped files and folders.
+        files: Vec<PathBuf>,
+        /// Copy the files; `false` moves them.
+        copy: bool,
+    },
+    /// A sidebar entry whose drag had left its window was dropped on a window at this point
+    /// (window DIPs): link it in the text there.
+    LinkEntry(WindowId, PathBuf, Point),
     /// A window was deactivated (the user went elsewhere): write its documents
     /// ([`Controller::window_deactivated`]).
     Deactivated(WindowId),
@@ -115,7 +140,7 @@ pub struct WindowCell {
     /// The window needs a repaint; the loop owner invalidates it.
     pub dirty: Cell<bool>,
     /// The native window, once it exists: the owner of the print dialog and the share sheet.
-    pub hwnd: Cell<Option<windows::Win32::Foundation::HWND>>,
+    pub hwnd: Cell<Option<HWND>>,
 }
 
 impl fmt::Debug for WindowCell {
@@ -189,6 +214,10 @@ pub struct Controller {
     pub(super) crash_copy: Arc<EmergencyCache>,
     /// The log, for the same case.
     pub(super) logger: Arc<Logger>,
+    /// Runs the drags that leave the app (see [`super::files`]).
+    pub(super) drag_out: RefCell<DragOut>,
+    /// The titles the open files have their names with (see [`super::heading_sync`]).
+    pub(super) titles: RefCell<HashMap<DocId, super::heading_sync::Title>>,
 }
 
 impl fmt::Debug for Controller {
@@ -239,6 +268,8 @@ impl Controller {
             settings_hub: super::settings_window::SettingsHub::default(),
             flows: super::banner_flows::FlowState::default(),
             session_ended: Cell::new(false),
+            drag_out: RefCell::new(Box::new(system_drag_out)),
+            titles: RefCell::default(),
         })
     }
 
@@ -340,6 +371,22 @@ impl Controller {
         self.active_window.set(Some(id));
     }
 
+    /// Where a window without a stored placement opens: a step right of and below the active
+    /// one and as large, so that it hides neither the active window nor opens on another monitor.
+    fn next_placement(&self) -> WindowPlacement {
+        let Some(active) = self.active_window() else {
+            return DEFAULT_PLACEMENT;
+        };
+        let step = (CASCADE_STEP * active.view.borrow().layout().scale()).round() as i32;
+        let placement = active.placement.get();
+        WindowPlacement {
+            x: placement.x.saturating_add(step),
+            y: placement.y.saturating_add(step),
+            maximized: false,
+            ..placement
+        }
+    }
+
     /// Creates the state of a window and asks the loop owner for its native window.
     pub fn create_window(
         &self,
@@ -362,7 +409,7 @@ impl Controller {
         let cell = Rc::new(WindowCell {
             id,
             view: RefCell::new(view),
-            placement: Cell::new(placement.unwrap_or(DEFAULT_PLACEMENT)),
+            placement: Cell::new(placement.unwrap_or_else(|| self.next_placement())),
             tree: RefCell::new(None),
             cursor: Cell::new(Cursor::Arrow),
             dirty: Cell::new(true),
@@ -377,7 +424,9 @@ impl Controller {
     }
 
     /// Creates the windows and tabs of the startup plan. A file a window shows already gets no
-    /// second tab there. Files that cannot be opened are skipped and reported together.
+    /// second tab there. Files that cannot be opened are skipped and reported together, except
+    /// restored ones that no longer exist: those go without a message. When the active tab is
+    /// skipped, the next tab that opened takes its place, else the last one.
     pub fn open_plan(&self, plan: &StartupPlan) {
         let size = Size::new(1280.0, 800.0);
         let mut created = Vec::new();
@@ -390,7 +439,9 @@ impl Controller {
                     PlannedDocument::File(path) => match self.docs.open(path) {
                         Ok(entry) => entry,
                         Err(error) => {
-                            failures.push((path.clone(), error));
+                            if tab.requested || !error.is_missing_file() {
+                                failures.push((path.clone(), error));
+                            }
                             continue;
                         }
                     },
@@ -425,7 +476,8 @@ impl Controller {
                     }
                     None => cell.view.borrow_mut().add_tab(entry, tab.workspace.clone()),
                 };
-                if planned.active_tab == Some(index) {
+                if active_key.is_none() && planned.active_tab.is_some_and(|active| index >= active)
+                {
                     active_key = Some(key);
                 }
             }
@@ -555,11 +607,38 @@ impl Controller {
 
     // ----- commands ------------------------------------------------------------------------
 
+    /// Runs a command of a shortcut or the menu bar for window `id`. What a text box can do itself
+    /// (undo, cut, paste, …) it does while it has the keyboard, not the document behind it.
+    pub fn run_for_focus(
+        &self,
+        id: WindowId,
+        command: CommandId,
+        text: &dyn TextLayoutEngine,
+    ) -> Dispatch {
+        if let Some(key) = text_box_key(command)
+            && let Some(cell) = self.window(id)
+        {
+            let actions = cell.view.borrow_mut().text_box_key(key, text);
+            if let Some(actions) = actions {
+                for action in actions {
+                    self.handle_action(id, action);
+                }
+                self.refresh(&cell);
+                return Dispatch::Handled;
+            }
+        }
+        self.run_command(id, command)
+    }
+
     /// Runs `command` for window `id`.
     pub fn run_command(&self, id: WindowId, command: CommandId) -> Dispatch {
         let Some(cell) = self.window(id) else {
             return Dispatch::Unhandled;
         };
+        // The menus show these commands disabled; a shortcut still asks for them.
+        if cell.view.borrow().history().is_open() && edits_text(command) {
+            return Dispatch::Unhandled;
+        }
         let mut actions = WindowActions {
             controller: self,
             cell: Rc::clone(&cell),
@@ -580,6 +659,7 @@ impl Controller {
         match action {
             ShellAction::Title(event) => self.title_event(&cell, event),
             ShellAction::Sidebar(event) => self.sidebar_event(&cell, event),
+            ShellAction::DragOut(source) => self.drag_entry_out(&cell, source),
             ShellAction::Banner(HostEvent::Action { action, .. }) => {
                 self.banner_action(&cell, action)
             }
@@ -627,7 +707,7 @@ impl Controller {
             TitleEvent::Tabs(TabsEvent::Reordered { from, to, .. }) => {
                 cell.view.borrow_mut().reorder_tab(from, to);
             }
-            TitleEvent::Tabs(TabsEvent::TornOut { key, .. }) => self.tear_out(cell, key),
+            TitleEvent::Tabs(TabsEvent::TornOut { key, at }) => self.tear_out(cell, key, at),
             // Popup menus need the native window: the loop owner shows them.
             TitleEvent::MenuRequested { .. } | TitleEvent::Tabs(TabsEvent::ContextMenu { .. }) => {}
         }
@@ -689,6 +769,7 @@ impl Controller {
                     // and never when the shell considers its type dangerous. The folder is
                     // read before the file opens: opening borrows the view mutably, and the
                     // guard of an `if let` scrutinee lives through its body.
+                    let target = link_path(&url);
                     let base = cell
                         .view
                         .borrow()
@@ -696,10 +777,10 @@ impl Controller {
                         .and_then(|tab| tab.entry.path())
                         .and_then(|path| path.parent().map(Path::to_path_buf));
                     if let Some(base) = base {
-                        let path = base.join(link_path(&url));
+                        let path = base.join(&target);
                         if link_opens_in_app(&path) {
                             self.open_document(cell, &path);
-                        } else if may_open_with_default_app(&url) {
+                        } else if may_open_with_default_app(&target) {
                             let _ = self.shell.borrow_mut().open_path(&path);
                         }
                     }
@@ -732,6 +813,7 @@ impl Controller {
             self.flush(&entry);
         }
         cell.view.borrow_mut().activate_tab(key);
+        self.sync_workspace(cell);
     }
 
     /// Writes `entry` for the autosave triggers of a tab switch or a deactivated window and
@@ -764,7 +846,7 @@ impl Controller {
             .borrow()
             .tabs()
             .iter()
-            .find(|tab| tab.entry.path().is_some_and(|open| same_file(&open, path)))
+            .find(|tab| shows_file(tab, path))
             .map(|tab| tab.key);
         existing.map(|key| self.activate_tab(cell, key)).is_some()
     }
@@ -844,13 +926,49 @@ impl Controller {
         self.report_open_failures(&failures);
     }
 
-    /// Opens `paths` in window `id` (files dropped on it), as File → Open does.
+    /// Opens `paths` in window `id` (files dropped on it), as File → Open does. A folder opens
+    /// as workspace (spec §5): the first one in this window, every other one in its own.
     pub(super) fn open_files(&self, id: WindowId, paths: &[PathBuf]) {
         let Some(cell) = self.window(id) else {
             return;
         };
-        self.open_documents(&cell, paths);
+        let (folders, files): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            paths.iter().partition(|path| self.is_workspace(path));
+        self.open_documents(&cell, files);
+        if let Some((first, others)) = folders.split_first() {
+            self.show_workspace(&cell, first);
+            let (size, scale) = {
+                let view = cell.view.borrow();
+                (view.layout().size(), view.layout().scale())
+            };
+            for folder in others {
+                self.open_workspace_window(folder, size, scale);
+            }
+        }
         self.refresh(&cell);
+    }
+
+    /// Whether `path` is a folder to open as workspace; a `.textbundle` folder is a document.
+    fn is_workspace(&self, path: &Path) -> bool {
+        let bundle = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("textbundle"));
+        !bundle
+            && self
+                .docs
+                .env()
+                .fs
+                .metadata(path)
+                .is_ok_and(|meta| meta.is_dir())
+    }
+
+    /// Opens the folder `root` as workspace in a new window with an empty document.
+    fn open_workspace_window(&self, root: &Path, size: Size, scale: f32) {
+        let fresh = self.create_window(None, size, scale);
+        self.new_untitled(&fresh);
+        self.show_workspace(&fresh, root);
+        self.active_window.set(Some(fresh.id));
+        self.refresh(&fresh);
     }
 
     /// Opens a file the user browsed to (the sidebar, Quick Open, a search result, a log or
@@ -886,35 +1004,92 @@ impl Controller {
         cell.view.borrow_mut().add_tab(entry, workspace);
     }
 
-    /// Shows `root` in the sidebar of `cell` and makes it the workspace of the active tab.
-    pub fn show_workspace(&self, cell: &Rc<WindowCell>, root: &Path) {
+    /// Lists `root` in the sidebar of `cell`; false when the folder cannot be read (the sidebar
+    /// stays as it is).
+    fn load_workspace(&self, cell: &WindowCell, root: &Path) -> bool {
         let fs = Arc::clone(&self.docs.env().fs);
-        match WorkspaceTree::open(fs, root) {
-            Ok(tree) => {
-                *cell.tree.borrow_mut() = Some(tree.paths());
-                let mut view = cell.view.borrow_mut();
-                view.set_sidebar_options(sidebar_options(&self.settings.borrow()));
-                view.set_workspace(Some(Box::new(tree)));
-                if let Some(tab) = view.active_tab_mut() {
-                    tab.workspace = Some(root.to_path_buf());
-                }
-                if !view.layout().sidebar_visible() || view.layout().mode() == ShellMode::EditorOnly
-                {
-                    view.toggle_sidebar();
+        let Ok(tree) = WorkspaceTree::open(fs, root) else {
+            return false;
+        };
+        *cell.tree.borrow_mut() = Some(tree.paths());
+        let mut view = cell.view.borrow_mut();
+        view.set_sidebar_options(sidebar_options(&self.settings.borrow()));
+        view.set_workspace(Some(Box::new(tree)));
+        true
+    }
+
+    /// The sidebar shows the workspace of the active tab (spec §5), or nothing when that folder
+    /// cannot be read. A tab that has none takes the one the window shows, so Quick Open and links
+    /// work in the folder the user sees.
+    fn sync_workspace(&self, cell: &WindowCell) {
+        let shown = Self::tree_path(cell, 0);
+        let wanted = cell
+            .view
+            .borrow()
+            .active_tab()
+            .and_then(|tab| tab.workspace.clone());
+        match wanted {
+            Some(root) if shown.as_ref() != Some(&root) => {
+                if !self.load_workspace(cell, &root) {
+                    // The folder is gone. The one of another tab must not pass for it.
+                    *cell.tree.borrow_mut() = None;
+                    cell.view.borrow_mut().set_workspace(None);
                 }
             }
-            Err(_) => {
-                let _ = self.dialogs.borrow_mut().message_box(&MessageBoxOptions {
-                    title: self.i18n.text("window-error-title"),
-                    message: self.i18n.format(
-                        "window-folder-missing",
-                        &[("path", Arg::Str(&root.to_string_lossy()))],
-                    ),
-                    buttons: MessageBoxButtons::Ok,
-                    icon: Some(MessageBoxIcon::Error),
-                });
+            Some(_) => {}
+            None => {
+                if let Some(tab) = cell.view.borrow_mut().active_tab_mut() {
+                    tab.workspace = shown;
+                }
             }
         }
+    }
+
+    /// Shows `root` in the sidebar of `cell` and makes it the workspace of the active tab.
+    pub fn show_workspace(&self, cell: &Rc<WindowCell>, root: &Path) {
+        if self.load_workspace(cell, root) {
+            // A recent list that cannot be written costs the entry in it, nothing else.
+            let now = self.docs.env().clock.unix_seconds();
+            let _ = self
+                .docs
+                .env()
+                .store
+                .borrow_mut()
+                .recent_add(RecentKind::Folder, root, now);
+            let mut view = cell.view.borrow_mut();
+            if let Some(tab) = view.active_tab_mut() {
+                tab.workspace = Some(root.to_path_buf());
+            }
+            if !view.layout().sidebar_visible() || view.layout().mode() == ShellMode::EditorOnly {
+                view.toggle_sidebar();
+            }
+        } else {
+            let _ = self
+                .docs
+                .env()
+                .store
+                .borrow()
+                .recent_remove(RecentKind::Folder, root);
+            self.show_error(self.i18n.format(
+                "window-folder-missing",
+                &[("path", Arg::Str(&root.to_string_lossy()))],
+            ));
+        }
+    }
+
+    /// Shows the folder of the active file in the sidebar of a window that has no workspace
+    /// (spec §1). False when the window has one or the active document has no file.
+    fn show_file_folder(&self, cell: &Rc<WindowCell>) -> bool {
+        let folder = cell
+            .view
+            .borrow()
+            .active_tab()
+            .and_then(|tab| tab.entry.path())
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .filter(|_| cell.tree.borrow().is_none());
+        folder
+            .map(|folder| self.show_workspace(cell, &folder))
+            .is_some()
     }
 
     /// Closes the tab `key` of `cell`: saves (or asks) first, remembers it for "reopen closed
@@ -925,8 +1100,11 @@ impl Controller {
             return CloseOutcome::Closed;
         };
         // A document that another tab shows stays open with its changes.
-        if entry.users() <= 1 && !self.confirm_close(cell, key, &entry, false) {
-            return CloseOutcome::Cancelled;
+        if entry.users() <= 1 {
+            if !self.confirm_close(cell, key, &entry, false) {
+                return CloseOutcome::Cancelled;
+            }
+            self.name_closing_file(&entry);
         }
         let Some(tab) = cell.view.borrow_mut().close_tab(key) else {
             return CloseOutcome::Closed;
@@ -946,6 +1124,7 @@ impl Controller {
                 self.new_untitled(cell);
             }
         }
+        self.sync_workspace(cell);
         CloseOutcome::Closed
     }
 
@@ -953,9 +1132,10 @@ impl Controller {
     /// is written first; what is still unsaved then — autosave cannot write the document or the
     /// write failed — is asked about (save, discard, cancel), as is every unsaved document
     /// without autosave. A failed write is not reported here: the question follows, and Save
-    /// reports it when it fails again. `keeps_untitled`: the session stores untitled buffers
-    /// (the application quits and restores its session), so autosave does not ask about them.
-    /// Returns false when the user cancelled or the save failed.
+    /// reports it when it fails again. When the write finds that another program changed the
+    /// file, the document stays open with its conflict banner. `keeps_untitled`: the session
+    /// stores untitled buffers (the application quits and restores its session), so autosave does
+    /// not ask about them. Returns false when the user cancelled or the save failed.
     fn confirm_close(
         &self,
         cell: &Rc<WindowCell>,
@@ -965,7 +1145,16 @@ impl Controller {
     ) -> bool {
         let autosave = self.settings.borrow().general.autosave;
         if autosave {
+            let told = entry.external() == ExternalState::Conflict;
             let _ = self.core.borrow().autosave.flush(entry);
+            if !told && entry.external() == ExternalState::Conflict {
+                // Another program changed the file, and the user learns it only now: the banner
+                // of the tab asks what to do. Saving from the question below would write over it.
+                cell.view.borrow_mut().activate_tab(key);
+                self.sync_workspace(cell);
+                self.refresh(cell);
+                return false;
+            }
         }
         if !entry.is_dirty() || (autosave && keeps_untitled && entry.is_untitled()) {
             return true;
@@ -1016,22 +1205,34 @@ impl Controller {
             .all(|window| ids.contains(&window.id));
         let keeps_untitled = quitting
             && self.settings.borrow().general.on_startup == StartupBehavior::RestoreSession;
-        let mut asked: Vec<DocId> = Vec::new();
-        closing.iter().all(|(cell, key, entry)| {
-            let tabs = closing
-                .iter()
-                .filter(|(_, _, other)| Rc::ptr_eq(other, entry))
-                .count();
-            if entry.users() > tabs || asked.contains(&entry.id()) {
+        // One tab of every document that goes away.
+        let mut asked: Vec<&(Rc<WindowCell>, u64, Rc<DocEntry>)> = Vec::new();
+        let confirmed = closing.iter().all(|tab| {
+            let (cell, key, entry) = tab;
+            let same = |other: &Rc<DocEntry>| Rc::ptr_eq(other, entry);
+            let tabs = closing.iter().filter(|(_, _, other)| same(other));
+            if entry.users() > tabs.count() || asked.iter().any(|(_, _, other)| same(other)) {
                 return true;
             }
-            asked.push(entry.id());
+            asked.push(tab);
             self.confirm_close(cell, *key, entry, keeps_untitled)
-        })
+        });
+        if !confirmed {
+            return false;
+        }
+        asked.retain(|(_, _, entry)| !entry.is_dirty());
+        for (_, _, entry) in &asked {
+            self.name_closing_file(entry);
+        }
+        // A file that got another name may have changed the links in a document saved above.
+        asked
+            .iter()
+            .all(|(cell, key, entry)| self.confirm_close(cell, *key, entry, keeps_untitled))
     }
 
     fn save_for_close(&self, cell: &Rc<WindowCell>, key: u64, entry: &Rc<DocEntry>) -> bool {
         cell.view.borrow_mut().activate_tab(key);
+        self.sync_workspace(cell);
         !matches!(
             self.run_command(cell.id, CommandId::FileSave),
             Dispatch::Failed(_) | Dispatch::Unhandled
@@ -1039,15 +1240,24 @@ impl Controller {
     }
 
     /// Removes window `id` (its tabs release their documents) and asks the loop owner to
-    /// destroy the native window.
+    /// destroy the native window. Each file is remembered with its caret, scroll position and
+    /// folds, for the next time it is opened (spec §6).
     pub fn close_window(&self, id: WindowId) {
         let Some(cell) = self.window(id) else {
             return;
         };
-        self.core.borrow().workers.cancel_window(id);
         while let Some(tab) = close_first_tab(&cell) {
+            // A store that cannot be written costs the positions, nothing else.
+            let _ = self.docs.remember_view(&tab.entry, &tab_view_state(&tab));
             self.docs.release(&tab.entry);
         }
+        self.remove_window(id);
+    }
+
+    /// Takes window `id`, which has no tab left, out of the process: its jobs are cancelled, so
+    /// none delivers into it any more, and the loop owner destroys the native window.
+    fn remove_window(&self, id: WindowId) {
+        self.core.borrow().workers.cancel_window(id);
         self.windows.borrow_mut().retain(|window| window.id != id);
         self.inspector_feeds.borrow_mut().forget(id);
         if self.active_window.get() == Some(id) {
@@ -1057,8 +1267,15 @@ impl Controller {
         self.push(Request::CloseWindow(id));
     }
 
-    /// A tab dragged out of the strip becomes its own window.
-    fn tear_out(&self, cell: &Rc<WindowCell>, key: u64) {
+    /// A tab dragged off the strip and dropped at `at` moves to the tab row of the window there;
+    /// dropped anywhere else it becomes its own window. Back on the row it came from it stays.
+    fn tear_out(&self, cell: &Rc<WindowCell>, key: u64, at: Point) {
+        if let Some((other, hwnd, index)) = self.tab_row_under(cell, at) {
+            if other.id != cell.id {
+                self.move_tab(cell, key, (&other, hwnd), index);
+            }
+            return;
+        }
         if cell.view.borrow().tabs().len() < 2 {
             return;
         }
@@ -1069,8 +1286,53 @@ impl Controller {
         let scale = cell.view.borrow().layout().scale();
         let fresh = self.create_window(None, size, scale);
         fresh.view.borrow_mut().add_moved_tab(tab);
+        self.sync_workspace(&fresh);
+        self.sync_workspace(cell);
         self.active_window.set(Some(fresh.id));
         self.refresh(&fresh);
+    }
+
+    /// The window whose tab row is on screen at the point `at` of `cell`, its native window, and
+    /// the position a tab dropped there takes in the row.
+    fn tab_row_under(&self, cell: &WindowCell, at: Point) -> Option<(Rc<WindowCell>, HWND, usize)> {
+        let scale = cell.view.borrow().layout().scale();
+        let (hwnd, x, y) = window_under(
+            cell.hwnd.get()?,
+            dip_to_px(at.x, scale),
+            dip_to_px(at.y, scale),
+        );
+        let other = self
+            .windows()
+            .into_iter()
+            .find(|other| other.hwnd.get() == Some(hwnd))?;
+        let scale = other.view.borrow().layout().scale();
+        let point = point_px_to_dip(x, y, scale);
+        let index = other.view.borrow().tab_drop_index(point)?;
+        Some((other, hwnd, index))
+    }
+
+    /// Moves the tab `key` of `cell` to position `index` of the window `other`, which comes to
+    /// the front. A window whose last tab leaves is closed.
+    fn move_tab(
+        &self,
+        cell: &Rc<WindowCell>,
+        key: u64,
+        (other, hwnd): (&Rc<WindowCell>, HWND),
+        index: usize,
+    ) {
+        let Some(tab) = cell.view.borrow_mut().close_tab(key) else {
+            return;
+        };
+        other.view.borrow_mut().insert_moved_tab(tab, index);
+        if cell.view.borrow().tabs().is_empty() {
+            self.remove_window(cell.id);
+        } else {
+            self.sync_workspace(cell);
+        }
+        self.sync_workspace(other);
+        self.active_window.set(Some(other.id));
+        self.refresh(other);
+        bring_to_front(hwnd);
     }
 
     /// Moves every tab of the other windows into `cell` (Window → Merge all windows).
@@ -1082,11 +1344,9 @@ impl Controller {
             while let Some(tab) = close_first_tab(&other) {
                 cell.view.borrow_mut().add_moved_tab(tab);
             }
-            self.windows
-                .borrow_mut()
-                .retain(|window| window.id != other.id);
-            self.push(Request::CloseWindow(other.id));
+            self.remove_window(other.id);
         }
+        self.sync_workspace(cell);
     }
 
     /// A launch (forwarded by a later process or a Jump List item): files become tabs of the
@@ -1109,34 +1369,46 @@ impl Controller {
         };
         self.open_documents(&target, launch.files());
         for folder in launch.folders() {
-            let fresh = self.create_window(None, size, 1.0);
-            self.new_untitled(&fresh);
-            self.show_workspace(&fresh, folder);
-            self.active_window.set(Some(fresh.id));
-            self.refresh(&fresh);
+            self.open_workspace_window(folder, size, 1.0);
         }
         self.refresh(&target);
     }
 
+    /// Asks where to save `entry`. A plain-text or Mermaid file is offered its own name and
+    /// type; everything else becomes a Markdown file, an imported `report.docx` `report.md`.
     fn choose_save(&self, entry: &DocEntry) -> Option<PathBuf> {
-        let title = entry.title(&self.i18n);
+        let path = entry.path();
+        let mut filters = vec![
+            FileFilter {
+                name: self.i18n.text("window-filter-markdown"),
+                extensions: vec!["md".to_owned(), "markdown".to_owned()],
+            },
+            FileFilter {
+                name: self.i18n.text("window-filter-all"),
+                extensions: vec!["*".to_owned()],
+            },
+        ];
+        let (suggested_name, default_extension) = if entry.file_mode() == DocMode::Markdown {
+            let stem = path.as_deref().and_then(Path::file_stem).map_or_else(
+                || entry.title(&self.i18n),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+            (format!("{stem}.md"), Some("md".to_owned()))
+        } else {
+            // The first filter is the one the dialog starts with.
+            filters.reverse();
+            let extension = path
+                .as_deref()
+                .and_then(Path::extension)
+                .map(|extension| extension.to_string_lossy().into_owned());
+            (entry.title(&self.i18n), extension)
+        };
         let options = SaveFileOptions {
             title: self.i18n.text("window-save-as-title"),
-            filters: vec![
-                FileFilter {
-                    name: self.i18n.text("window-filter-markdown"),
-                    extensions: vec!["md".to_owned(), "markdown".to_owned()],
-                },
-                FileFilter {
-                    name: self.i18n.text("window-filter-all"),
-                    extensions: vec!["*".to_owned()],
-                },
-            ],
-            suggested_name: Some(format!("{title}.md")),
-            default_extension: Some("md".to_owned()),
-            initial_dir: entry
-                .path()
-                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            filters,
+            suggested_name: Some(suggested_name),
+            default_extension,
+            initial_dir: path.and_then(|path| path.parent().map(Path::to_path_buf)),
         };
         self.dialogs.borrow_mut().save_file(&options).ok().flatten()
     }
@@ -1309,7 +1581,7 @@ fn close_first_tab(cell: &WindowCell) -> Option<TabView> {
 }
 
 /// The tabs of `cell`, left to right, as their keys and documents.
-fn tab_entries(cell: &WindowCell) -> Vec<(u64, Rc<DocEntry>)> {
+pub(super) fn tab_entries(cell: &WindowCell) -> Vec<(u64, Rc<DocEntry>)> {
     cell.view
         .borrow()
         .tabs()
@@ -1349,8 +1621,8 @@ impl Controller {
     fn run_overlay_command(&self, cell: &Rc<WindowCell>, command: CommandId) -> bool {
         use ssw_ui::shell::quick_open::QuickOpenMode;
         match command {
-            CommandId::SearchFind => cell.view.borrow_mut().overlays_mut().open_find(false),
-            CommandId::SearchReplace => cell.view.borrow_mut().overlays_mut().open_find(true),
+            CommandId::SearchFind => cell.view.borrow_mut().open_find(false),
+            CommandId::SearchReplace => cell.view.borrow_mut().open_find(true),
             CommandId::SearchGoToLine => cell.view.borrow_mut().overlays_mut().open_goto(),
             CommandId::SearchFindNext => cell.view.borrow_mut().overlays_mut().find_next(),
             CommandId::SearchFindPrevious => cell.view.borrow_mut().overlays_mut().find_previous(),
@@ -1362,8 +1634,10 @@ impl Controller {
                     .borrow()
                     .active_tab()
                     .map(|tab| tab.editor.selected_text());
+                let shown = self.show_file_folder(cell);
                 let mut view = cell.view.borrow_mut();
-                if !view.layout().sidebar_visible() {
+                let layout = view.layout();
+                if !shown && (!layout.sidebar_visible() || layout.mode() == ShellMode::EditorOnly) {
                     view.toggle_sidebar();
                 }
                 view.overlays_mut().open_folder_search(seed.as_deref());
@@ -1393,11 +1667,13 @@ impl Controller {
                 .unwrap_or_default();
             (tab.and_then(|tab| tab.workspace.clone()), toc)
         };
-        let show_hidden = self.settings.borrow().sidebar.show_hidden_items;
-        let files = root
+        let files: Vec<String> = root
             .as_deref()
-            .map(|root| list_workspace_files(root, show_hidden))
-            .unwrap_or_default();
+            .map(|root| self.workspace_files(root))
+            .unwrap_or_default()
+            .iter()
+            .map(|file| file.as_str().to_owned())
+            .collect();
         let recent: Vec<usize> = root
             .as_deref()
             .map(|root| {
@@ -1405,20 +1681,18 @@ impl Controller {
                     .all()
                     .iter()
                     .filter_map(|entry| entry.path())
-                    .filter_map(|path| {
-                        let relative = path
-                            .strip_prefix(root)
-                            .ok()?
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        files.iter().position(|file| *file == relative)
-                    })
+                    .filter_map(|path| relative_to(root, &path))
+                    .filter_map(|path| files.iter().position(|file| file == path.as_str()))
                     .collect()
             })
             .unwrap_or_default();
         // The command mode lists every command, those that do not apply drawn disabled: the
-        // same enablement as the menus.
-        let state = self.menu_state(cell);
+        // same enablement as the menus. The chosen one runs when the palette has given the keyboard
+        // back to the document.
+        let state = MenuState {
+            text_box: false,
+            ..self.menu_state(cell)
+        };
         let mut view = cell.view.borrow_mut();
         let overlays = view.overlays_mut();
         overlays
@@ -1444,6 +1718,8 @@ impl Controller {
         let selected = selected_sidebar_entry(&view);
         MenuState {
             has_document: active.is_some(),
+            text_covered: view.history().is_open(),
+            text_box: view.text_box_has_keyboard(),
             save_back: active.is_some_and(|tab| tab.entry.can_save_back()),
             plain_file: active.is_some_and(|tab| tab.entry.file_mode() == DocMode::Plain),
             render_markdown: active.is_some_and(|tab| tab.entry.render_as_markdown()),
@@ -1481,8 +1757,13 @@ impl Controller {
                 self.run_command(cell.id, command);
             }
             OverlayAction::FolderSearch(request) => {
-                if let Some(root) = root {
-                    self.start_folder_search(cell, root, request);
+                match root {
+                    Some(root) => self.start_folder_search(cell, root, request),
+                    // No folder to search: nothing is found.
+                    None => cell.view.borrow_mut().overlays_mut().set_folder_results(
+                        Vec::new(),
+                        ssw_ui::shell::folder_search::FolderSearchSummary { truncated: false },
+                    ),
                 }
             }
             OverlayAction::FolderSearchCleared => {
@@ -1554,9 +1835,12 @@ impl Controller {
         root: &Path,
         hit: &ssw_ui::shell::folder_search::FolderSearchHit,
     ) {
-        self.open_path(cell, &root.join(&hit.path), false);
+        let path = root.join(&hit.path);
+        self.open_path(cell, &path, false);
         let mut view = cell.view.borrow_mut();
-        let Some(tab) = view.active_tab_mut() else {
+        // A file that did not open, or is still downloading, leaves another tab active: its
+        // caret stays where it is.
+        let Some(tab) = view.active_tab_mut().filter(|tab| shows_file(tab, &path)) else {
             return;
         };
         let selection = {
@@ -1590,7 +1874,7 @@ fn tab_view_state(tab: &TabView) -> ViewState {
 
 /// Whether `path` is a picture by its extension: browsing to one hands it to its default app
 /// without reading it.
-fn is_picture(path: &Path) -> bool {
+pub(super) fn is_picture(path: &Path) -> bool {
     use ssw_io::workspace::{FileClass, classify_extension};
     path.extension()
         .is_some_and(|ext| classify_extension(&ext.to_string_lossy()) == FileClass::Image)
@@ -1608,14 +1892,15 @@ fn link_opens_in_app(path: &Path) -> bool {
     super::import::is_import(path) || matches!(class, FileClass::Markdown | FileClass::Text)
 }
 
-/// The file a link target names: the target without its `#fragment` and `?query`.
-fn link_path(target: &str) -> &str {
-    target.split(['#', '?']).next().unwrap_or_default()
+/// The file a link target names: the target without its `#fragment` and `?query`,
+/// percent-decoded (`my%20notes.md`, the form a link update writes).
+pub(super) fn link_path(target: &str) -> String {
+    percent_decode(target.split(['#', '?']).next().unwrap_or_default())
 }
 
 /// Whether `target` starts with a URI scheme (RFC 3986: a letter, then letters, digits, `+`,
 /// `-` or `.`, then `:`), as `file:` or `javascript:` do. A single letter is a drive (`C:`).
-fn has_uri_scheme(target: &str) -> bool {
+pub(super) fn has_uri_scheme(target: &str) -> bool {
     let Some((scheme, _)) = target.split_once(':') else {
         return false;
     };
@@ -1627,15 +1912,21 @@ fn has_uri_scheme(target: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
 }
 
-/// Whether a link may hand the file `target` names to its default app: the file lies in the
-/// document's folder or below (no root, drive, UNC prefix or `..`), so a link cannot reach an
-/// arbitrary local or network file, and the shell does not consider its type dangerous. The
+/// Whether a link may hand the file `path` (see [`link_path`]) to its default app: the file lies
+/// in the document's folder or below (no root, drive, UNC prefix or `..`), so a link cannot reach
+/// an arbitrary local or network file, and the shell does not consider its type dangerous. The
 /// danger check reads the extension as Windows does, ignoring trailing dots and spaces.
-fn may_open_with_default_app(target: &str) -> bool {
-    Path::new(link_path(target))
+fn may_open_with_default_app(path: &str) -> bool {
+    Path::new(path)
         .components()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-        && !ssw_win::assoc::is_dangerous_link(target)
+        // A `#` or `?` of the decoded name is no fragment or query: it must not hide what follows.
+        && !ssw_win::assoc::is_dangerous_link(&path.replace(['#', '?'], "_"))
+}
+
+/// Whether `tab` shows the file at `path`.
+pub(super) fn shows_file(tab: &TabView, path: &Path) -> bool {
+    tab.entry.path().is_some_and(|open| same_file(&open, path))
 }
 
 /// Whether two paths name the same file (case-insensitive on Windows, canonical when possible).
@@ -1696,19 +1987,9 @@ impl AppActions for WindowActions<'_> {
         match command {
             CommandId::ViewToggleSidebar => {
                 // A single file's window shows the file's folder (spec §1).
-                let folder = {
-                    let view = self.cell.view.borrow();
-                    let hidden = !view.layout().sidebar_visible();
-                    let no_workspace = self.cell.tree.borrow().is_none();
-                    let file = view.active_tab().and_then(|tab| tab.entry.path());
-                    (hidden && no_workspace)
-                        .then_some(file)
-                        .flatten()
-                        .and_then(|path| path.parent().map(Path::to_path_buf))
-                };
-                match folder {
-                    Some(folder) => controller.show_workspace(&self.cell, &folder),
-                    None => self.cell.view.borrow_mut().toggle_sidebar(),
+                let hidden = !self.cell.view.borrow().layout().sidebar_visible();
+                if !(hidden && controller.show_file_folder(&self.cell)) {
+                    self.cell.view.borrow_mut().toggle_sidebar();
                 }
                 true
             }
@@ -1716,12 +1997,13 @@ impl AppActions for WindowActions<'_> {
                 self.cell.view.borrow_mut().toggle_inspector();
                 true
             }
+            // Both are settings: every window follows and the next start keeps them.
             CommandId::ViewToggleStatusBar => {
-                self.cell.view.borrow_mut().toggle_status_bar();
+                controller.toggle_appearance(|appearance| &mut appearance.show_status_bar);
                 true
             }
             CommandId::ViewToggleFormatPill => {
-                self.cell.view.borrow_mut().toggle_format_pill();
+                controller.toggle_appearance(|appearance| &mut appearance.show_format_pill);
                 true
             }
             CommandId::ViewFullScreen | CommandId::ViewZenMode => {
@@ -1769,7 +2051,13 @@ impl AppActions for WindowActions<'_> {
         let cell = Rc::clone(&self.cell);
         let active_key = cell.view.borrow().active_tab().map(|tab| tab.key);
         match command {
-            CommandId::FileNew | CommandId::TabNew => {
+            CommandId::FileNew => {
+                if !controller.new_workspace_file(&cell) {
+                    controller.new_untitled(&cell);
+                }
+                true
+            }
+            CommandId::TabNew => {
                 controller.new_untitled(&cell);
                 true
             }
@@ -1794,29 +2082,13 @@ impl AppActions for WindowActions<'_> {
                 }
                 true
             }
-            CommandId::TabClose => {
+            CommandId::TabClose
+            | CommandId::TabCloseOthers
+            | CommandId::TabCloseToRight
+            | CommandId::TabCopyPath
+            | CommandId::TabRevealInExplorer => {
                 if let Some(key) = active_key {
-                    controller.close_tab(&cell, key);
-                }
-                true
-            }
-            CommandId::TabCloseOthers | CommandId::TabCloseToRight => {
-                let Some(key) = active_key else {
-                    return true;
-                };
-                let action = if command == CommandId::TabCloseOthers {
-                    ssw_ui::shell::tabs::TabAction::CloseOthers
-                } else {
-                    ssw_ui::shell::tabs::TabAction::CloseToRight
-                };
-                let targets = cell
-                    .view
-                    .borrow()
-                    .titlebar()
-                    .tabs()
-                    .close_targets(action, key);
-                for target in targets {
-                    controller.close_tab(&cell, target);
+                    controller.run_tab_command(&cell, key, command);
                 }
                 true
             }
@@ -1824,6 +2096,7 @@ impl AppActions for WindowActions<'_> {
                 let reopened = controller.core.borrow().session.reopen_closed();
                 if let Some((entry, workspace)) = reopened {
                     cell.view.borrow_mut().add_tab(entry, workspace);
+                    controller.sync_workspace(&cell);
                 }
                 true
             }
@@ -1839,21 +2112,6 @@ impl AppActions for WindowActions<'_> {
                         (index + count - 1) % count
                     };
                     controller.activate_tab(&cell, keys[next]);
-                }
-                true
-            }
-            CommandId::TabCopyPath => {
-                if let Some(path) = self.active_document().and_then(|entry| entry.path()) {
-                    let content = ssw_ui::services::ClipboardContent::from_text(
-                        path.to_string_lossy().into_owned(),
-                    );
-                    let _ = controller.clipboard.borrow_mut().set(content);
-                }
-                true
-            }
-            CommandId::TabRevealInExplorer => {
-                if let Some(path) = self.active_document().and_then(|entry| entry.path()) {
-                    let _ = controller.shell.borrow_mut().reveal_in_explorer(&path);
                 }
                 true
             }

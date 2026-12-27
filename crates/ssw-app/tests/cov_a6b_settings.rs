@@ -5,7 +5,9 @@
 //! temporary profile with scripted dialogs and shell (no native window).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,14 +60,22 @@ struct Fixture {
 
 /// A headless controller over a temporary profile whose `settings.json` holds `json`.
 fn fixture(json: Option<&str>) -> Fixture {
+    fixture_with(|file| {
+        if let Some(json) = json {
+            std::fs::write(file, json).unwrap();
+        }
+    })
+}
+
+/// A headless controller over a temporary profile; `prepare` gets the path of its
+/// `settings.json` before startup reads it.
+fn fixture_with(prepare: impl FnOnce(&Path)) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let dir = root.join("roaming").join("SS Writer");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("settings.json");
-    if let Some(json) = json {
-        std::fs::write(&file, json).unwrap();
-    }
+    prepare(&file);
     let process = ProcessEnv {
         os: OsVersion {
             major: 10,
@@ -628,6 +638,48 @@ fn a_failed_write_is_reported_once_and_retried_after_thirty_seconds() {
     let log = fx.services.dialog_log();
     assert_eq!(log.len(), 2);
     assert_eq!(log[1].title, title);
+}
+
+#[test]
+fn settings_that_startup_could_not_read_are_kept_aside_before_the_first_write() {
+    let mine = r#"{"editor":{"font_size":23}}"#;
+    let mut lock = None;
+    let fx = fixture_with(|file| {
+        std::fs::write(file, mine).unwrap();
+        // Another program holds the file for longer than startup waits for it.
+        let held = OpenOptions::new().read(true).share_mode(0).open(file);
+        lock = Some(held.unwrap());
+    });
+    let backup = fx.file.with_extension("json.bak");
+    assert_eq!(font_size(&fx), Settings::default().editor.font_size);
+    let _cell = fx.controller.create_settings(setup());
+    let set_font_size = |size: &str| {
+        change(
+            &fx,
+            SettingsSection::Editor,
+            FieldId::FontSize,
+            AccessAction::SetValue(size.to_owned()),
+        );
+        fx.clock.advance(Duration::from_millis(401));
+        fx.controller.pump_settings();
+    };
+
+    // The file cannot be moved yet: nothing is written, and the user is told.
+    set_font_size("20");
+    assert_eq!(fx.services.dialog_log().len(), 1);
+    drop(lock);
+    assert_eq!(std::fs::read_to_string(&fx.file).unwrap(), mine);
+    assert!(!backup.exists());
+
+    fx.clock.advance(Duration::from_secs(31));
+    fx.controller.pump_settings();
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), mine);
+    assert_eq!(written(&fx).editor.font_size, 20.0);
+
+    // Only the file from before is kept, not every later version.
+    set_font_size("21");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), mine);
+    assert_eq!(written(&fx).editor.font_size, 21.0);
 }
 
 // ----- Debug ----------------------------------------------------------------------------------

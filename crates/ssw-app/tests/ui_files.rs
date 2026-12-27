@@ -10,11 +10,12 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use ssw_app::app::{AppCore, ShellHost, run};
 use ssw_app::args::{Args, Launch, LaunchItem};
-use ssw_app::documents::{DocMode, canonical_path, replace_text};
+use ssw_app::documents::{DocMode, ExternalState, canonical_path, replace_text};
 use ssw_app::startup::ProcessEnv;
 use ssw_app::ui::controller::{Controller, Request};
 use ssw_app::ui::files::{Move, absolute, link_updates, moves_for, relative_to};
@@ -26,6 +27,7 @@ use ssw_core::command::CommandId;
 use ssw_core::edit::Selection;
 use ssw_core::links::RelPath;
 use ssw_io::fs::{Attributes, FileSystem, RealFs};
+use ssw_io::index::IndexOptions;
 use ssw_io::session::RecentKind;
 use ssw_io::watch::{FsEvent, FsEventKind};
 use ssw_ui::editor::{EditorEvent, LinkTarget};
@@ -34,9 +36,13 @@ use ssw_ui::services::{
     Clock, Dialogs, FakeClock, MemoryClipboard, MessageBoxOptions, MessageBoxResult,
     OpenFileOptions, PickFolderOptions, SaveFileOptions, ServiceError,
 };
+use ssw_ui::shell::banners::{BannerAction, BannerKind, HostEvent};
 use ssw_ui::shell::popups::{WikilinkAccept, WikilinkEvent};
 use ssw_ui::shell::sidebar::{SidebarEvent, SidebarOptions, TreeSource};
+use ssw_ui::shell::tabs::TabsEvent;
+use ssw_ui::shell::titlebar::TitleEvent;
 use ssw_ui::widgets::SharedClipboard;
+use ssw_win::com::ComGuard;
 use ssw_win::gfx::Driver;
 use ssw_win::taskbar::Progress;
 use ssw_win::window::current_os_version;
@@ -119,6 +125,9 @@ struct Host<P, B> {
 
 impl<P: FnOnce(&mut AppCore, &Path), B: FnOnce(&Rig)> ShellHost for Host<P, B> {
     fn run(&mut self, mut core: AppCore, _args: &Args) -> i32 {
+        // As on the UI thread of the app. Without it a shell call that asks about a file type
+        // starts and ends COM by itself, which unloads code that still runs on another thread.
+        let _com = ComGuard::apartment_threaded().unwrap();
         (self.prepare.take().expect("prepared once"))(&mut core, &self.work);
         let hook: Hook = Rc::new(RefCell::new(None));
         let dialogs = Hooked {
@@ -427,6 +436,39 @@ impl Rig {
         );
     }
 
+    /// Switches "Sync file name with first heading"; the open files are seen as they are now.
+    fn sync_names(&self, on: bool) {
+        let mut settings = self.controller.settings().clone();
+        settings.general.sync_file_name_with_heading = on;
+        self.controller.install_settings(settings, false);
+        self.controller.sync_file_names();
+    }
+
+    fn put_caret(&self, offset: usize) {
+        self.window()
+            .view
+            .borrow_mut()
+            .active_editor_mut()
+            .unwrap()
+            .go_to(Selection::caret(offset));
+    }
+
+    /// Gives the active document `text`, puts the caret at its end, saves it and lets one turn
+    /// of the message loop pass.
+    fn save_text(&self, text: &str) {
+        self.set_text(text);
+        self.put_caret(text.len());
+        self.controller.run_command(self.id(), CommandId::FileSave);
+        self.controller.sync_file_names();
+    }
+
+    /// The name of the active document's file.
+    fn file_name(&self) -> String {
+        let path = self.path();
+        assert!(path.is_file(), "{} is gone", path.display());
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
     /// The progress the taskbar button was asked to show since the last call.
     fn progress(&self) -> Vec<Progress> {
         let mut shown = Vec::new();
@@ -436,6 +478,22 @@ impl Rig {
             }
         }
         shown
+    }
+
+    /// The files Quick Open lists for `query`.
+    fn quick_open(&self, query: &str) -> Vec<String> {
+        self.controller
+            .run_command(self.id(), CommandId::SearchQuickOpen);
+        let window = self.window();
+        let mut view = window.view.borrow_mut();
+        let quick = view.overlays_mut().quick_open_mut();
+        quick.set_input(query);
+        quick
+            .list()
+            .rows()
+            .iter()
+            .map(|row| row.label.clone())
+            .collect()
     }
 
     /// The rows the `[[` completion list shows for `query` right now.
@@ -527,21 +585,20 @@ fn texts<'a>(
 #[test]
 fn links_follow_a_rename_in_the_documents_that_point_at_it() {
     let files = rels(&["notes/a.md", "notes/b.md", "c.md"]);
-    let moves = [(
-        Move {
-            from: rel("notes/a.md"),
-            to: rel("notes/renamed.md"),
-        },
-        // The moved file itself is listed too (it links to itself): it is never changed.
-        rels(&["notes/b.md", "c.md", "notes/a.md"]),
-    )];
+    let moves = [Move {
+        from: rel("notes/a.md"),
+        to: rel("notes/renamed.md"),
+    }];
+    // The moved file itself is listed too, by both names (it links to itself): it is never
+    // changed.
+    let sources = rels(&["notes/b.md", "c.md", "notes/a.md", "Notes/Renamed.md"]);
     let table = [
         ("notes/b.md", "see [a](a.md) and [[a]]\n"),
         ("c.md", "[x](notes/a.md)\n"),
         ("notes/a.md", "[self](a.md)\n"),
     ];
     let reads = RefCell::new(Vec::new());
-    let updates = link_updates(&files, &moves, &mut texts(&table, &reads));
+    let updates = link_updates(&files, &moves, &sources, &mut texts(&table, &reads));
     let summary: Vec<(String, String, usize)> = updates
         .iter()
         .map(|update| {
@@ -570,25 +627,12 @@ fn links_follow_a_rename_in_the_documents_that_point_at_it() {
 #[test]
 fn a_document_linking_to_several_moved_files_is_read_once_and_gets_every_link_changed() {
     let files = rels(&["notes/a.md", "notes/b.md", "c.md"]);
-    let moves = [
-        (
-            Move {
-                from: rel("notes/a.md"),
-                to: rel("x/a.md"),
-            },
-            rels(&["c.md"]),
-        ),
-        (
-            Move {
-                from: rel("notes/b.md"),
-                to: rel("x/b.md"),
-            },
-            rels(&["c.md"]),
-        ),
-    ];
+    let moves = moves_for(&files, &rel("notes"), &rel("x"), true);
+    // The index names the document once for each file it links to.
+    let sources = rels(&["c.md", "C.md"]);
     let table = [("c.md", "[a](notes/a.md) [b](notes/b.md)\n")];
     let reads = RefCell::new(Vec::new());
-    let updates = link_updates(&files, &moves, &mut texts(&table, &reads));
+    let updates = link_updates(&files, &moves, &sources, &mut texts(&table, &reads));
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].text, "[a](x/a.md) [b](x/b.md)\n");
     assert_eq!(updates[0].links, 2);
@@ -598,56 +642,57 @@ fn a_document_linking_to_several_moved_files_is_read_once_and_gets_every_link_ch
 #[test]
 fn an_unreadable_document_is_asked_for_once_and_stays_as_it_is() {
     let files = rels(&["notes/a.md", "notes/b.md", "c.md", "d.md"]);
-    let moves = [
-        (
-            Move {
-                from: rel("notes/a.md"),
-                to: rel("x/a.md"),
-            },
-            rels(&["c.md", "d.md"]),
-        ),
-        (
-            Move {
-                from: rel("notes/b.md"),
-                to: rel("x/b.md"),
-            },
-            rels(&["c.md"]),
-        ),
-    ];
+    let moves = moves_for(&files, &rel("notes"), &rel("x"), true);
+    let sources = rels(&["c.md", "d.md", "c.md"]);
     // `c.md` cannot be read; `d.md` has no link to the file the index said it has.
     let table = [("d.md", "nothing to see\n")];
     let reads = RefCell::new(Vec::new());
-    let updates = link_updates(&files, &moves, &mut texts(&table, &reads));
+    let updates = link_updates(&files, &moves, &sources, &mut texts(&table, &reads));
     assert!(updates.is_empty());
     assert_eq!(*reads.borrow(), ["c.md", "d.md"]);
 }
 
 #[test]
-fn moves_apply_one_after_the_other() {
-    // `a.md` becomes `b.md` and then `c.md`: the link follows both steps.
-    let files = rels(&["a.md", "s.md"]);
-    let moves = [
-        (
-            Move {
-                from: rel("a.md"),
-                to: rel("b.md"),
-            },
-            rels(&["s.md"]),
-        ),
-        (
-            Move {
-                from: rel("b.md"),
-                to: rel("c.md"),
-            },
-            rels(&["s.md"]),
-        ),
-    ];
-    let table = [("s.md", "[[a]]\n")];
+fn the_moves_of_one_rename_happen_at_once() {
+    // `a.md` and `b.md` swap their names: no link follows the other file's move as well.
+    let files = rels(&["a.md", "b.md", "s.md"]);
+    let moves = [("a.md", "b.md"), ("b.md", "a.md")].map(|(from, to)| Move {
+        from: rel(from),
+        to: rel(to),
+    });
+    let sources = rels(&["s.md"]);
+    let table = [("s.md", "[[a]] [b](b.md)\n")];
     let reads = RefCell::new(Vec::new());
-    let updates = link_updates(&files, &moves, &mut texts(&table, &reads));
+    let updates = link_updates(&files, &moves, &sources, &mut texts(&table, &reads));
     assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].text, "[[c]]\n");
+    assert_eq!(updates[0].text, "[[b]] [b](a.md)\n");
     assert_eq!(updates[0].links, 2);
+}
+
+#[test]
+fn renaming_a_large_folder_looks_at_each_document_once() {
+    const FILES: usize = 5_000;
+    let mut files: Vec<RelPath> = (0..FILES).map(|n| rel(&format!("notes/n{n}.md"))).collect();
+    files.push(rel("index.md"));
+    let moves = moves_for(&files, &rel("notes"), &rel("archive"), true);
+    let line = |folder: &str| {
+        (0..FILES).fold(String::new(), |mut text, n| {
+            text.push_str(&format!("[x]({folder}/n{n}.md) [[{folder}/n{n}]]\n\n"));
+            text
+        })
+    };
+    let before = line("notes");
+    // The index names the document once for every file it links to.
+    let sources = vec![rel("index.md"); FILES];
+    let mut reads = 0;
+    let updates = link_updates(&files, &moves, &sources, &mut |_| {
+        reads += 1;
+        Some(before.clone())
+    });
+    assert_eq!(reads, 1);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].links, 2 * FILES);
+    assert!(updates[0].text == line("archive"), "every link follows");
 }
 
 // ----- renames ---------------------------------------------------------------------------------
@@ -844,32 +889,337 @@ fn an_unreadable_index_still_updates_the_open_documents_and_never_blocks_a_renam
 }
 
 #[test]
-fn a_plan_exists_only_for_entries_of_the_shown_workspace() {
+fn a_plan_exists_only_for_entries_of_the_workspace() {
     let files = vec![text_file("a.md", "[b](b.md)\n"), text_file("b.md", "# B\n")];
     with_rig(files, "a.md", nothing, |rig| {
-        let window = rig.window();
+        let plan_for =
+            |root: Option<&Path>, path: &Path| rig.controller.plan_link_updates(root, path);
         let outside = rig.work.parent().unwrap().join("x.md");
-        // No workspace is shown yet.
-        assert!(
-            rig.controller
-                .plan_link_updates(&window, &rig.work.join("b.md"))
-                .is_none()
-        );
+        let inside = rig.work.join("b.md");
+        assert!(plan_for(None, &inside).is_none());
         rig.show();
         rig.index_ready(2);
-        assert!(
-            rig.controller
-                .plan_link_updates(&window, &outside)
-                .is_none()
-        );
+        assert!(plan_for(Some(&rig.work), &outside).is_none());
         // Nothing is asked without a plan, nor when the new place is outside the workspace.
         rig.controller.offer_link_updates(None, &outside);
-        let plan = rig
-            .controller
-            .plan_link_updates(&window, &rig.work.join("b.md"));
+        let plan = plan_for(Some(&rig.work), &inside);
         assert!(plan.is_some());
         rig.controller.offer_link_updates(plan, &outside);
         assert!(rig.messages().is_empty());
+    });
+}
+
+// ----- "Sync file name with first heading" -------------------------------------------------------
+
+#[test]
+fn an_edited_first_heading_renames_the_file_and_updates_the_links_to_it() {
+    let files = vec![
+        text_file("a.md", "intro\n\n# One\n\n## Sub\n"),
+        text_file("b.md", "[[a]] [x](a.md)\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        rig.sync_names(true);
+        rig.answer(MessageBoxResult::Yes);
+        rig.save_text("intro\n\n# *Two* `x`\n\n## Sub\n");
+        assert_eq!(rig.file_name(), "Two x.md");
+        assert!(!rig.work.join("a.md").exists());
+        assert!(rig.has_row("Two x"));
+        assert!(!rig.active().is_dirty());
+        assert_eq!(
+            rig.messages(),
+            ["The links in 1 other file point to Two x.md. Update them to its new location?"]
+        );
+        // A blank ends a link destination, so it is written as %20; a wikilink takes it as it is.
+        assert_eq!(read(&rig.work.join("b.md")), "[[Two x]] [x](Two%20x.md)\n");
+        rig.controller.sync_file_names();
+
+        // The heading below it, the text and a removed or empty heading name nothing.
+        for text in [
+            "intro\n\n# *Two* `x`\n\n## Other\n",
+            "only text\n",
+            "#\n\ntext\n",
+        ] {
+            rig.save_text(text);
+            assert_eq!(rig.file_name(), "Two x.md");
+        }
+    });
+}
+
+#[test]
+fn a_bundle_keeps_its_name_when_its_heading_changes() {
+    let pack = ssw_convert::textbundle::write_pack("# Title\n", &[]).unwrap();
+    let files = vec![byte_file("note.textpack", &pack)];
+    with_rig(files, "note.textpack", nothing, |rig| {
+        rig.sync_names(true);
+        rig.save_text("# Other\n");
+        assert!(!rig.active().is_dirty(), "the edit was saved");
+        assert_eq!(rig.file_name(), "note.textpack");
+    });
+}
+
+#[test]
+fn the_name_of_a_file_only_follows_edits_of_its_heading() {
+    let files = vec![text_file("a.md", "# Title\n\nx\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        // Off, an edited heading names nothing; the setting starts from the headings there are.
+        rig.sync_names(false);
+        rig.save_text("# Edited\n\nx\n");
+        rig.sync_names(true);
+        rig.save_text("# Edited\n\nmore\n");
+        assert_eq!(rig.file_name(), "a.md");
+
+        // Another program wrote another heading.
+        std::fs::write(rig.path(), "# Theirs\n\nlonger than before\n").unwrap();
+        rig.controller.check_external_changes(rig.id());
+        assert_eq!(rig.text(), "# Theirs\n\nlonger than before\n");
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md");
+        rig.save_text("# Theirs\n\nx\n");
+        assert_eq!(rig.file_name(), "a.md");
+
+        // The user gives up the own heading for the one on the disk.
+        rig.set_text("# Mine\n\nx\n");
+        std::fs::write(rig.path(), "# On the disk\n\nlonger than before\n").unwrap();
+        rig.controller.check_external_changes(rig.id());
+        rig.controller.handle_action(
+            rig.id(),
+            ShellAction::Banner(HostEvent::Action {
+                kind: BannerKind::Conflict,
+                action: BannerAction::LoadTheirs,
+            }),
+        );
+        assert_eq!(rig.text(), "# On the disk\n\nlonger than before\n");
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md");
+
+        // The user picks a name in Save as, for a new heading and for an untitled buffer.
+        let save_as = |name: &str| {
+            let target = Answer::Paths(vec![rig.work.join(name)]);
+            rig.services.answer(DialogKind::SaveFile, target);
+            rig.controller.run_command(rig.id(), CommandId::FileSaveAs);
+            rig.controller.sync_file_names();
+            assert_eq!(rig.file_name(), name);
+        };
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(8);
+        save_as("picked.md");
+        rig.controller.new_untitled(&rig.window());
+        rig.controller.sync_file_names();
+        rig.set_text("# Fresh\n\nx\n");
+        rig.put_caret(10);
+        save_as("chosen.md");
+
+        // From then on the heading names the file again; a plain-text file is never renamed.
+        rig.save_text("# Later\n\nx\n");
+        assert_eq!(rig.file_name(), "Later.md");
+        std::fs::write(rig.work.join("log.txt"), "# One\n").unwrap();
+        rig.controller
+            .open_file(&rig.window(), &rig.work.join("log.txt"))
+            .unwrap();
+        rig.controller.sync_file_names();
+        rig.save_text("# Two\n\nx\n");
+        assert_eq!(rig.file_name(), "log.txt");
+        let dialogs = rig.services.dialog_log();
+        assert!(
+            dialogs
+                .iter()
+                .all(|shown| shown.kind == DialogKind::SaveFile)
+        );
+    });
+}
+
+#[test]
+fn a_heading_names_the_file_once_it_is_saved_and_the_caret_has_left_it() {
+    let files = vec![text_file("a.md", "# Old\n\nx\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.sync_names(true);
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(8);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md", "not saved yet");
+        rig.put_caret(5);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md", "still in the heading");
+        rig.put_caret(6);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "New.md");
+
+        // Closing the tab is leaving the heading too.
+        rig.controller.sync_file_names();
+        rig.set_text("# Last\n\nx\n");
+        rig.put_caret(6);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        let close_tab = || {
+            let key = rig.window().view.borrow().active_tab().unwrap().key;
+            rig.controller.close_tab(&rig.window(), key);
+        };
+        close_tab();
+        let last = rig.work.join("Last.md");
+        assert_eq!(read(&last), "# Last\n\nx\n");
+        assert!(!rig.work.join("New.md").exists());
+
+        // What was known of a file is forgotten with its tab. The document outlives the tab here,
+        // so that its next tab shows the same one: the heading it got in between is no edit.
+        let docs = rig.controller.docs();
+        rig.controller.open_file(&rig.window(), &last).unwrap();
+        rig.controller.sync_file_names();
+        let kept = docs.open(&last).unwrap();
+        close_tab();
+        rig.controller.sync_file_names();
+        replace_text(&mut kept.document().borrow_mut(), "# Other\n\nx\n");
+        docs.save(&kept).unwrap();
+        rig.controller.open_file(&rig.window(), &last).unwrap();
+        assert!(Rc::ptr_eq(&rig.active(), &kept));
+        rig.put_caret(10);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "Last.md");
+    });
+}
+
+#[test]
+fn a_heading_that_is_no_free_and_valid_name_leaves_the_file_alone() {
+    let files = vec![
+        text_file("a.md", "# A\n\nx\n"),
+        text_file("b.md", "other\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.sync_names(true);
+        for heading in ["Why?", "a/b", "CON", "B"] {
+            rig.save_text(&format!("# {heading}\n\nx\n"));
+            assert_eq!(rig.file_name(), "a.md", "{heading}");
+        }
+        assert_eq!(read(&rig.work.join("b.md")), "other\n");
+
+        // The next save finds the name free, without another edit.
+        std::fs::remove_file(rig.work.join("b.md")).unwrap();
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md", "not saved again yet");
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "B.md");
+        // A new spelling of the own name is no other file.
+        rig.controller.sync_file_names();
+        rig.save_text("# b\n\nx\n");
+        assert_eq!(rig.file_name(), "b.md");
+        let names: Vec<_> = std::fs::read_dir(&rig.work)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["b.md"]);
+
+        // Another program has the file open: the rename is not reported, only logged.
+        rig.controller.sync_file_names();
+        rig.set_text("# Held\n\nx\n");
+        rig.put_caret(8);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        // Shared for reading and writing, not for a rename.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(rig.path())
+            .unwrap();
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "b.md");
+        drop(held);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "Held.md");
+        assert!(rig.messages().is_empty(), "nothing was asked or reported");
+    });
+}
+
+#[test]
+fn the_links_to_a_file_named_after_its_heading_follow_while_another_workspace_is_shown() {
+    let files = vec![
+        text_file("a.md", "# A\n\nx\n"),
+        text_file("b.md", "[x](a.md)\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        rig.sync_names(true);
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(5);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "a.md", "still in the heading");
+
+        // The user leaves the heading for a tab with a workspace of its own.
+        let other = rig.work.with_file_name("other");
+        std::fs::create_dir(&other).unwrap();
+        rig.controller.new_untitled(&rig.window());
+        rig.controller.show_workspace(&rig.window(), &other);
+        rig.answer(MessageBoxResult::Yes);
+        rig.controller.sync_file_names();
+        assert!(rig.work.join("New.md").is_file());
+        assert_eq!(read(&rig.work.join("b.md")), "[x](New.md)\n");
+        assert_eq!(rig.messages().len(), 1);
+    });
+}
+
+#[test]
+fn links_that_follow_a_file_named_while_the_window_closes_are_saved_too() {
+    let files = vec![
+        text_file("a.md", "# A\n\nx\n"),
+        text_file("b.md", "[x](a.md)\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        rig.controller
+            .open_file(&rig.window(), &rig.work.join("b.md"))
+            .unwrap();
+        let first = rig.window().view.borrow().tabs()[0].key;
+        rig.window().view.borrow_mut().activate_tab(first);
+        rig.sync_names(true);
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(5);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+
+        // Update the links, then save the open document that has them.
+        rig.answer(MessageBoxResult::Yes);
+        rig.answer(MessageBoxResult::Save);
+        assert!(rig.controller.request_close_window(rig.id()));
+        assert_eq!(read(&rig.work.join("New.md")), "# New\n\nx\n");
+        assert_eq!(read(&rig.work.join("b.md")), "[x](New.md)\n");
+        assert_eq!(rig.messages().len(), 2);
+    });
+}
+
+#[test]
+fn a_document_in_two_windows_whose_links_follow_while_they_close_is_asked_about_once() {
+    let files = vec![
+        text_file("a.md", "# A\n\nx\n"),
+        text_file("b.md", "[x](a.md)\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        let linking = rig.work.join("b.md");
+        rig.controller
+            .run_command(rig.id(), CommandId::FileNewWindow);
+        let windows = rig.controller.windows();
+        for window in &windows {
+            rig.controller.open_file(window, &linking).unwrap();
+        }
+        let first = windows[0].view.borrow().tabs()[0].key;
+        windows[0].view.borrow_mut().activate_tab(first);
+        rig.sync_names(true);
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(5);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+
+        // Update the links, then let the open document that has them go unsaved.
+        rig.answer(MessageBoxResult::Yes);
+        rig.answer(MessageBoxResult::DontSave);
+        let both = [windows[0].id, windows[1].id];
+        assert!(rig.controller.request_close_windows(&both));
+        assert!(rig.work.join("New.md").is_file());
+        assert_eq!(read(&linking), "[x](a.md)\n");
+        assert_eq!(rig.messages().len(), 2);
     });
 }
 
@@ -937,6 +1287,90 @@ fn dropping_entries_moves_or_copies_them_and_reports_what_cannot_be_done() {
         rig.answer(MessageBoxResult::Ok);
         rig.drop_entry(c, folder, false);
         assert_eq!(rig.messages()[3], "The file could not be read or written.");
+    });
+}
+
+/// Opens `path` with one unsaved edit, then another program deletes the file.
+fn open_edited_and_deleted(rig: &Rig, path: &Path) {
+    open_in_sidebar(rig, path);
+    rig.set_text("only here\n");
+    std::fs::remove_file(path).unwrap();
+    rig.controller.check_external_changes(rig.id());
+    assert_eq!(rig.active().external(), ExternalState::Deleted);
+}
+
+#[test]
+fn no_file_or_folder_takes_the_path_of_another_open_document() {
+    let files = vec![
+        text_file("a.md", "# A\n"),
+        text_file("b.md", "# B\n"),
+        text_file("folder/a.md", "other\n"),
+        text_file("old/x.md", "# X\n"),
+        text_file("new/x.md", "other\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        let [a, b] = ["a.md", "b.md"].map(|name| rig.work.join(name));
+        let [folder, old, new] = ["folder", "old", "new"].map(|name| rig.work.join(name));
+        for deleted in [&b, &folder.join("a.md"), &new.join("x.md")] {
+            open_edited_and_deleted(rig, deleted);
+        }
+        std::fs::remove_dir(&new).unwrap();
+        for _ in 0..3 {
+            rig.answer(MessageBoxResult::Ok);
+        }
+        rig.rename(&a, "b.md");
+        rig.drop_entry(rig.key(&a), rig.key(&folder), false);
+        rig.rename(&old, "new");
+        let held = |name: &str| {
+            format!(
+                "{name} is still open in another tab. Close that tab or save it under another \
+                 name first."
+            )
+        };
+        assert_eq!(rig.messages(), [held("b.md"), held("a.md"), held("x.md")]);
+
+        // Nothing moved, and autosave writes none of the deleted files.
+        let mut settings = rig.controller.settings().clone();
+        settings.general.autosave = true;
+        rig.controller.install_settings(settings, false);
+        rig.controller.check_external_changes(rig.id());
+        let written = rig.controller.core().borrow().autosave.flush_all();
+        assert!(written.is_empty());
+        assert_eq!(read(&a), "# A\n");
+        assert_eq!(read(&old.join("x.md")), "# X\n");
+        assert!(!b.exists() && !new.exists() && !folder.join("a.md").exists());
+
+        // The heading of a file does not name it after such a document either.
+        open_in_sidebar(rig, &a);
+        rig.sync_names(true);
+        rig.save_text("# b\n");
+        assert_eq!(rig.file_name(), "a.md");
+        assert_eq!(rig.messages().len(), 3);
+
+        // The name is free once the document has another file.
+        let b_document = rig.controller.docs().find(&b).unwrap();
+        rig.controller
+            .docs()
+            .save_as(&b_document, &rig.work.join("c.md"))
+            .unwrap();
+        rig.rename(&a, "b.md");
+        assert_eq!(read(&b), "# b\n");
+        assert_eq!(rig.path(), b);
+        assert_eq!(read(&rig.work.join("c.md")), "only here\n");
+    });
+}
+
+#[test]
+fn a_document_follows_its_folder_after_another_program_changed_the_case_of_its_name() {
+    let files = vec![text_file("Folder/a.md", "# A\n")];
+    with_rig(files, "Folder/a.md", nothing, |rig| {
+        std::fs::rename(rig.work.join("Folder"), rig.work.join("folder")).unwrap();
+        rig.show();
+        rig.rename(&rig.work.join("folder"), "moved");
+        assert_eq!(rig.path(), rig.work.join("moved").join("a.md"));
+        assert_eq!(rig.active().external(), ExternalState::InSync);
+        assert_eq!(rig.file_name(), "a.md");
     });
 }
 
@@ -1561,6 +1995,270 @@ fn a_placeholder_that_cannot_be_read_is_reported_and_a_closed_window_reads_nothi
 }
 
 #[test]
+fn a_placeholder_opens_again_after_the_window_that_was_reading_it_is_gone() {
+    let files = vec![
+        text_file("a.md", "# A\n"),
+        text_file("cloud.md", "# Cloud\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        let cloud = rig.work.join("cloud.md");
+        make_placeholder(&cloud);
+        let is_open = || {
+            let documents = rig.controller.docs().all();
+            documents.iter().any(|entry| {
+                let path = entry.path();
+                path.is_some_and(|path| path.ends_with("cloud.md"))
+            })
+        };
+        let read_in_new_window = || {
+            let other = rig
+                .controller
+                .create_window(None, Size::new(800.0, 600.0), 1.0);
+            rig.controller.new_untitled(&other);
+            rig.controller.open_file(&other, &cloud).unwrap();
+            other.id
+        };
+
+        // The window closes, or its tabs move to another one, before the file is there.
+        rig.controller.close_window(read_in_new_window());
+        rig.settle();
+        assert!(!is_open(), "no window is left to show the file");
+        read_in_new_window();
+        rig.controller
+            .run_command(rig.id(), CommandId::WindowMergeAll);
+        rig.settle();
+        assert!(!is_open(), "the merged window shows nothing any more");
+
+        rig.controller.open_file(&rig.window(), &cloud).unwrap();
+        rig.wait_for("the file", is_open);
+        assert_eq!(rig.path(), canonical_path(&cloud));
+    });
+}
+
+#[test]
+fn a_wikilink_to_a_note_that_does_not_open_leaves_the_caret_of_the_open_document() {
+    let files = vec![
+        text_file("note.md", "# Note\n\n## Part\nbody\n"),
+        text_file("target.md", "# T\n\n## Part\n"),
+    ];
+    with_rig(files, "note.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        // The index still lists the note when the link is clicked.
+        let target = rig.work.join("target.md");
+        std::fs::remove_file(&target).unwrap();
+        rig.answer(MessageBoxResult::Ok);
+        rig.wiki("target", Some("Part"));
+        let gone = failed_box(&[target.as_path()], "The file no longer exists.");
+        assert_eq!(rig.messages(), [gone]);
+        assert_eq!(rig.path(), rig.work.join("note.md"));
+        assert_eq!(rig.caret(), 0);
+    });
+}
+
+#[test]
+fn quick_open_lists_the_index_once_it_is_complete() {
+    let files = vec![text_file("a.md", "# A\n"), text_file("b.md", "# B\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        assert_eq!(rig.quick_open("b"), ["b.md"]);
+        // A file nobody told the index about: the folder is not walked for it.
+        std::fs::write(rig.work.join("late.md"), "late\n").unwrap();
+        assert!(rig.quick_open("late").is_empty());
+        rig.index_ready(3);
+        assert_eq!(rig.quick_open("late"), ["late.md"]);
+    });
+}
+
+#[test]
+fn the_first_index_run_goes_on_when_the_window_that_started_it_closes() {
+    let files = vec![text_file("a.md", "# A\n"), text_file("b.md", "# B\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        let second = rig
+            .controller
+            .create_window(None, Size::new(800.0, 600.0), 1.0);
+        rig.controller.new_untitled(&second);
+        rig.controller.show_workspace(&second, &rig.work);
+        // This turn starts the run; its result is delivered by a later one.
+        rig.controller.pump_files();
+        rig.controller.close_window(rig.id());
+        assert_eq!(rig.id(), second.id);
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 2);
+        std::fs::write(rig.work.join("late.md"), "late\n").unwrap();
+        assert!(
+            rig.quick_open("late").is_empty(),
+            "the other window uses the index"
+        );
+    });
+}
+
+#[test]
+fn a_tab_whose_workspace_is_gone_does_not_show_the_one_of_another_tab() {
+    with_rig(vec![text_file("a.md", "# A\n")], "a.md", nothing, |rig| {
+        let window = rig.window();
+        let activate = |index: usize| {
+            let key = window.view.borrow().tabs()[index].key;
+            let event = TitleEvent::Tabs(TabsEvent::Activated(key));
+            rig.controller
+                .handle_action(window.id, ShellAction::Title(event));
+        };
+        rig.show();
+        let other = rig.work.with_file_name("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("theirs.md"), "x\n").unwrap();
+        rig.controller.new_untitled(&window);
+        rig.controller.show_workspace(&window, &other);
+        assert!(rig.has_row("theirs"));
+        activate(0);
+        assert!(rig.has_row("a"));
+
+        let away = rig.work.with_file_name("away");
+        std::fs::rename(&other, &away).unwrap();
+        activate(1);
+        assert!(window.view.borrow().sidebar().is_none());
+        assert!(window.tree.borrow().is_none());
+        // It is not forgotten: the folder can come back, on a drive for example.
+        activate(0);
+        assert!(rig.has_row("a"));
+        std::fs::rename(&away, &other).unwrap();
+        activate(1);
+        assert!(rig.has_row("theirs"));
+        assert!(rig.messages().is_empty());
+    });
+}
+
+#[test]
+fn a_folder_that_is_shown_again_is_indexed_again() {
+    let files = vec![text_file("a.md", "# A\n"), text_file("b.md", "# B\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        // Another folder takes its place: what happens in the first one is not seen.
+        let other = rig.work.with_file_name("other");
+        std::fs::create_dir(&other).unwrap();
+        rig.controller.show_workspace(&rig.window(), &other);
+        rig.settle();
+        std::fs::write(rig.work.join("late.md"), "late\n").unwrap();
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 2);
+
+        rig.show();
+        rig.index_ready(3);
+    });
+}
+
+#[test]
+fn the_index_of_a_workspace_that_stays_open_is_kept_when_another_one_is_indexed() {
+    let files = vec![text_file("a.md", "# A\n"), text_file("b.md", "# B\n")];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        // As if the only index run of this workspace were long ago.
+        rig.controller
+            .docs()
+            .env()
+            .store
+            .borrow_mut()
+            .index_workspace(
+                &rig.work,
+                &IndexOptions::default(),
+                &|_: &Path| false,
+                &AtomicBool::new(false),
+                0,
+            )
+            .unwrap();
+        let other = rig.work.with_file_name("other");
+        std::fs::create_dir(&other).unwrap();
+        let second = rig
+            .controller
+            .create_window(None, Size::new(800.0, 600.0), 1.0);
+        rig.controller.new_untitled(&second);
+        rig.controller.show_workspace(&second, &other);
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 2);
+    });
+}
+
+#[test]
+fn the_index_covers_what_the_settings_say_and_follows_a_change() {
+    let files = vec![
+        text_file("a.md", "# A\n"),
+        text_file("b.md", "# B\n"),
+        text_file(".hidden.md", "# Hidden\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        let change = |max_files: u32, show_hidden: bool| {
+            let mut settings = rig.controller.settings().clone();
+            settings.advanced.index_max_files = max_files;
+            settings.sidebar.show_hidden_items = show_hidden;
+            rig.controller.install_settings(settings, false);
+        };
+        change(1, false);
+        rig.show();
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 1);
+        change(100, false);
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 2);
+        change(100, true);
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 3);
+    });
+}
+
+#[test]
+fn a_changed_setting_waits_for_the_running_index_and_the_folder_answers_until_then() {
+    let files = vec![
+        text_file("a.md", "# A\n"),
+        text_file(".one.md", "# One\n"),
+        text_file(".two.md", "# Two\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        let show_hidden = |on: bool| {
+            let mut settings = rig.controller.settings().clone();
+            settings.sidebar.show_hidden_items = on;
+            rig.controller.install_settings(settings, false);
+        };
+        let running = || rig.controller.core().borrow().workers.pending();
+        rig.settle();
+        show_hidden(false);
+        rig.show();
+        rig.controller.pump_files();
+        assert_eq!(running(), 1);
+        // Two jobs would write to one index, and the older one could be the last.
+        show_hidden(true);
+        rig.controller.pump_files();
+        rig.controller.refresh_all();
+        assert_eq!(running(), 1);
+
+        // That run ends, but it walked the folder with the old setting.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while running() > 0 {
+            rig.controller.core().borrow_mut().pump();
+            assert!(Instant::now() < deadline, "the index did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rig.indexed(), ["a.md"]);
+        rig.wiki(".one.md", None);
+        assert_eq!(rig.path(), rig.work.join(".one.md"));
+        rig.settle();
+        assert_eq!(rig.indexed().len(), 3);
+
+        // An index that was complete is out of date as well.
+        show_hidden(false);
+        rig.settle();
+        assert_eq!(rig.indexed(), ["a.md"]);
+        show_hidden(true);
+        rig.wiki(".two.md", None);
+        assert_eq!(rig.indexed(), ["a.md"]);
+        assert_eq!(rig.path(), rig.work.join(".two.md"));
+    });
+}
+
+#[test]
 fn a_wikilink_resolves_through_the_index_once_the_workspace_is_indexed() {
     let files = vec![
         text_file("note.md", "# Note\n"),
@@ -1704,9 +2402,6 @@ impl FileSystem for PanickingRead {
     }
     fn is_writable(&self, path: &Path) -> Result<bool, ssw_io::fs::FsError> {
         RealFs.is_writable(path)
-    }
-    fn recycle(&self, paths: &[PathBuf]) -> Result<(), ssw_io::fs::FsError> {
-        RealFs.recycle(paths)
     }
 }
 

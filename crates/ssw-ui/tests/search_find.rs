@@ -13,9 +13,10 @@ use ssw_core::edit::{Edit, Selection, Transaction};
 use ssw_core::text::TextRange;
 use ssw_ui::access::{AccessAction, Role, ToggleState};
 use ssw_ui::canvas::DrawOp;
-use ssw_ui::geometry::{Point, Rect, Size};
+use ssw_ui::geometry::{Color, Point, Rect, Size};
 use ssw_ui::input::{Event, FocusEvent, KeyEvent, Modifiers, PointerEventKind, vk};
 use ssw_ui::shell::find::{CHIP_SIZE, FindBar, FindEvent, SharedDocument, ToggleChip};
+use ssw_ui::theme::{SystemColors, Theme};
 use ssw_ui::widget::{Invalidation, Widget};
 use ssw_ui::widgets::Control;
 use ssw_ui::widgets::anim::Motion;
@@ -295,20 +296,147 @@ fn tab_and_shift_tab_move_between_the_find_and_the_replace_box() {
 }
 
 #[test]
-fn tab_is_left_alone_without_a_replace_row_with_a_modifier_or_on_another_control() {
-    let (mut host, mut bar, _doc) = setup("text");
-    assert!(!host.key(&mut bar, vk::TAB).handled, "no replace row");
+fn tab_reaches_every_control_of_the_bar_and_stays_in_it() {
     let doc: SharedDocument = Rc::new(RefCell::new(Document::new("text")));
     let (mut host, mut bar) = open_bar(&doc, true);
-    let find_id = bar.find_box().id();
+    let focused_name = |host: &Host, bar: &FindBar| {
+        let id = host.focus.focused().expect("focus");
+        host.tree(bar).node(id).expect("node").name.clone()
+    };
+    let order = [
+        "Replace with",
+        "Match case",
+        "Whole word",
+        "Regular expression",
+        "Previous match",
+        "Next match",
+        "Replace",
+        "Replace all",
+        "Close",
+        "Toggle replace",
+        "Find",
+    ];
+    for name in order {
+        assert!(host.key(&mut bar, vk::TAB).handled);
+        assert_eq!(focused_name(&host, &bar), name);
+    }
+    for name in order.iter().rev().skip(1) {
+        assert!(host.key_with(&mut bar, vk::TAB, Modifiers::SHIFT).handled);
+        assert_eq!(focused_name(&host, &bar), *name);
+    }
+    // Without the replace row its controls are skipped.
+    let (mut host, mut bar, _doc) = setup("text");
+    host.key(&mut bar, vk::TAB);
+    assert_eq!(focused_name(&host, &bar), "Match case");
+    // Tab with another modifier, or while the editor has the keyboard, is not the bar's.
     assert!(!host.key_with(&mut bar, vk::TAB, Modifiers::CTRL).handled);
-    assert!(host.focus.is_focused(find_id));
-    click_named(&mut host, &mut bar, "Match case");
-    assert!(!host.focus.is_focused(find_id));
-    assert!(
-        !host.key(&mut bar, vk::TAB).handled,
-        "a toggle has the focus"
-    );
+    host.focus.blur();
+    assert!(!host.key(&mut bar, vk::TAB).handled);
+    assert_eq!(host.focus.focused(), None);
+}
+
+#[test]
+fn a_narrow_editor_gives_the_find_box_a_row_of_its_own() {
+    let doc: SharedDocument = Rc::new(RefCell::new(Document::new("one two one")));
+    let (mut host, mut bar) = open_bar(&doc, true);
+    // What is left of the editor between two open panes.
+    host.layout(&mut bar, Rect::new(0.0, 0.0, 320.0, 400.0));
+    assert_eq!(bar.panel().height, 120.0);
+    assert!(bar.find_box().bounds().width > 200.0);
+    let tree = host.tree(&bar);
+    let root = tree.root().expect("root").id;
+    let bounds: Vec<Rect> = tree.children(root).map(|node| node.bounds).collect();
+    for (index, one) in bounds.iter().enumerate() {
+        assert!(bar.panel().intersect(*one) == Some(*one), "inside: {one:?}");
+        for other in &bounds[index + 1..] {
+            assert!(!one.intersects(*other), "{one:?} covers {other:?}");
+        }
+    }
+    host.layout(&mut bar, WINDOW);
+    assert_eq!(bar.panel().height, 80.0);
+}
+
+#[test]
+fn a_long_counter_text_stays_clear_of_the_buttons() {
+    let (mut host, mut bar, _doc) = setup("one two one");
+    let widths = |host: &mut Host, bar: &mut FindBar| {
+        host.layout(bar, WINDOW);
+        let tree = host.tree(bar);
+        let counter = node_named(&tree, &bar.counter_text()).bounds;
+        let previous = node_named(&tree, "Previous match").bounds;
+        assert!(counter.right() <= previous.x);
+        // The text is clipped to its place.
+        assert!(
+            host.paint(bar)
+                .ops()
+                .any(|op| matches!(op, DrawOp::PushClipRect(clip) if *clip == counter))
+        );
+        (counter.width, bar.find_box().bounds().width)
+    };
+    bar.set_pattern("one");
+    let (counter, find) = widths(&mut host, &mut bar);
+    assert_eq!((counter, find), (72.0, 224.0));
+    bar.set_options(false, false, true);
+    bar.set_pattern("(");
+    let (counter, find) = widths(&mut host, &mut bar);
+    assert_eq!((counter, find), (196.0, 100.0));
+}
+
+#[test]
+fn next_steps_past_empty_matches() {
+    let doc: SharedDocument = Rc::new(RefCell::new(Document::new("a\nb\nc")));
+    let (_host, mut bar) = open_bar(&doc, false);
+    bar.set_options(false, false, true);
+    bar.set_pattern("(?m)^");
+    assert_eq!(bar.current_match(), Some(range(0, 0)));
+    let mut starts = Vec::new();
+    for _ in 0..3 {
+        assert!(bar.find_next());
+        starts.push(bar.current_match().expect("match").start);
+    }
+    assert_eq!(starts, vec![2, 4, 0]);
+}
+
+#[test]
+fn opening_the_replace_row_of_an_open_bar_keeps_the_pattern() {
+    let (mut host, mut bar, doc) = setup("a 12 b 345");
+    bar.set_options(false, false, true);
+    bar.set_pattern(r"\d+");
+    assert_eq!(bar.current_match(), Some(range(2, 4)));
+    // The selection is the match the bar found, not a text to look for.
+    bar.open(true);
+    host.layout(&mut bar, WINDOW);
+    assert_eq!(bar.find_box().text(), r"\d+");
+    assert_eq!(bar.counter_text(), "1/2");
+    // A selection of the user still is one.
+    doc.borrow_mut().set_selections(Selection::new(0, 1), &[]);
+    bar.open(false);
+    assert_eq!(bar.find_box().text(), "a");
+}
+
+#[test]
+fn hovered_chips_are_readable_in_high_contrast() {
+    let (mut host, mut bar, _doc) = setup("text");
+    host.theme = Theme::high_contrast(SystemColors {
+        window: Color::BLACK,
+        window_text: Color::WHITE,
+        gray_text: Color::from_rgb_u32(0x3FF23F),
+        highlight: Color::from_rgb_u32(0x1AEBFF),
+        highlight_text: Color::from_rgb_u32(0x101010),
+        button_face: Color::BLACK,
+        button_text: Color::WHITE,
+        hotlight: Color::from_rgb_u32(0xFFFF00),
+    });
+    let chip_color = |host: &Host, bar: &FindBar| {
+        host.paint(bar).ops().find_map(|op| match op {
+            DrawOp::Text { text, color, .. } if text == "Aa" => Some(*color),
+            _ => None,
+        })
+    };
+    assert_eq!(chip_color(&host, &bar), Some(host.theme.tokens.text));
+    let at = node_named(&host.tree(&bar), "Match case").bounds.center();
+    host.pointer(&mut bar, PointerEventKind::Move, at);
+    assert_eq!(chip_color(&host, &bar), Some(host.theme.tokens.hover_text));
 }
 
 #[test]
@@ -681,20 +809,75 @@ fn the_replace_chip_opens_and_closes_the_replace_row() {
 }
 
 #[test]
+fn a_read_only_document_is_searched_without_any_way_to_replace() {
+    let doc: SharedDocument = Rc::new(RefCell::new(Document::new("one two one")));
+    let (mut host, mut bar) = open_bar(&doc, true);
+    bar.set_pattern("one");
+    bar.set_replacement("1");
+    host.focus_on(bar.replace_box().id());
+    // The tab changes to a read-only document while the replace row is open.
+    bar.set_read_only(true);
+    host.layout(&mut bar, WINDOW);
+    assert!(!bar.is_replace_open());
+    assert_eq!(bar.panel().height, 40.0);
+    let tree = host.tree(&bar);
+    let root = tree.root().expect("root").id;
+    assert_eq!(
+        child_names(&tree, root),
+        [
+            "Find",
+            "Match case",
+            "Whole word",
+            "Regular expression",
+            "1/2",
+            "Previous match",
+            "Next match",
+            "Close"
+        ]
+    );
+    // The find box takes the place of the expander, which has no tooltip there.
+    let corner = Point::new(bar.panel().x + 5.0, bar.panel().y + 20.0);
+    assert!(bar.find_box().bounds().contains(corner));
+    assert_eq!(bar.tooltip_at(corner), None);
+    // No key and no caller changes the text; the search goes on.
+    host.key_with(&mut bar, vk::RETURN, Modifiers::CTRL);
+    host.key(&mut bar, vk::RETURN);
+    assert!(!bar.replace_current());
+    assert_eq!(bar.replace_all(), 0);
+    assert_eq!(doc.borrow().text(), "one two one");
+    assert!(bar.find_next());
+
+    // Replace opens a plain find bar, also for the next document.
+    let mut plain = FindBar::new(Rc::clone(&doc), localizer(), &clipboard());
+    plain.set_read_only(true);
+    plain.open(true);
+    plain.set_read_only(false);
+    assert!(!plain.is_replace_open());
+
+    // A document that can be edited gets the row back.
+    bar.set_read_only(false);
+    host.layout(&mut bar, WINDOW);
+    assert!(bar.is_replace_open());
+    assert_eq!(bar.replace_all(), 2);
+    assert_eq!(doc.borrow().text(), "1 two 1");
+}
+
+#[test]
 fn the_bar_measures_one_or_two_rows_and_nothing_while_hidden() {
     let (mut host, mut bar, _doc) = setup("text");
     assert_eq!(
         host.measure(&mut bar, Size::new(800.0, 600.0)),
         Size::new(520.0, 40.0)
     );
-    // A narrow editor leaves the margin on both sides; a tiny one leaves nothing.
+    // A narrow editor leaves the margin on both sides and has the options below the find box; a
+    // tiny one leaves nothing.
     assert_eq!(
         host.measure(&mut bar, Size::new(300.0, 600.0)),
-        Size::new(276.0, 40.0)
+        Size::new(276.0, 80.0)
     );
     assert_eq!(
         host.measure(&mut bar, Size::new(10.0, 600.0)),
-        Size::new(0.0, 40.0)
+        Size::new(0.0, 80.0)
     );
     assert_eq!(
         host.measure(&mut bar, Size::UNBOUNDED),

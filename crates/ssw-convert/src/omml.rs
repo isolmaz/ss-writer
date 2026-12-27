@@ -17,23 +17,40 @@ pub enum OmmlError {
 }
 
 /// Converts an `m:oMath` or `m:oMathPara` element to LaTeX source (no `$` delimiters).
-/// Paragraphs with several equations join them with `\\`.
+/// Paragraphs with several equations join them with `\\`. The source has no white space at its
+/// ends and no `|`, so it can stand between `$` signs and in a table cell.
 pub fn to_latex(element: &Element) -> Result<String, OmmlError> {
     if element.is(Ns::M, "oMathPara") {
         let mut lines = Vec::new();
         for math in element.elements().filter(|e| e.is(Ns::M, "oMath")) {
             lines.push(content(math)?);
         }
-        return Ok(lines.join(r" \\ "));
+        return Ok(trim_math(&lines.join(r" \\ ")).to_string());
     }
     if element.is(Ns::M, "oMath") {
-        return content(element);
+        return Ok(trim_math(&content(element)?).to_string());
     }
     Err(OmmlError::Unsupported(element.name.clone()))
 }
 
+/// `tex` without white space at its ends. A control space (`\ `) at the end goes with its
+/// backslash, which would escape a `$` put after it.
+fn trim_math(tex: &str) -> &str {
+    let mut tex = tex.trim();
+    while (tex.len() - tex.trim_end_matches('\\').len()) % 2 == 1 {
+        tex = tex[..tex.len() - 1].trim_end();
+    }
+    tex
+}
+
 /// Children of a container element, concatenated.
 fn content(element: &Element) -> Result<String, OmmlError> {
+    line(element, false)
+}
+
+/// Children of a container element, concatenated. In a line of an equation array (`aligned`) an
+/// `&` of a math run marks the alignment point; anywhere else it is a character.
+fn line(element: &Element, aligned: bool) -> Result<String, OmmlError> {
     let mut out = String::new();
     for child in element.elements() {
         match child.ns {
@@ -41,7 +58,11 @@ fn content(element: &Element) -> Result<String, OmmlError> {
                 if child.name.ends_with("Pr") {
                     continue;
                 }
-                push_piece(&mut out, &node(child)?);
+                let mut piece = node(child)?;
+                if aligned && child.name == "r" && !piece.starts_with(r"\text{") {
+                    piece = piece.replace(r"\&", "&");
+                }
+                push_piece(&mut out, &piece);
             }
             Ns::W
                 if matches!(
@@ -49,7 +70,7 @@ fn content(element: &Element) -> Result<String, OmmlError> {
                     "ins" | "smartTag" | "sdt" | "sdtContent"
                 ) =>
             {
-                push_piece(&mut out, &content(child)?);
+                push_piece(&mut out, &line(child, aligned)?);
             }
             _ => {}
         }
@@ -158,7 +179,17 @@ fn node(element: &Element) -> Result<String, OmmlError> {
         "limLow" => limit(element, true),
         "limUpp" => limit(element, false),
         "borderBox" => Ok(format!(r"\boxed{{{}}}", arg(element, "e")?)),
-        "box" | "phant" => arg(element, "e"),
+        "phant" => {
+            let body = arg(element, "e")?;
+            let hidden =
+                prop(element, "phantPr", "show").is_some_and(|v| !crate::ooxml::on_off(Some(v)));
+            Ok(if hidden {
+                format!(r"\phantom{{{body}}}")
+            } else {
+                body
+            })
+        }
+        "box" => arg(element, "e"),
         other => Err(OmmlError::Unsupported(other.to_string())),
     }
 }
@@ -167,7 +198,7 @@ fn fraction(element: &Element) -> Result<String, OmmlError> {
     let num = arg(element, "num")?;
     let den = arg(element, "den")?;
     match prop(element, "fPr", "type") {
-        Some("noBar") => Ok(format!(r"\binom{{{num}}}{{{den}}}")),
+        Some("noBar") => Ok(format!(r"\begin{{matrix}} {num} \\ {den} \end{{matrix}}")),
         Some("lin") => Ok(format!("{}/{}", group(&num), group(&den))),
         _ => Ok(format!(r"\frac{{{num}}}{{{den}}}")),
     }
@@ -184,8 +215,10 @@ fn radical(element: &Element) -> Result<String, OmmlError> {
     }
 }
 
-fn nary_operator(chr: &str) -> &'static str {
-    match chr {
+/// The operator of an n-ary element; one without a LaTeX command stays the character it is.
+fn nary_operator(chr: &str) -> String {
+    let command = match chr {
+        "∫" => r"\int",
         "∑" => r"\sum",
         "∏" => r"\prod",
         "∐" => r"\coprod",
@@ -202,15 +235,17 @@ fn nary_operator(chr: &str) -> &'static str {
         "⨂" => r"\bigotimes",
         "⨀" => r"\bigodot",
         "⨄" => r"\biguplus",
-        _ => r"\int",
-    }
+        "⨆" => r"\bigsqcup",
+        other => return group(&map_text(other)),
+    };
+    command.to_string()
 }
 
 fn nary(element: &Element) -> Result<String, OmmlError> {
     let chr = prop(element, "naryPr", "chr").unwrap_or("∫");
     let flag =
         |name: &str| prop(element, "naryPr", name).is_some_and(|v| crate::ooxml::on_off(Some(v)));
-    let mut out = nary_operator(chr).to_string();
+    let mut out = nary_operator(chr);
     let sub = arg(element, "sub")?;
     if !flag("subHide") && !sub.is_empty() {
         out.push_str(&format!("_{}", group(&sub)));
@@ -230,17 +265,22 @@ fn nary(element: &Element) -> Result<String, OmmlError> {
 fn delimiter_char(chr: &str) -> String {
     match chr {
         "" => ".".to_string(),
-        "{" => r"\{".to_string(),
-        "}" => r"\}".to_string(),
-        "‖" | "∥" => r"\|".to_string(),
+        "‖" | "∥" => r"\Vert".to_string(),
         "⟨" | "〈" | "⟪" => r"\langle".to_string(),
         "⟩" | "〉" | "⟫" => r"\rangle".to_string(),
         "⌊" => r"\lfloor".to_string(),
         "⌋" => r"\rfloor".to_string(),
         "⌈" => r"\lceil".to_string(),
         "⌉" => r"\rceil".to_string(),
-        other => other.to_string(),
+        other => map_text(other),
     }
+}
+
+/// The fraction without a bar that is all `argument` holds.
+fn lone_stack(argument: &Element) -> Option<&Element> {
+    let mut parts = argument.elements().filter(|e| !e.name.ends_with("Pr"));
+    let stack = parts.next().filter(|e| e.is(Ns::M, "f"))?;
+    (parts.next().is_none() && prop(stack, "fPr", "type") == Some("noBar")).then_some(stack)
 }
 
 fn delimiter(element: &Element) -> Result<String, OmmlError> {
@@ -252,9 +292,19 @@ fn delimiter(element: &Element) -> Result<String, OmmlError> {
         "," | ";" => format!("{separator} "),
         other => format!(" {} ", map_text(other)),
     };
+    let arguments: Vec<&Element> = element.elements().filter(|e| e.is(Ns::M, "e")).collect();
+    // Two stacked terms in parentheses are a binomial coefficient, which draws both itself.
+    if let [only] = arguments[..]
+        && open == "("
+        && close == ")"
+        && let Some(stack) = lone_stack(only)
+    {
+        let (top, bottom) = (arg(stack, "num")?, arg(stack, "den")?);
+        return Ok(format!(r"\binom{{{top}}}{{{bottom}}}"));
+    }
     let mut parts = Vec::new();
-    for e in element.elements().filter(|e| e.is(Ns::M, "e")) {
-        parts.push(content(e)?);
+    for argument in arguments {
+        parts.push(content(argument)?);
     }
     Ok(format!(
         r"\left{open} {} \right{close}",
@@ -280,7 +330,7 @@ fn matrix(element: &Element) -> Result<String, OmmlError> {
 fn equation_array(element: &Element) -> Result<String, OmmlError> {
     let mut rows = Vec::new();
     for row in element.elements().filter(|e| e.is(Ns::M, "e")) {
-        rows.push(content(row)?);
+        rows.push(line(row, true)?);
     }
     Ok(format!(
         r"\begin{{aligned}} {} \end{{aligned}}",
@@ -331,6 +381,7 @@ fn plain_text(element: &Element) -> String {
 }
 
 fn accent(element: &Element) -> Result<String, OmmlError> {
+    let body = arg(element, "e")?;
     let chr = prop(element, "accPr", "chr").unwrap_or("\u{302}");
     let command = match chr {
         "\u{302}" | "^" | "ˆ" => r"\hat",
@@ -344,9 +395,14 @@ fn accent(element: &Element) -> Result<String, OmmlError> {
         "\u{301}" | "´" => r"\acute",
         "\u{300}" | "`" => r"\grave",
         "\u{20D7}" | "→" => r"\vec",
-        _ => r"\hat",
+        "\u{20D6}" | "←" => r"\overleftarrow",
+        "\u{20E1}" | "↔" => r"\overleftrightarrow",
+        "\u{20D0}" | "↼" => r"\overset{\leftharpoonup}",
+        "\u{20D1}" | "⇀" => r"\overset{\rightharpoonup}",
+        "\u{33F}" => return Ok(format!(r"\overline{{\overline{{{body}}}}}")),
+        other => return Ok(format!(r"\overset{{{}}}{{{body}}}", map_text(other))),
     };
-    Ok(format!("{command}{{{}}}", arg(element, "e")?))
+    Ok(format!("{command}{{{body}}}"))
 }
 
 fn group_char(element: &Element) -> Result<String, OmmlError> {
@@ -357,11 +413,10 @@ fn group_char(element: &Element) -> Result<String, OmmlError> {
         ("→", true) => r"\overrightarrow",
         ("←", true) => r"\overleftarrow",
         ("↔", true) => r"\overleftrightarrow",
-        ("→", false) => r"\underrightarrow",
-        ("←", false) => r"\underleftarrow",
-        ("↔", false) => r"\underleftrightarrow",
-        (_, true) => r"\overbrace",
-        (_, false) => r"\underbrace",
+        ("⏞" | "⏟", true) => r"\overbrace",
+        ("⏟", false) => r"\underbrace",
+        (other, true) => return Ok(format!(r"\overset{{{}}}{{{body}}}", map_text(other))),
+        (other, false) => return Ok(format!(r"\underset{{{}}}{{{body}}}", map_text(other))),
     };
     Ok(format!("{command}{{{body}}}"))
 }
@@ -436,6 +491,7 @@ fn escape_text_mode(text: &str) -> String {
     for c in text.chars() {
         match c {
             '\\' => out.push_str(r"\textbackslash{}"),
+            '|' => out.push_str(r"\textbar{}"),
             '{' | '}' | '#' | '%' | '$' | '_' | '&' => {
                 out.push('\\');
                 out.push(c);
@@ -581,6 +637,9 @@ fn symbol(c: char) -> Option<&'static str> {
         '%' => r"\%",
         '$' => r"\$",
         '_' => r"\_",
+        '&' => r"\&",
+        '|' => r"\vert",
+        '‖' => r"\Vert",
         '^' => r"\^{}",
         '~' => r"\sim",
         '\u{2009}' | '\u{200A}' | '\u{2006}' => r"\,",
@@ -639,7 +698,7 @@ mod tests {
                     r("n"),
                     r("k")
                 ),
-                r"\binom{n}{k}",
+                r"\begin{matrix} n \\ k \end{matrix}",
             ),
             (
                 format!(
@@ -788,7 +847,10 @@ mod tests {
             ("⨂", r"\bigotimes"),
             ("⨀", r"\bigodot"),
             ("⨄", r"\biguplus"),
-            ("?", r"\int"),
+            ("⨆", r"\bigsqcup"),
+            // an operator without a command stays the character it is
+            ("⨌", "⨌"),
+            ("", "{}"),
         ];
         for (chr, want) in chars {
             let xml = format!(
@@ -855,7 +917,21 @@ mod tests {
                     r#"<m:d><m:dPr><m:begChr m:val="‖"/><m:endChr m:val="}}"/></m:dPr><m:e>{}</m:e></m:d>"#,
                     r("x")
                 ),
-                r"\left\| x \right\}",
+                r"\left\Vert x \right\}",
+            ),
+            (
+                format!(
+                    r#"<m:d><m:dPr><m:begChr m:val="|"/><m:endChr m:val="|"/></m:dPr><m:e>{}</m:e></m:d>"#,
+                    r("x")
+                ),
+                r"\left\vert x \right\vert",
+            ),
+            (
+                format!(
+                    r#"<m:d><m:dPr><m:begChr m:val="/"/><m:endChr m:val="\"/></m:dPr><m:e>{}</m:e></m:d>"#,
+                    r("x")
+                ),
+                r"\left/ x \right\backslash",
             ),
         ];
         for (xml, want) in cases {
@@ -884,6 +960,72 @@ mod tests {
         assert_eq!(
             math(&array).unwrap(),
             r"\begin{aligned} x=1 \\ y=2 \end{aligned}"
+        );
+    }
+
+    #[test]
+    fn stacks_without_a_bar_get_parentheses_only_from_their_delimiter() {
+        let stack = format!(
+            r#"<m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>"#,
+            r("n"),
+            r("k")
+        );
+        let binomial = format!("<m:d><m:e><m:ctrlPr/>{stack}</m:e></m:d>");
+        assert_eq!(math(&binomial).unwrap(), r"\binom{n}{k}");
+        let brackets = format!(
+            r#"<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>{stack}</m:e></m:d>"#
+        );
+        assert_eq!(
+            math(&brackets).unwrap(),
+            r"\left[ \begin{matrix} n \\ k \end{matrix} \right]"
+        );
+        let more = format!("<m:d><m:e>{stack}{}</m:e></m:d>", r("x"));
+        assert_eq!(
+            math(&more).unwrap(),
+            r"\left( \begin{matrix} n \\ k \end{matrix}x \right)"
+        );
+        let fraction = format!(
+            "<m:d><m:e><m:f><m:num>{}</m:num><m:den>{}</m:den></m:f></m:e></m:d>",
+            r("a"),
+            r("b")
+        );
+        assert_eq!(math(&fraction).unwrap(), r"\left( \frac{a}{b} \right)");
+    }
+
+    #[test]
+    fn an_ampersand_aligns_only_the_lines_of_an_equation_array() {
+        assert_eq!(math(&r("R&amp;D")).unwrap(), r"R\&D");
+        let array = format!(
+            "<m:eqArr><m:e>{}<w:ins>{}</w:ins></m:e><m:e>{}<m:r><m:rPr><m:nor/></m:rPr><m:t>R&amp;D</m:t></m:r></m:e></m:eqArr>",
+            r("x"),
+            r("&amp;=1"),
+            r("y&amp;=")
+        );
+        assert_eq!(
+            math(&array).unwrap(),
+            r"\begin{aligned} x&=1 \\ y&=\text{R\&D} \end{aligned}"
+        );
+    }
+
+    #[test]
+    fn a_dollar_sign_can_follow_every_equation() {
+        let cases = [
+            // no-break spaces at the ends
+            (r("\u{A0}a\u{A0}\u{A0}"), r"\ a"),
+            (r("a\\"), r"a\backslash"),
+            (r(" "), ""),
+        ];
+        for (xml, want) in cases {
+            assert_eq!(math(&xml).unwrap(), want, "{xml}");
+        }
+        // the line break before an empty last equation stays whole
+        let open_end = format!(
+            "<m:oMathPara {M_NS}><m:oMath>{}</m:oMath><m:oMath/></m:oMathPara>",
+            r("a")
+        );
+        assert_eq!(
+            to_latex(&parse_xml(open_end.as_bytes()).unwrap()).unwrap(),
+            r"a \\"
         );
     }
 
@@ -958,7 +1100,11 @@ mod tests {
             ("\u{301}", r"\acute"),
             ("\u{300}", r"\grave"),
             ("\u{20D7}", r"\vec"),
-            ("?", r"\hat"),
+            ("\u{20D6}", r"\overleftarrow"),
+            ("\u{20E1}", r"\overleftrightarrow"),
+            ("\u{20D0}", r"\overset{\leftharpoonup}"),
+            ("\u{20D1}", r"\overset{\rightharpoonup}"),
+            ("*", r"\overset{*}"),
         ];
         for (chr, command) in accents {
             let xml = format!(
@@ -969,6 +1115,11 @@ mod tests {
         }
         let default_accent = format!("<m:acc><m:e>{}</m:e></m:acc>", r("x"));
         assert_eq!(math(&default_accent).unwrap(), r"\hat{x}");
+        let double_bar = format!(
+            r#"<m:acc><m:accPr><m:chr m:val="&#x33F;"/></m:accPr><m:e>{}</m:e></m:acc>"#,
+            r("x")
+        );
+        assert_eq!(math(&double_bar).unwrap(), r"\overline{\overline{x}}");
         let under = format!("<m:bar><m:e>{}</m:e></m:bar>", r("x"));
         assert_eq!(math(&under).unwrap(), r"\underline{x}");
         let over = format!(
@@ -983,9 +1134,11 @@ mod tests {
             ("→", "top", r"\overrightarrow"),
             ("←", "top", r"\overleftarrow"),
             ("↔", "top", r"\overleftrightarrow"),
-            ("→", "bot", r"\underrightarrow"),
-            ("←", "bot", r"\underleftarrow"),
-            ("↔", "bot", r"\underleftrightarrow"),
+            ("→", "bot", r"\underset{\to}"),
+            ("←", "bot", r"\underset{\leftarrow}"),
+            ("↔", "bot", r"\underset{\leftrightarrow}"),
+            ("⇒", "", r"\underset{\Rightarrow}"),
+            ("⇔", "top", r"\overset{\Leftrightarrow}"),
         ];
         for (chr, pos, command) in groups {
             let chr_xml = if chr.is_empty() {
@@ -1018,6 +1171,13 @@ mod tests {
         assert_eq!(math(&plain_box).unwrap(), "y");
         let phantom = format!("<m:phant><m:e>{}</m:e></m:phant>", r("z"));
         assert_eq!(math(&phantom).unwrap(), "z");
+        for (show, want) in [("1", "z"), ("0", r"\phantom{z}")] {
+            let xml = format!(
+                r#"<m:phant><m:phantPr><m:show m:val="{show}"/></m:phantPr><m:e>{}</m:e></m:phant>"#,
+                r("z")
+            );
+            assert_eq!(math(&xml).unwrap(), want);
+        }
     }
 
     #[test]
@@ -1074,6 +1234,10 @@ mod tests {
             (
                 r#"<m:r><m:rPr><m:nor/></m:rPr><m:t>a\b</m:t></m:r>"#,
                 r"\text{a\textbackslash{}b}",
+            ),
+            (
+                r#"<m:r><m:rPr><m:nor/></m:rPr><m:t>a|b</m:t></m:r>"#,
+                r"\text{a\textbar{}b}",
             ),
             (
                 r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>a b</m:t></m:r>"#,
@@ -1232,6 +1396,9 @@ mod tests {
             ('%', r"\%"),
             ('$', r"\$"),
             ('_', r"\_"),
+            ('&', r"\&"),
+            ('|', r"\vert"),
+            ('‖', r"\Vert"),
             ('^', r"\^{}"),
             ('~', r"\sim"),
             ('\u{2009}', r"\,"),
@@ -1393,6 +1560,22 @@ mod tests {
                 format!("<m:nary><m:sub>{ok}</m:sub><m:sup>{ok}</m:sup><m:e>{bad}</m:e></m:nary>"),
             ),
             ("delimiter part", format!("<m:d><m:e>{bad}</m:e></m:d>")),
+            (
+                "binomial top",
+                format!(
+                    r#"<m:d><m:e><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>{bad}</m:num><m:den>{ok}</m:den></m:f></m:e></m:d>"#
+                ),
+            ),
+            (
+                "binomial bottom",
+                format!(
+                    r#"<m:d><m:e><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num>{ok}</m:num><m:den>{bad}</m:den></m:f></m:e></m:d>"#
+                ),
+            ),
+            (
+                "phantom body",
+                format!("<m:phant><m:e>{bad}</m:e></m:phant>"),
+            ),
             (
                 "matrix cell",
                 format!("<m:m><m:mr><m:e>{ok}</m:e><m:e>{bad}</m:e></m:mr></m:m>"),

@@ -271,10 +271,13 @@ pub fn files_share_volume(files: &[PathBuf], folder: &Path) -> bool {
     let Some(target) = volume_of(folder) else {
         return false;
     };
+    // This runs for every move of the pointer and a lookup takes about a millisecond: files of
+    // the same folder, the usual case, share one. A drive root is in no folder.
+    let same_folder = |a: &PathBuf, b: &PathBuf| a.parent().is_some() && a.parent() == b.parent();
     !files.is_empty()
         && files
-            .iter()
-            .all(|file| volume_of(file).is_some_and(|volume| volume == target))
+            .chunk_by(same_folder)
+            .all(|run| volume_of(&run[0]).is_some_and(|volume| volume == target))
 }
 
 /// The kinds of data a data object offers.
@@ -731,8 +734,8 @@ impl WindowDropTarget {
 
 impl Drop for WindowDropTarget {
     fn drop(&mut self) {
-        // SAFETY: undoes the registration of `register`; a window that is already gone has
-        // nothing left to revoke.
+        // SAFETY: undoes the registration of `register`. The target must be dropped before its
+        // window is destroyed: OLE refuses to revoke afterwards and keeps the target for good.
         let _ = unsafe { RevokeDragDrop(self.window) };
     }
 }

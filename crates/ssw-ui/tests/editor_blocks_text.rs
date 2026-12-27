@@ -4,26 +4,31 @@
 
 mod editor_common;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ssw_core::document::Document;
+use ssw_core::edit::Selection;
 use ssw_core::i18n::Localizer;
 use ssw_core::markdown::ast::{Block, CalloutKind};
 use ssw_core::text::TextRange;
 use ssw_ui::canvas::{Canvas, Dash, DrawOp, IconFont, RecordingCanvas};
 use ssw_ui::editor::block::{
     BlockClass, BlockCx, BlockEdit, BlockLayout, BlockPaintCx, BlockPress, BlockRegistry,
-    BlockRenderer, GapLayout, HeadingRenderer,
+    BlockRenderer, GapLayout, HeadingRenderer, ParagraphRenderer,
 };
+use ssw_ui::editor::blocks_media;
 use ssw_ui::editor::blocks_text::{self, BlockStrings};
 use ssw_ui::editor::config::LinkTarget;
 use ssw_ui::editor::display::Reveal;
 use ssw_ui::editor::object::NoObjects;
 use ssw_ui::editor::{Composition, EditorConfig, EditorEvent, EditorStrings};
 use ssw_ui::geometry::{Color, CornerRadii, Point, Rect, Size};
-use ssw_ui::input::{Cursor, Modifiers, PointerEventKind};
-use ssw_ui::text::MonoTextEngine;
-use ssw_ui::theme::{CalloutKind as ThemeKind, DEFAULT_ACCENT, Theme};
+use ssw_ui::input::{Cursor, ImeEvent, Modifiers, PointerEventKind, vk};
+use ssw_ui::text::{
+    InlineObject, MonoTextEngine, StyledRange, TextLayout, TextLayoutEngine, TextStyle,
+};
+use ssw_ui::theme::{CalloutKind as ThemeKind, DEFAULT_ACCENT, SystemColors, Theme};
 
 use editor_common::{Harness, TOP, close};
 
@@ -102,6 +107,30 @@ impl Fixture {
         self.registry.measure(&cx, self.block(index))
     }
 
+    /// Measures the first top-level block through `engine` with what `reveal` reveals and selects.
+    fn measure_first(
+        &self,
+        engine: &dyn TextLayoutEngine,
+        reveal: &Reveal,
+    ) -> Box<dyn BlockLayout> {
+        let cx = BlockCx {
+            text: engine,
+            theme: &self.theme,
+            config: &self.config,
+            buffer: self.doc.buffer(),
+            ast: self.doc.ast(),
+            reveal,
+            objects: &NoObjects,
+            composition: None,
+            width: WIDTH,
+            folded: false,
+            strings: &self.strings,
+            registry: &self.registry,
+            plain_tokens: &[],
+        };
+        self.registry.measure(&cx, self.block(0))
+    }
+
     fn paint(&self, layout: &dyn BlockLayout) -> RecordingCanvas {
         let cx = BlockPaintCx {
             theme: &self.theme,
@@ -109,6 +138,7 @@ impl Fixture {
             strings: &self.strings,
             text: &self.engine,
             hovered: false,
+            visible: (0.0, f32::INFINITY),
         };
         let mut canvas = RecordingCanvas::new();
         layout.paint_backdrop(&cx, &mut canvas);
@@ -483,6 +513,136 @@ fn a_caret_in_the_marker_source_maps_through_the_dimmed_text() {
     );
 }
 
+/// A [`MonoTextEngine`] that remembers the text and the style ranges of every layout it makes
+/// (a recorded canvas does not show the ranges).
+#[derive(Default)]
+struct Spy {
+    inner: MonoTextEngine,
+    layouts: RefCell<Vec<(String, Vec<StyledRange>)>>,
+}
+
+impl TextLayoutEngine for Spy {
+    fn layout(
+        &self,
+        text: &str,
+        base: &TextStyle,
+        ranges: &[StyledRange],
+        objects: &[InlineObject],
+        max_width: f32,
+    ) -> Box<dyn TextLayout> {
+        self.layouts
+            .borrow_mut()
+            .push((text.to_owned(), ranges.to_vec()));
+        self.inner.layout(text, base, ranges, objects, max_width)
+    }
+}
+
+/// The Windows "Contrast Black" palette.
+fn contrast_black() -> Theme {
+    let hex = |text: &str| Color::from_hex(text).expect("a color");
+    Theme::high_contrast(SystemColors {
+        window: hex("#000000"),
+        window_text: hex("#FFFFFF"),
+        gray_text: hex("#3FF23F"),
+        highlight: hex("#1AEBFF"),
+        highlight_text: hex("#000000"),
+        button_face: hex("#202020"),
+        button_text: hex("#FFFFFF"),
+        hotlight: hex("#FFFF00"),
+    })
+}
+
+/// The parts of the marker source `marker` that have a color of their own in the first block of
+/// `source`, while `selected` is selected.
+fn recolored(
+    theme: Theme,
+    source: &str,
+    marker: &str,
+    selected: TextRange,
+) -> Vec<(String, Option<Color>)> {
+    let mut f = Fixture::new(source);
+    f.theme = theme;
+    let spy = Spy::default();
+    let reveal = Reveal::new(false, vec![selected]).with_selected(vec![selected]);
+    let _layout = f.measure_first(&spy, &reveal);
+    let (_, ranges) = spy
+        .layouts
+        .take()
+        .into_iter()
+        .find(|(text, _)| text == marker)
+        .expect("the marker source is laid out");
+    ranges
+        .into_iter()
+        .map(|styled| (marker[styled.range].to_owned(), styled.style.color))
+        .collect()
+}
+
+#[test]
+fn the_selected_part_of_a_marker_has_the_selection_text_color_in_high_contrast() {
+    let contrast = contrast_black();
+    let readable = Some(contrast.tokens.selection_text);
+    for (source, marker) in [("- a\n", "- "), ("1. a\n", "1. ")] {
+        let line = TextRange::new(0, source.len());
+        assert_eq!(
+            recolored(contrast, source, marker, line),
+            [(marker.to_owned(), readable)]
+        );
+        let light = Theme::light(DEFAULT_ACCENT);
+        assert!(recolored(light, source, marker, line).is_empty());
+    }
+    let from_the_dot = TextRange::new(1, 4);
+    assert_eq!(
+        recolored(contrast, "1. a\n", "1. ", from_the_dot),
+        [(". ".to_owned(), readable)],
+        "the number before the selection stays dimmed"
+    );
+}
+
+#[test]
+fn the_selected_prefix_of_a_quote_line_has_the_selection_text_color_in_high_contrast() {
+    let contrast = contrast_black();
+    let readable = Some(contrast.tokens.selection_text);
+    let line = TextRange::new(0, 4);
+    assert_eq!(
+        recolored(contrast, "> a\n", "> ", line),
+        [("> ".to_owned(), readable)]
+    );
+    let text_only = TextRange::new(2, 3);
+    assert!(recolored(contrast, "> a\n", "> ", text_only).is_empty());
+    let light = Theme::light(DEFAULT_ACCENT);
+    assert!(recolored(light, "> a\n", "> ", line).is_empty());
+}
+
+#[test]
+fn a_selected_rendered_marker_has_the_selection_text_color_in_high_contrast() {
+    // A read-only view reveals no source: the selection covers the rendered markers.
+    let painted = |theme: Theme, source: &str, selected: TextRange| {
+        let mut f = Fixture::new(source);
+        f.theme = theme;
+        let reveal = Reveal::new(false, Vec::new()).with_selected(vec![selected]);
+        f.paint(f.measure_first(&f.engine, &reveal).as_ref())
+    };
+    let contrast = contrast_black();
+    let light = Theme::light(DEFAULT_ACCENT);
+    let readable = contrast.tokens.selection_text;
+
+    let bullets = "- a\n  - b\n    - c\n";
+    for (theme, color) in [(contrast, readable), (light, light.tokens.accent)] {
+        let canvas = painted(theme, bullets, TextRange::new(0, bullets.len()));
+        assert_eq!(rounded_fills(&canvas)[0].2, color, "the dot");
+        assert_eq!(rounded_strokes(&canvas)[0].1, color, "the ring");
+        assert_eq!(rect_fills(&canvas)[0].1, color, "the square");
+    }
+
+    // Only the first item is selected.
+    let canvas = painted(contrast, "1. a\n2. b\n", TextRange::new(0, 5));
+    assert_eq!(text_named(&canvas, "1.").1, readable);
+    assert_eq!(text_named(&canvas, "2.").1, contrast.tokens.text_muted);
+
+    let canvas = painted(contrast, "- [ ] a\n", TextRange::new(0, 8));
+    assert_eq!(rounded_strokes(&canvas)[0].1, readable, "the open checkbox");
+}
+
 #[test]
 fn loose_lists_get_blank_rows_with_paragraph_spacing() {
     let f = Fixture::new("- a\n\n- b\n");
@@ -541,6 +701,264 @@ fn composition_text_is_displayed_inside_a_list_item() {
     assert!(canvas.texts().contains(&"abXY"));
     let caret = layout.caret_rect(4);
     assert!(close(caret.x, 1.5 * f.body() + 3.0 * ADVANCE));
+}
+
+/// `XY` with the caret between the letters, composed at source offset `at`.
+fn composing(at: usize) -> Composition {
+    Composition {
+        at,
+        text: "XY".into(),
+        caret: 1,
+        attrs: Vec::new(),
+    }
+}
+
+#[test]
+fn composition_text_is_displayed_in_an_empty_list_item() {
+    let f = Fixture::new("- a\n- \n");
+    let layout = f.measure_with(0, &[6], Some(&composing(6)), false);
+    assert!(f.paint(layout.as_ref()).texts().contains(&"XY"));
+    let caret = layout.caret_rect(6);
+    assert!(close(caret.x, 1.5 * f.body() + ADVANCE), "{caret:?}");
+    assert!(close(caret.y, f.line()), "{caret:?}");
+    // A composition in another item leaves the empty one empty.
+    let layout = f.measure_with(0, &[3], Some(&composing(3)), false);
+    let canvas = f.paint(layout.as_ref());
+    assert!(canvas.texts().contains(&"aXY") && !canvas.texts().contains(&"XY"));
+}
+
+#[test]
+fn composition_text_is_displayed_on_a_blank_line_of_a_container() {
+    let quote = Fixture::new("> a\n> \n> b\n");
+    let layout = quote.measure_with(0, &[6], Some(&composing(6)), false);
+    let canvas = quote.paint(layout.as_ref());
+    assert!(canvas.texts().contains(&"XY"));
+    assert!(canvas.texts().contains(&"b"), "the lines below stay");
+    assert!(close(layout.caret_rect(6).y, quote.line()));
+
+    let list = Fixture::new("- a\n\n- b\n");
+    let layout = list.measure_with(0, &[4], Some(&composing(4)), false);
+    let canvas = list.paint(layout.as_ref());
+    assert!(canvas.texts().contains(&"XY") && canvas.texts().contains(&"b"));
+}
+
+#[test]
+fn composition_text_is_displayed_in_a_callout_title() {
+    let f = Fixture::new("> [!TIP] Remember\n> body\n");
+    let layout = f.measure_with(0, &[17], Some(&composing(17)), false);
+    let canvas = f.paint(layout.as_ref());
+    assert!(canvas.texts().contains(&"> [!TIP] RememberXY"));
+    let title_x = 3.0 + 2.25 * f.body();
+    let caret = layout.caret_rect(17);
+    assert!(close(caret.x, title_x + 18.0 * ADVANCE), "{caret:?}");
+    assert!(
+        canvas
+            .ops()
+            .any(|op| matches!(op, DrawOp::StrokeLine { .. })),
+        "the composition is underlined"
+    );
+}
+
+#[test]
+fn only_the_visible_items_of_a_long_list_are_painted() {
+    let text: String = (0..500).map(|i| format!("- item {i}\n")).collect();
+    let mut h = editor(&text, Size::new(400.0, 200.0));
+    assert!(h.painted_texts().len() < 12, "{:?}", h.painted_texts());
+    // Item 100 starts 24 + 100 lines down.
+    h.view.set_scroll_y(TOP + 100.0 * h.view.config().line_px());
+    h.arrange();
+    let texts = h.painted_texts();
+    assert_eq!(texts[0], "item 100");
+    assert!(texts.len() < 12, "{texts:?}");
+}
+
+#[test]
+fn typing_in_a_long_list_lays_out_only_the_items_near_the_view() {
+    let text: String = (1..=5_000).map(|i| format!("{i}. item {i}\n")).collect();
+    let mut h = editor(&text, Size::new(400.0, 200.0));
+    assert_eq!(
+        h.view.item_count(),
+        5_001,
+        "every item and the empty last line"
+    );
+    let target = text.find("item 2500").expect("the item");
+    h.view.go_to(Selection::caret(target));
+    h.arrange();
+    // Every version of the document is laid out afresh, so what is laid out after an edit is
+    // what the edit cost.
+    h.type_text("x");
+    h.arrange();
+    let laid_out = h.view.laid_out_items();
+    assert!((1..60).contains(&laid_out), "{laid_out} rows laid out");
+    let canvas = h.paint();
+    assert!(canvas.texts().contains(&"xitem 2500"));
+    // The number column is as wide as the widest number of the whole list.
+    let column = 5.0 * ADVANCE + 0.9 * h.view.config().body_size();
+    let (rect, ..) = text_named(&canvas, "item 2501");
+    assert!(close(rect.x, h.left + column), "{rect:?}");
+}
+
+#[test]
+fn a_long_list_looks_and_answers_like_a_short_one() {
+    let kinds: [fn(usize) -> String; 7] = [
+        |i| format!("- item {i}\n"),
+        |i| format!("{}- item {i}\n", " ".repeat(i % 4)),
+        |i| format!("{}{}. item {i}\n\n", " ".repeat(i % 4), i + 1),
+        |i| format!("{}. item {i}\n\n", i + 1),
+        |i| {
+            format!(
+                "- [{}] task {i}\n  more\n",
+                if i % 2 == 0 { "x" } else { " " }
+            )
+        },
+        |i| format!(" * item {i}\n   - nested {i}\n\n\n   > a\n   > b\n"),
+        // Blank lines that hold white space.
+        |i| format!("- item {i}\n  \n \t\n"),
+    ];
+    // What is painted, in window coordinates.
+    let shown = |h: &Harness| {
+        let mut shown: Vec<String> = h
+            .paint()
+            .recorded()
+            .iter()
+            .filter_map(|entry| {
+                let what = match &entry.op {
+                    DrawOp::Text { text, color, .. } => format!("{text} {color:?}"),
+                    DrawOp::FillRect { color, .. } => format!("{color:?}"),
+                    other => format!("{other:?}"),
+                };
+                entry.bounds.map(|bounds| format!("{bounds:?} {what}"))
+            })
+            .collect();
+        shown.sort();
+        shown
+    };
+    let assert_alike = |long: &Harness, short: &Harness, case: &str| {
+        assert_eq!(shown(long), shown(short), "{case}");
+        assert_eq!(long.view.caret_rect(), short.view.caret_rect(), "{case}");
+        for step in 0..60 {
+            let y = 10.0 * step as f32 + 1.0;
+            for x in [2.0, 26.0, 90.0] {
+                let point = Point::new(short.left + x, y);
+                assert_eq!(
+                    long.view.offset_at(point),
+                    short.view.offset_at(point),
+                    "{case}, {point:?}"
+                );
+            }
+        }
+    };
+    for (kind, item) in kinds.into_iter().enumerate() {
+        let list = |count: usize| {
+            let text: String = (0..count).map(item).collect();
+            editor(&text, Size::new(400.0, 600.0))
+        };
+        let (mut short, mut long) = (list(64), list(65));
+        assert!(short.view.item_count() < 5, "one block");
+        assert!(long.view.item_count() > 64, "one row for every item");
+        for h in [&mut short, &mut long] {
+            h.view.set_selection(Selection::new(5, 90));
+            h.arrange();
+        }
+        assert_alike(&long, &short, &format!("list {kind}, selected"));
+        // The caret in every place of the first items, and an IME composition there.
+        for at in 0..45 {
+            for h in [&mut short, &mut long] {
+                h.set_caret(at);
+                h.arrange();
+            }
+            assert_alike(&long, &short, &format!("list {kind}, caret at {at}"));
+            for h in [&mut short, &mut long] {
+                h.ime(ImeEvent::Start);
+                h.ime(ImeEvent::Update {
+                    text: "XY".into(),
+                    caret: 1,
+                    attrs: Vec::new(),
+                });
+                h.arrange();
+            }
+            assert_alike(&long, &short, &format!("list {kind}, composing at {at}"));
+            for h in [&mut short, &mut long] {
+                h.ime(ImeEvent::End);
+            }
+        }
+    }
+}
+
+#[test]
+fn up_and_down_work_in_a_long_list_that_was_scrolled_away_from_the_caret() {
+    // Every item wraps into several lines, but counts as one until it is laid out.
+    let item = format!("- {}\n", "word ".repeat(30));
+    for (key, name) in [(vk::UP, "up"), (vk::DOWN, "down")] {
+        let [short, long] = [64, 65].map(|count| {
+            let mut h = editor(&item.repeat(count), Size::new(400.0, 200.0));
+            h.set_caret(50 * item.len() + 2);
+            h.arrange();
+            h.view.set_scroll_y(0.0);
+            h.arrange();
+            assert!(h.view.caret_rect().is_none(), "the caret is far below");
+            h.press(key);
+            h.arrange();
+            assert!(h.view.caret_rect().is_some(), "and back in view");
+            h.selection()
+        });
+        assert_eq!(long, short, "{name}");
+    }
+}
+
+#[test]
+fn a_long_list_is_one_block_for_the_pointer_and_in_focus_mode() {
+    let items: String = (0..70)
+        .map(|i| format!("- item {i}\n\n  ```\n  zz{i}\n  ```\n\n"))
+        .collect();
+    let text = format!("intro\n\n{items}");
+    let mut h = editor(&text, Size::new(400.0, 600.0));
+    blocks_media::register(h.view.registry_mut());
+    h.arrange();
+
+    // The pointer over one item shows the copy button of every code block in the list.
+    let texts = h.painted_texts();
+    let codes = texts.iter().filter(|text| text.starts_with("zz")).count();
+    assert!(codes > 1, "{texts:?}");
+    let hover = |h: &mut Harness, offset: usize| {
+        let at = h.view.rect_at(offset).expect("in view").center();
+        h.pointer(PointerEventKind::Move, at, 0, Modifiers::NONE);
+        h.painted_texts().len()
+    };
+    let item = text.find("item 0").expect("the item");
+    assert_eq!(hover(&mut h, item), texts.len() + codes);
+    assert_eq!(hover(&mut h, 0), texts.len());
+
+    // Focus mode dims every block but the one with the caret.
+    h.view.set_focus_mode(true);
+    let dimmed = |h: &Harness| {
+        h.paint()
+            .ops()
+            .filter(|op| matches!(op, DrawOp::PushLayer { .. }))
+            .count()
+    };
+    assert!(dimmed(&h) > 1, "the rows of the list");
+    let blank = text.find("- item 1\n").expect("the item") - 1;
+    for offset in [item, blank] {
+        h.set_caret(offset);
+        h.arrange();
+        assert_eq!(dimmed(&h), 1, "the intro");
+    }
+}
+
+#[test]
+fn a_renderer_registered_for_lists_lays_out_long_ones_too() {
+    let text = "- x\n".repeat(70);
+    let mut h = Harness::new(&text);
+    assert_eq!(h.view.item_count(), 2, "the default renderer has no rows");
+    blocks_text::register(h.view.registry_mut());
+    h.arrange();
+    assert_eq!(h.view.item_count(), 71);
+    h.view
+        .registry_mut()
+        .register(BlockClass::List, Rc::new(ParagraphRenderer));
+    h.arrange();
+    assert_eq!(h.view.item_count(), 2);
 }
 
 // ----- quotes ---------------------------------------------------------------------------------
@@ -856,6 +1274,7 @@ fn callout_tint_is_drawn_behind_the_selection() {
         strings: &f.strings,
         text: &f.engine,
         hovered: false,
+        visible: (0.0, f32::INFINITY),
     };
     let mut backdrop = RecordingCanvas::new();
     layout.paint_backdrop(&cx, &mut backdrop);
@@ -1438,6 +1857,7 @@ fn contexts_and_registries_show_what_identifies_them() {
         strings: &f.strings,
         text: &f.engine,
         hovered: true,
+        visible: (0.0, f32::INFINITY),
     };
     assert!(format!("{paint:?}").contains("hovered: true"));
 
@@ -1474,6 +1894,23 @@ fn clicking_a_task_checkbox_toggles_it_in_one_undo_step() {
     assert_eq!(h.selection(), before, "the caret does not move");
     h.key(editor_common::KEY_Z, Modifiers::CTRL);
     assert_eq!(h.text(), "- [ ] a\n\nb\n", "one undo step");
+}
+
+#[test]
+fn a_double_click_on_a_checkbox_does_not_toggle_the_task_that_takes_its_place() {
+    let mut h = editor("- [ ] a\n- [ ] b\n\nend\n", Size::new(400.0, 200.0));
+    let (body, line) = (h.view.config().body_size(), h.view.config().line_px());
+    let box_center = Point::new(
+        h.left + 1.5 * body - 0.4 * body - 0.95 * body / 2.0,
+        TOP + line / 2.0,
+    );
+    h.set_caret(18);
+    h.click(box_center, 1, Modifiers::NONE);
+    let once = "- [ ] b\n- [x] a\n\nend\n";
+    assert_eq!(h.text(), once, "the completed task moved to the end");
+    h.arrange();
+    h.click(box_center, 2, Modifiers::NONE);
+    assert_eq!(h.text(), once);
 }
 
 #[test]

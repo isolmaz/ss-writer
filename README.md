@@ -177,13 +177,13 @@ The behavior of each feature is defined in [`docs/spec.md`](docs/spec.md); [`doc
 - **Encodings and line endings** — Automatic encoding detection including legacy code pages, BOM and original line endings preserved on save, status bar menus to reopen or save with another encoding, and a line-ending menu (LF, CRLF, CR).
 - **Format document** — Edit → Format document indents a JSON, XML or HTML file with the indent you choose (2 spaces, 4 spaces or a tab). It only moves whitespace: numbers, escapes, comments, duplicate keys and key order come back exactly as they were, `pre`, `script` and `style` bodies are left alone, and malformed markup is reported instead of rewritten.
 - **Autosave and safe saving** — Autosave after a pause, atomic writes, retries on sharing violations, read-only handling, external change detection with diff-based reload, and OneDrive placeholders that are never hydrated by indexing.
-- **New and untitled documents** — Create documents inside a workspace with inline rename, or keep unsaved buffers in the session with periodic backup; opening a file replaces an Untitled tab that was never used instead of adding a tab beside it.
+- **New and untitled documents** — Create documents inside a workspace with inline rename, or keep unsaved buffers in the session with periodic backup; opening a file replaces an Untitled tab that was never used instead of adding a tab beside it. A setting names a Markdown file after its first heading, and the first start opens a welcome document in `Documents\SS Writer`.
 - **Version history** — Deduplicated snapshots with a history panel to list, diff and restore, kept for 30 days by default.
 - **Crash recovery** — Emergency save of unsaved documents on a crash and an offer to recover them at the next launch; a local rolling log and no telemetry.
 
 ### Workspace and navigation
 
-- **Workspace sidebar** — A live file tree with sorting and filters, context menu actions, drag and drop, a background index and Recycle Bin deletion.
+- **Workspace sidebar** — A live file tree with sorting and filters, its own font size, context menu actions, drag and drop (inside the tree, from and to Explorer, and into the text as a link), a background index and Recycle Bin deletion.
 - **Tabs, windows and session restore** — Draggable tabs that move between windows, shared documents across tabs, single instance behavior and full session restore.
 - **Window menu** — New window, Merge all windows (moves the tabs of every other window into the current one) and the tab commands in one menu.
 - **Find, replace and Quick Open** — Find with case, word and regex options, replace all as one undo step, go to line, fuzzy Quick Open for files and headings, and search across a folder.
@@ -199,7 +199,7 @@ The behavior of each feature is defined in [`docs/spec.md`](docs/spec.md); [`doc
 - **Native Windows 11 window** — Custom title bar with tabs, Mica Alt backdrop, system light and dark themes with live accent color, high contrast support, per-monitor DPI and native menus.
 - **Settings** — Human-editable settings with a settings window for general, appearance, editor, sidebar, attachments, export, shortcuts and advanced options.
 - **Keyboard shortcuts** — A complete default keymap without Ctrl+Alt conflicts, every command rebindable, with conflicts flagged.
-- **Windows integration** — File associations, an Open with SS Writer folder verb, a Jump List, an Explorer preview pane, touch and pen input, IME and dictation support and UI Automation for every control.
+- **Windows integration** — File associations, an Open with SS Writer folder verb, a Jump List, an Explorer preview pane, touch and pen input, IME support in the document and in text boxes such as the find bar, dictation, and UI Automation for every control: Narrator and other screen readers can read, select and scroll the document text.
 - **Default apps button** — Settings > General > Default apps… opens the Windows page where you choose which app opens Markdown and text files; the installer offers SS Writer under Open with but never takes over a default.
 - **Installer, portable zip and updates** — A per-user MSI that needs no administrator rights, a portable zip, winget manifests attached to every release, and a weekly update check that can be turned off: the banner downloads the new version with a progress bar, checks it against the release checksums and installs it when you choose to restart.
 
@@ -233,7 +233,7 @@ A newer MSI replaces an older one in place. Uninstall from **Settings > Apps > I
 
 ### Portable zip
 
-Unzip `SSWriter-<version>-x64-portable.zip` anywhere and run `SSWriter.exe`. The empty `portable` file next to the executable makes SS Writer keep its settings and data in a `data` folder beside it, so it can live on a USB drive. The zip registers nothing: file associations, the folder context menu entry and the preview pane come with the MSI.
+Unzip `SSWriter-<version>-x64-portable.zip` anywhere and run `SSWriter.exe`. The empty `portable` file next to the executable makes SS Writer keep its settings and data in a `data` folder beside it, so it can live on a USB drive; it starts with an empty document and creates no folder in Documents. The zip registers nothing: file associations, the folder context menu entry and the preview pane come with the MSI.
 
 ### Verify a download
 

@@ -14,7 +14,7 @@ use ssw_core::settings::{ExportFormat, ExportSettings, PageSize};
 use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::canvas::{Canvas, Dash};
 use crate::geometry::{Color, Point, Rect, Size};
-use crate::input::{Event, vk};
+use crate::input::{Event, Modifiers, vk};
 use crate::text::FontWeight;
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use crate::widgets::anim::Motion;
@@ -24,7 +24,7 @@ use crate::widgets::list::{ListEvent, ListView, SelectionMode};
 use crate::widgets::textbox::TextBox;
 use crate::widgets::toggle::ToggleSwitch;
 use crate::widgets::{
-    CONTROL_HEIGHT, Control, FONT_SIZE, SharedClipboard, paint_overlay, ui_style,
+    CONTROL_HEIGHT, Control, FONT_SIZE, SharedClipboard, paint_overlay, step_focus, ui_style,
 };
 
 use super::settings::fields::{FieldId, display_number};
@@ -570,9 +570,23 @@ impl Widget for ExportDialog {
         for button in self.buttons_mut() {
             result = result.or(forward(button, cx, e));
         }
-        let dismiss = matches!(e, Event::Key(key)
-            if key.is_down && key.vk == vk::ESCAPE && key.mods.is_empty())
-            && !result.handled;
+        let mut dismiss = false;
+        if let Event::Key(key) = e
+            && key.is_down
+            && !result.handled
+        {
+            let plain = key.mods.is_empty();
+            dismiss = plain && key.vk == vk::ESCAPE;
+            if key.vk == vk::TAB && (plain || key.mods == Modifiers::SHIFT) {
+                // The dialog is modal: Tab stays in it.
+                let mut stops = vec![self.formats.id()];
+                stops.extend(self.form.ids());
+                stops.extend([self.cancel.id(), self.export.id()]);
+                step_focus(cx.focus, &stops, plain);
+                cx.invalidate(self.bounds);
+                result = EventResult::handled();
+            }
+        }
         self.harvest(cx);
         if dismiss && self.open {
             self.finish(cx, ExportEvent::Cancel);

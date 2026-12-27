@@ -79,7 +79,8 @@ pub(super) struct Marker {
     pub(super) lettered: bool,
 }
 
-/// Interprets marker text: a bullet glyph (no trailing delimiter) or `1.`/`1)`/`(1)`/`a.`/`iv)`.
+/// Interprets marker text: a bullet glyph (no digits, no trailing delimiter) or
+/// `1`/`1.`/`1)`/`(1)`/`a.`/`iv)`.
 pub(super) fn parse_marker(text: &str) -> Marker {
     let bullet = Marker {
         ordered: false,
@@ -91,6 +92,8 @@ pub(super) fn parse_marker(text: &str) -> Marker {
         (stem, false)
     } else if let Some(stem) = text.strip_suffix(')') {
         (stem.strip_prefix('(').unwrap_or(stem), true)
+    } else if is_number(text) {
+        (text, false)
     } else {
         return bullet;
     };
@@ -213,6 +216,7 @@ mod tests {
         let table = [
             ("1.", marker(true, false, 1, false)),
             ("12)", marker(true, true, 12, false)),
+            ("7", marker(true, false, 7, false)),
             ("(3)", marker(true, true, 3, false)),
             ("1.2.4.", marker(true, false, 4, false)),
             ("a)", marker(true, true, 1, true)),

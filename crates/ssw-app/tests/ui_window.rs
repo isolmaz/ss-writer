@@ -19,12 +19,15 @@ use ssw_app::ui::shell_view::ShellAction;
 use ssw_core::command::CommandId;
 use ssw_core::text::TextRange;
 use ssw_io::net::{Http, ScriptedHttp};
+use ssw_ui::access::{AccessAction, Role};
 use ssw_ui::editor::EditorEvent;
 use ssw_ui::editor::blocks_media::MediaEvent;
 use ssw_ui::geometry::Point;
-use ssw_ui::input::{Modifiers, PointerEvent, PointerEventKind, PointerType};
+use ssw_ui::input::{Modifiers, PointerEvent, PointerEventKind, PointerType, vk};
 use ssw_ui::services::MemoryClipboard;
 use ssw_ui::shell::titlebar::{MenuKind, TitleEvent};
+use ssw_ui::text::MonoTextEngine;
+use ssw_ui::widgets::Control;
 use ssw_win::com::{ComGuard, WinError};
 use ssw_win::dmanip::wheel_scroll_lines;
 use ssw_win::dragdrop::OleGuard;
@@ -38,8 +41,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Shell::{TBPF_NOPROGRESS, TBPF_NORMAL, TBPFLAG};
 use windows::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetWindowRect, HMENU,
-    MF_BYPOSITION, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POINTERDOWN, WM_RBUTTONDOWN, WM_SETTINGCHANGE,
+    MF_BYPOSITION, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POINTERDOWN,
+    WM_RBUTTONDOWN, WM_SETTINGCHANGE,
 };
 
 /// The key code of End.
@@ -893,5 +897,76 @@ fn the_taskbar_button_shows_its_progress_again_when_the_taskbar_recreates_it() {
         app.pump();
         assert_eq!(app.exit_code(), Some(0));
         assert_eq!(*calls.borrow(), [Call::State(TBPF_NOPROGRESS.0)]);
+    });
+}
+
+#[test]
+fn a_button_of_the_window_acts_when_space_is_released() {
+    with_window("hello", |app, _| {
+        let hwnd = first_window_hwnd(app);
+        let cell = app.controller().windows()[0].clone();
+        // The first event gives the keyboard to the editor; then the button takes it.
+        send_message(hwnd, WM_KEYDOWN, VK_END, 0);
+        {
+            let engine = MonoTextEngine::default();
+            let mut view = cell.view.borrow_mut();
+            let tree = view.access_tree(&engine, "SS Writer");
+            let button = tree
+                .nodes()
+                .iter()
+                .find(|node| node.role == Role::Button && node.name == "New tab")
+                .expect("the new-tab button")
+                .id;
+            view.perform_access(button, &AccessAction::Focus, &engine);
+            assert_eq!(view.focused_widget(), Some(button));
+        }
+        let tabs = || cell.view.borrow().tabs().len();
+        send_message(hwnd, WM_KEYDOWN, usize::from(vk::SPACE), 0);
+        app.pump();
+        assert_eq!(tabs(), 1, "the key is still down");
+        send_message(hwnd, WM_KEYUP, usize::from(vk::SPACE), 0);
+        app.pump();
+        assert_eq!(tabs(), 2);
+    });
+}
+
+#[test]
+fn a_tab_drag_ends_when_the_window_loses_the_mouse_capture() {
+    with_window("hello", |app, _| {
+        let hwnd = first_window_hwnd(app);
+        let cell = app.controller().windows()[0].clone();
+        app.controller().run_command(cell.id, CommandId::TabNew);
+        app.pump();
+        // An event lays the two tabs out.
+        send_message(hwnd, WM_KEYDOWN, VK_END, 0);
+        let middle = |index: usize| -> isize {
+            let view = cell.view.borrow();
+            let tree = view.access_tree(&MonoTextEngine::default(), "SS Writer");
+            let strip = tree.node(view.titlebar().tabs().id()).unwrap();
+            let at = tree.node(strip.children[index]).unwrap().bounds.center();
+            let scale = view.layout().scale();
+            (((at.y * scale) as isize) << 16) | (at.x * scale) as isize
+        };
+        let (first, second) = (middle(0), middle(1));
+        let keys = || -> Vec<u64> {
+            cell.view
+                .borrow()
+                .tabs()
+                .iter()
+                .map(|tab| tab.key)
+                .collect()
+        };
+        let before = keys();
+        let shown_at = |key: u64| cell.view.borrow().titlebar().tabs().index_of(key);
+        send_message(hwnd, WM_LBUTTONDOWN, 1, first);
+        send_message(hwnd, WM_MOUSEMOVE, 1, second);
+        assert_eq!(shown_at(before[0]), Some(1), "the tab follows the mouse");
+        send_message(hwnd, WM_CAPTURECHANGED, 0, 0);
+        assert_eq!(shown_at(before[0]), Some(0), "and goes back");
+        send_message(hwnd, WM_MOUSEMOVE, 0, second);
+        send_message(hwnd, WM_LBUTTONUP, 0, second);
+        app.pump();
+        assert_eq!(shown_at(before[0]), Some(0));
+        assert_eq!(keys(), before);
     });
 }

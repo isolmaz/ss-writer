@@ -300,8 +300,8 @@ fn rich_markdown_survives_a_write_read_round_trip() {
     assert!(md.contains("~~strike~~"), "{md}");
     assert!(md.contains("[link](https://example.com/a)"), "{md}");
     assert!(md.contains("- one\n- two"), "{md}");
-    // Adjacent lists alternate their delimiter so they stay separate lists.
-    assert!(md.contains("- one\n- two\n1) first\n2) second"), "{md}");
+    // A list of the other kind does not continue the one above it.
+    assert!(md.contains("- one\n- two\n1. first\n2. second"), "{md}");
     assert!(md.contains("| A | B |\n| --- | ---: |"), "{md}");
     assert!(md.contains("| 1 | 2 |"), "{md}");
     assert!(
@@ -310,6 +310,76 @@ fn rich_markdown_survives_a_write_read_round_trip() {
     );
     assert_eq!(result.assets.len(), 1);
     assert_eq!(result.assets[0].bytes, png(20, 10));
+}
+
+#[test]
+fn structure_is_the_same_after_export_and_import() {
+    let sources = [
+        // a second paragraph after a nested list belongs to the outer item
+        "- a\n  - b\n\n  more\n- c\n",
+        "3. x\n4. y\n\n   z\n5. w\n",
+        "- [ ] open\n- [x] done\n- plain\n",
+        "- `cmd`\n\n# `head`\n\n> `quote`\n",
+        "```\n\tcode\n\nend\n```\n\ntext\n\n---\n\nend\n",
+        "=={orange}x== and ==y==\n",
+        "# A  b\n\n# A b\n\n[one](#a-b) [two](#a-b-1)\n",
+        "x[^1]\n\n[^1]: 2019\\. [a](http://a.org)\n",
+        "| k | v |\n| --- | --- |\n| `a\\\\|b` `c\\|d` | x\\|y \\\\\\|z |\n",
+    ];
+    for source in sources {
+        let bytes = export(source, &ExportOptions::default());
+        let markdown = import_docx(&bytes, "s").unwrap().markdown;
+        assert_eq!(markdown, source);
+    }
+}
+
+#[test]
+fn a_lone_picture_stays_in_its_quote_item_and_footnote() {
+    let source = |[quoted, item, further, note]: [&str; 4]| {
+        format!("> {quoted}\n\n- {item}\n\n  {further}\n\nx[^1]\n\n[^1]: {note}\n")
+    };
+    let bytes = export(
+        &source(["<img src=\"pic.png\" alt=\"a\">"; 4]),
+        &ExportOptions::default(),
+    );
+    assert_eq!(
+        import_docx(&bytes, "s").unwrap().markdown,
+        source([
+            "![a|20](s_assets/image-1.png)",
+            "![a|20](s_assets/image-2.png)",
+            "![a|20](s_assets/image-3.png)",
+            "![a|20](s_assets/image-4.png)",
+        ])
+    );
+}
+
+#[test]
+fn links_to_headings_survive_export_and_import() {
+    // The anchors are those of GitHub: the alternative text of a picture and the source of an
+    // equation count. The heading in the quote is not in the outline of the editor, but the file
+    // format has no quoted headings: it comes back in front of the other two.
+    let source = "# ![Logo](pic.png)\n\n# E $x^2$\n\n> # T\n\n# T\n\n# T\n\n\
+                  [a](#logo) [b](#e-x2) [c](#t) [d](#t-1)\n";
+    let links = "[a](#logo) [b](#e-x2) [c](#t-1) [d](#t-2)\n";
+    let bytes = export(source, &ExportOptions::default());
+    let markdown = import_docx(&bytes, "s").unwrap().markdown;
+    assert!(markdown.ends_with(links), "{markdown}");
+    assert!(
+        markdown.starts_with("# ![Logo|20](s_assets/image-1.png)\n"),
+        "{markdown}"
+    );
+}
+
+#[test]
+fn a_picture_is_described_by_the_text_of_its_markdown() {
+    // GitHub gives the pictures the alternative texts `foo b` and `a|300`.
+    let source = "![*foo* `b`](pic.png)\n\n| ![a\\\\|300](pic.png) |\n| --- |\n";
+    let bytes = export(source, &ExportOptions::default());
+    assert_eq!(
+        import_docx(&bytes, "s").unwrap().markdown,
+        "![foo b|20](s_assets/image-1.png)\n\n\
+         | ![a\\\\|300\\|20](s_assets/image-2.png) |\n| --- |\n"
+    );
 }
 
 #[test]

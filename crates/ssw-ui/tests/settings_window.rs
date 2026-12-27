@@ -418,6 +418,8 @@ fn refused_values_keep_the_setting_and_show_a_message_until_fixed() {
         ),
         (FieldId::LineHeight, "0.5", "Enter a value from 1 to 3."),
         (FieldId::ExportMargin, "-1", "Enter a value from 0 to 100."),
+        // The limits of the editor's zoom.
+        (FieldId::ZoomPercent, "450", "Enter a value from 50 to 400."),
     ];
     for (field, text, message) in refused {
         let (mut window, mut host) = open(Settings::default(), field.section());
@@ -763,6 +765,55 @@ fn open_drop_downs_stay_in_view() {
 }
 
 #[test]
+fn a_drop_down_on_the_last_row_is_fully_reachable() {
+    let (mut window, mut host) = open(Settings::default(), SettingsSection::Export);
+    let name = label(FieldId::ExportDefaultFormat);
+    let closed = host.control(&window, &name).bounds;
+    host.click(&mut window, closed.center());
+    let opened = host.control(&window, &name);
+    assert_eq!(opened.state.expanded, Some(true));
+    assert!(!opened.state.offscreen);
+    // The last of the rows the pop-up shows at once.
+    let last_row = localizer().text("settings-opt-format-rtf");
+    let last_bottom = |host: &Host, window: &SettingsWindow| {
+        let row = host.node(window, Role::ListItem, &last_row);
+        row.bounds.bottom()
+    };
+    assert!(last_bottom(&host, &window) <= WINDOW.bottom());
+    // The page scrolls to the end of the pop-up again after the user scrolled away from it.
+    let beside = Point::new(300.0, 100.0);
+    host.wheel(&mut window, beside, 1000.0);
+    assert!(last_bottom(&host, &window) > WINDOW.bottom());
+    host.wheel(&mut window, beside, -1000.0);
+    assert!(last_bottom(&host, &window) <= WINDOW.bottom());
+    // Closing the pop-up leaves no empty space below the page.
+    host.key(&mut window, vk::ESCAPE, Modifiers::NONE);
+    assert_eq!(host.control(&window, &name).bounds, closed);
+}
+
+#[test]
+fn assistive_technology_picks_a_row_of_an_open_drop_down() {
+    let (mut window, mut host) = open(Settings::default(), SettingsSection::Editor);
+    let indent = label(FieldId::ListIndent);
+    let node = host.control(&window, &indent);
+    assert!(host.perform(&mut window, node.id, AccessAction::Expand));
+    let option = host
+        .tree(&window)
+        .nodes()
+        .iter()
+        .find(|n| n.role == Role::ListItem && n.name == "4 spaces")
+        .map(|n| n.id)
+        .expect("popup rows are exposed");
+    assert!(host.perform(&mut window, option, AccessAction::Select));
+    assert_eq!(
+        format!("{:?}", window.settings().editor.list_indent),
+        "Four"
+    );
+    let closed = host.control(&window, &indent);
+    assert_eq!(closed.state.expanded, Some(false));
+}
+
+#[test]
 fn the_window_can_be_shown_in_another_language() {
     let translated = SETTINGS_FTL
         .replace(
@@ -778,6 +829,28 @@ fn the_window_can_be_shown_in_another_language() {
     let node = host.control(&window, "Otomatik kaydet");
     assert_eq!(node.state.toggle, toggle_state(true));
     assert_eq!(window.section(), SettingsSection::General);
+}
+
+#[test]
+fn the_keyboard_stays_on_its_control_when_the_settings_or_the_language_change() {
+    let (mut window, mut host) = open(Settings::default(), SettingsSection::General);
+    let autosave = label(FieldId::Autosave);
+    let id = host.focus_control(&mut window, &autosave).id;
+    window.set_settings(window.settings().clone());
+    host.layout(&mut window);
+    let applied = host.control(&window, &autosave);
+    assert_eq!(applied.id, id);
+    assert!(applied.state.focused);
+    window.relocalize(localizer());
+    host.layout(&mut window);
+    assert!(host.control(&window, &autosave).state.focused);
+
+    let pages = localizer().text("settings-nav");
+    let nav = host.node(&window, Role::List, &pages).id;
+    assert!(host.perform(&mut window, nav, AccessAction::Focus));
+    window.relocalize(localizer());
+    host.layout(&mut window);
+    assert!(host.focus.is_focused(nav));
 }
 
 #[test]

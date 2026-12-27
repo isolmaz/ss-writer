@@ -86,7 +86,7 @@ banner-import-message =
        *[other] { $count } things could not be represented
     }
 banner-remote-images-title = Remote images are loaded
-banner-remote-images-message = Pictures from the web are shown in this document.
+banner-remote-images-message = Images from the web are shown in this document.
 banner-dont-load-remote-images = Don't load remote images
 banner-recovery-title = Recovered unsaved work
 banner-recovery-message = SS Writer closed unexpectedly. Restore the recovered text?

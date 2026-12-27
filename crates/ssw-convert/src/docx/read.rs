@@ -4,9 +4,14 @@ use std::collections::HashMap;
 
 use ssw_core::markdown::ast::HighlightColor;
 
-use crate::assets::picture_extension;
-use crate::doc::md::flank;
+use crate::assets::{is_unsafe_link, picture_extension};
+use crate::doc::fields::{Hyperlink, hyperlink};
+use crate::doc::md::{
+    self, MAX_NUMBER, OpenItem, escape_heading, escape_pipes, flank, image_markdown,
+    interrupts_paragraph, longest_backtick_run, md_dest, place_item,
+};
 use crate::import::{Asset, ImportError, ImportResult, LossKind, fit_table};
+use crate::odt::slug::HeadingLinks;
 use crate::omml;
 use crate::ooxml::{
     Container, EMU_PER_PX, Element, Ns, Package, PackageError, Relationships, on_off,
@@ -85,8 +90,9 @@ fn mark_close(level: usize) -> &'static str {
     }
 }
 
+/// White space of a run. Tabs become spaces only when text is written, so that code keeps them.
 fn is_space(c: char) -> bool {
-    c == ' ' || c == '\u{a0}'
+    matches!(c, ' ' | '\u{a0}' | '\t')
 }
 
 fn wrap_mark(open: &str, close: &str, inner: &str) -> String {
@@ -136,49 +142,22 @@ fn escape_text(text: &str) -> String {
         if escape {
             out.push('\\');
         }
-        out.push(c);
+        out.push(if c == '\t' { ' ' } else { c });
     }
     out
 }
 
 fn code_span(text: &str) -> String {
-    let text = text.replace('\n', " ");
+    let text = text.replace(['\n', '\t'], " ");
     if text.is_empty() {
         return String::new();
     }
-    let mut longest = 0;
-    let mut run = 0;
-    for c in text.chars() {
-        if c == '`' {
-            run += 1;
-            longest = longest.max(run);
-        } else {
-            run = 0;
-        }
-    }
-    let fence = "`".repeat(longest + 1);
+    let fence = "`".repeat(longest_backtick_run(&text) + 1);
     if text.starts_with(['`', ' ']) || text.ends_with(['`', ' ']) {
         format!("{fence} {text} {fence}")
     } else {
         format!("{fence}{text}{fence}")
     }
-}
-
-/// Link destination, in angle brackets when it contains characters that end a bare destination.
-fn md_dest(dest: &str) -> String {
-    if !dest.is_empty() && !dest.contains([' ', '(', ')', '<', '>', '\n', '\t']) {
-        return dest.to_string();
-    }
-    let encoded: String = dest
-        .chars()
-        .map(|c| match c {
-            '<' => "%3C".to_string(),
-            '>' => "%3E".to_string(),
-            '\n' | '\t' => "%20".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
-    format!("<{encoded}>")
 }
 
 /// `(format, text, is_text)` of one inline node: text keeps its format and is escaped when the
@@ -192,28 +171,14 @@ fn render_item(inl: &Inl) -> (Fmt, String, bool) {
         Inl::Link { url, children } => {
             markdown(format!("[{}]({})", render_inlines(children), md_dest(url)))
         }
-        Inl::Image { alt, dest, width } => {
-            let alt = alt.replace(['\n', '\r'], " ");
-            let alt = alt
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]")
-                .replace('|', "\\|");
-            markdown(match width {
-                Some(w) => format!("![{alt}|{w}]({})", md_dest(dest)),
-                None => format!("![{alt}]({})", md_dest(dest)),
-            })
-        }
+        Inl::Image { alt, dest, width } => markdown(image_markdown(alt, dest, *width)),
         Inl::NoteRef(label) => markdown(format!("[^{label}]")),
-        // `Converter::math` only creates equations whose trimmed text is not empty
-        Inl::Math { tex, display } => {
-            let tex = tex.trim();
-            markdown(if *display {
-                format!("$${tex}$$")
-            } else {
-                format!("${tex}$")
-            })
-        }
+        // `Converter::math` only creates equations with trimmed text that is not empty
+        Inl::Math { tex, display } => markdown(if *display {
+            format!("$${tex}$$")
+        } else {
+            format!("${tex}$")
+        }),
         Inl::Raw(raw) => markdown(raw.clone()),
     }
 }
@@ -362,11 +327,16 @@ fn escape_line_start(line: &str) -> String {
     let blank_or_end = |n: usize| after(n).is_none_or(|c| c == ' ');
     let hashes = chars.iter().take_while(|c| **c == '#').count();
     let digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
+    // a rule, the underline of a heading or the delimiter row of a table
+    let ruled = line.contains(['-', '='])
+        && chars
+            .iter()
+            .all(|c| matches!(c, '-' | '=' | ':' | '|' | ' '));
     let escape_first = match first {
         Some('#') => hashes <= 6 && blank_or_end(hashes),
         Some('>') => true,
-        Some('-' | '+') => blank_or_end(1) || line.starts_with("---"),
-        _ => false,
+        Some('-' | '+') => ruled || blank_or_end(1),
+        _ => ruled,
     };
     if escape_first {
         return format!("\\{line}");
@@ -396,36 +366,23 @@ fn flatten_breaks(rendered: &str) -> String {
     rendered.replace("\\\n", " ").replace('\n', " ")
 }
 
-fn escape_heading(text: &str) -> String {
-    match text.strip_suffix('#') {
-        Some(rest) => format!("{rest}\\#"),
-        None => text.to_string(),
-    }
-}
-
-/// GitHub-style heading anchor.
-pub(super) fn slugify(text: &str) -> String {
-    let mut slug = String::new();
-    for c in text.to_lowercase().chars() {
-        if c.is_alphanumeric() || c == '-' || c == '_' {
-            slug.push(c);
-        } else if c.is_whitespace() {
-            slug.push('-');
-        }
-    }
-    slug
-}
-
-fn plain_code_text(inlines: &[Inl]) -> String {
-    let mut out = String::new();
+/// Splits a code paragraph into its text and the nodes a code block cannot hold.
+fn split_code(inlines: Vec<Inl>) -> (String, Vec<Inl>) {
+    let mut code = String::new();
+    let mut rest = Vec::new();
     for inl in inlines {
         match inl {
-            Inl::Text { text, .. } => out.push_str(text),
-            Inl::Break => out.push('\n'),
-            _ => {}
+            Inl::Text { text, .. } => code.push_str(&text),
+            Inl::Break => code.push('\n'),
+            Inl::Link { children, .. } => {
+                let (text, inner) = split_code(children);
+                code.push_str(&text);
+                rest.extend(inner);
+            }
+            other => rest.push(other),
         }
     }
-    out
+    (code, rest)
 }
 
 fn has_visible(inlines: &[Inl]) -> bool {
@@ -436,6 +393,15 @@ fn has_visible(inlines: &[Inl]) -> bool {
     })
 }
 
+/// `inlines` without the white space and line breaks at both ends. A hard break needs text behind
+/// it: at the end of a paragraph its backslash would be read as text.
+fn trim_blank(inlines: &[Inl]) -> &[Inl] {
+    let visible = |inl: &Inl| has_visible(std::slice::from_ref(inl));
+    let start = inlines.iter().position(visible).unwrap_or(0);
+    let end = inlines.iter().rposition(visible).map_or(0, |last| last + 1);
+    &inlines[start..end]
+}
+
 // ---------------------------------------------------------------------------------------------
 // Blocks
 // ---------------------------------------------------------------------------------------------
@@ -444,7 +410,11 @@ fn has_visible(inlines: &[Inl]) -> bool {
 enum Block {
     Heading(u8, String),
     Para(String),
-    Item(String),
+    /// A list item with its marker and indentation; a blank line precedes it when it is `apart`.
+    Item {
+        text: String,
+        apart: bool,
+    },
     Quote(String),
     Code(String),
     Math(String),
@@ -474,7 +444,7 @@ fn render_blocks(blocks: &[Block]) -> String {
     for block in blocks {
         let text = match block {
             Block::Heading(level, text) => format!("{} {text}", "#".repeat(usize::from(*level))),
-            Block::Para(text) | Block::Item(text) | Block::Table(text) => text.clone(),
+            Block::Para(text) | Block::Item { text, .. } | Block::Table(text) => text.clone(),
             Block::Quote(text) => text
                 .split('\n')
                 .map(|line| {
@@ -487,10 +457,8 @@ fn render_blocks(blocks: &[Block]) -> String {
                 .collect::<Vec<_>>()
                 .join("\n"),
             Block::Code(text) => {
-                let mut fence = "```".to_string();
-                while text.contains(&fence) {
-                    fence.push('`');
-                }
+                let text = text.trim_end_matches('\n');
+                let fence = "`".repeat(longest_backtick_run(text).max(2) + 1);
                 format!("{fence}\n{text}\n{fence}")
             }
             Block::Math(tex) => format!("$$\n{tex}\n$$"),
@@ -504,7 +472,10 @@ fn render_blocks(blocks: &[Block]) -> String {
             Block::PageBreak => "<!-- pagebreak -->".to_string(),
         };
         if let Some(prev) = previous {
-            let tight = matches!((prev, block), (Block::Item(_), Block::Item(_)));
+            let tight = matches!(
+                (prev, block),
+                (Block::Item { .. }, Block::Item { apart: false, .. })
+            );
             out.push_str(if tight { "\n" } else { "\n\n" });
         }
         out.push_str(&text);
@@ -528,7 +499,7 @@ fn split_inlines(inlines: Vec<Inl>) -> Vec<Piece> {
         let special = match &inl {
             Inl::PageBreak => Some(Piece::PageBreak),
             Inl::Rule => Some(Piece::Rule),
-            Inl::Math { tex, display: true } => Some(Piece::DisplayMath(tex.trim().to_string())),
+            Inl::Math { tex, display: true } => Some(Piece::DisplayMath(tex.clone())),
             _ => None,
         };
         match special {
@@ -567,6 +538,19 @@ struct Field {
     in_result: bool,
     para: usize,
     result_start: usize,
+    /// Index of the field whose instruction the text at this point belongs to: this field until
+    /// its result starts, then `outer`.
+    instruction: Option<usize>,
+    /// `instruction` of the enclosing field.
+    outer: Option<usize>,
+}
+
+/// The content of the text boxes of a paragraph; it follows the paragraph.
+#[derive(Default)]
+struct Boxed {
+    blocks: Vec<Block>,
+    /// `Converter::open_items` for the text behind the boxes.
+    open_items: Vec<OpenItem>,
 }
 
 type Media<'m> = &'m mut dyn FnMut(&str) -> Option<Vec<u8>>;
@@ -576,17 +560,18 @@ struct Converter<'m> {
     media: Media<'m>,
     result: ImportResult,
     counters: Counters,
-    anchors: HashMap<String, String>,
-    images: HashMap<String, String>,
+    links: HeadingLinks,
+    /// Asset path of every picture part met so far; `None` for a part that cannot be read.
+    images: HashMap<String, Option<String>>,
     image_count: usize,
-    note_count: usize,
-    note_defs: Vec<String>,
+    /// `(is an endnote, id)` of the referenced notes; their numbers are the positions plus one.
+    notes: Vec<(bool, String)>,
+    note_numbers: HashMap<(bool, String), usize>,
     fields: Vec<Field>,
     para_seq: usize,
-    pending: Vec<Block>,
-    list_run: usize,
-    last_list: Option<String>,
-    list_widths: Vec<usize>,
+    pending: Boxed,
+    /// The items the next list item can continue or nest in.
+    open_items: Vec<OpenItem>,
     in_cell: bool,
     cells_used: usize,
 }
@@ -601,36 +586,52 @@ fn choice(alternate: &Element) -> Option<&Element> {
         .or_else(|| alternate.child(Ns::Mc, "Fallback"))
 }
 
-/// Outermost `w:txbxContent` elements below `el`.
-fn text_boxes<'a>(el: &'a Element, out: &mut Vec<&'a Element>) {
+/// The outermost elements `name` below `el`. Text boxes are not searched: their content is
+/// converted on its own.
+fn find_outside_boxes<'a>(el: &'a Element, ns: Ns, name: &str, out: &mut Vec<&'a Element>) {
     for child in el.elements() {
-        if child.is(Ns::W, "txbxContent") {
+        if child.is(ns, name) {
             out.push(child);
-        } else {
-            text_boxes(child, out);
+        } else if !child.is(Ns::W, "txbxContent") {
+            find_outside_boxes(child, ns, name, out);
         }
     }
 }
 
-fn hyperlink_target(instr: &str) -> Option<String> {
-    let mut quoted = Vec::new();
-    let mut rest = instr;
-    while let Some(start) = rest.find('"') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('"') else { break };
-        quoted.push(&after[..end]);
-        rest = &after[end + 1..];
+/// The rows of a table or the cells of a row, also the ones inside content controls, custom XML
+/// and tracked insertions.
+fn members<'a>(parent: &'a Element, name: &str, out: &mut Vec<&'a Element>) {
+    for child in parent.elements().filter(|e| e.ns == Ns::W) {
+        match child.name.as_str() {
+            found if found == name => out.push(child),
+            "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => members(child, name, out),
+            _ => {}
+        }
     }
-    let target = if instr.contains("\\l") {
-        let anchor = quoted.last().copied().unwrap_or("");
-        let url = if quoted.len() >= 2 { quoted[0] } else { "" };
-        format!("{url}#{anchor}")
-    } else if let Some(url) = quoted.first() {
-        (*url).to_string()
-    } else {
-        instr.split_whitespace().nth(1).unwrap_or("").to_string()
-    };
-    (!target.is_empty() && target != "#").then_some(target)
+}
+
+/// Whether the paragraph has a line above or below it.
+fn has_border(ppr: &Element) -> bool {
+    let borders = ppr.child(Ns::W, "pBdr");
+    ["top", "bottom"].iter().any(|side| {
+        borders
+            .and_then(|b| b.child(Ns::W, side))
+            .and_then(val)
+            .is_some_and(|style| !matches!(style, "none" | "nil"))
+    })
+}
+
+/// Whether a tracked change deletes the paragraph mark.
+fn mark_deleted(ppr: Option<&Element>) -> bool {
+    ppr.and_then(|x| x.child(Ns::W, "rPr"))
+        .is_some_and(|mark| mark.child(Ns::W, "del").is_some())
+}
+
+fn push_link(url: Option<String>, children: Vec<Inl>, out: &mut Vec<Inl>) {
+    match url {
+        Some(url) if !children.is_empty() => out.push(Inl::Link { url, children }),
+        _ => out.extend(children),
+    }
 }
 
 const UNSUPPORTED_IMAGE_EXTENSIONS: [&str; 6] = ["emf", "wmf", "emz", "wmz", "pict", "wdp"];
@@ -653,17 +654,15 @@ impl<'m> Converter<'m> {
             media,
             result: ImportResult::default(),
             counters: Counters::default(),
-            anchors: HashMap::new(),
+            links: HeadingLinks::default(),
             images: HashMap::new(),
             image_count: 0,
-            note_count: 0,
-            note_defs: Vec::new(),
+            notes: Vec::new(),
+            note_numbers: HashMap::new(),
             fields: Vec::new(),
             para_seq: 0,
-            pending: Vec::new(),
-            list_run: 0,
-            last_list: None,
-            list_widths: Vec::new(),
+            pending: Boxed::default(),
+            open_items: Vec::new(),
             in_cell: false,
             cells_used: 0,
         }
@@ -675,7 +674,6 @@ impl<'m> Converter<'m> {
 
     /// Converts the `w:document` element.
     fn run(mut self, document: &Element) -> ImportResult {
-        self.scan_anchors(document);
         let mut blocks = Vec::new();
         if let Some(body) = document.child(Ns::W, "body") {
             self.blocks(body, &mut blocks);
@@ -683,15 +681,19 @@ impl<'m> Converter<'m> {
                 self.columns(sect);
             }
         }
-        let mut markdown = [render_blocks(&blocks), self.note_defs.join("\n\n")]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut parts = vec![render_blocks(&blocks)];
+        // a note can refer to further notes, which join the end of the list
+        while let Some((endnote, id)) = self.notes.get(parts.len() - 1).cloned() {
+            let body = self.note_text(&id, endnote);
+            let definition = format!("[^{}]: {body}", parts.len());
+            parts.push(definition.trim_end().to_string());
+        }
+        parts.retain(|part| !part.is_empty());
+        let mut markdown = parts.join("\n\n");
         if !markdown.is_empty() {
             markdown.push('\n');
         }
-        self.result.markdown = markdown;
+        self.result.markdown = self.links.resolve(&markdown);
         self.result
     }
 
@@ -706,57 +708,29 @@ impl<'m> Converter<'m> {
         }
     }
 
-    /// Maps bookmark names inside headings to the heading's anchor.
-    fn scan_anchors(&mut self, document: &Element) {
-        let mut used: HashMap<String, usize> = HashMap::new();
-        for p in document.descendants(Ns::W, "p") {
-            let ppr = p.child(Ns::W, "pPr");
-            let style = ppr
-                .and_then(|x| x.child(Ns::W, "pStyle"))
-                .and_then(val)
-                .unwrap_or("");
-            let outline = ppr
-                .and_then(|x| x.child(Ns::W, "outlineLvl"))
-                .and_then(val)
-                .and_then(|v| v.parse::<u8>().ok());
-            let level = match outline {
-                Some(o) => outline_to_level(o),
-                None => self.setup.styles.heading_level(style),
-            };
-            if level.is_none() {
-                continue;
-            }
-            let marks = p.descendants(Ns::W, "bookmarkStart");
-            if marks.is_empty() {
-                continue;
-            }
-            let text: String = p.descendants(Ns::W, "t").iter().map(|t| t.text()).collect();
-            let base = slugify(text.trim());
-            let count = used.entry(base.clone()).or_insert(0);
-            let slug = if *count == 0 {
-                base.clone()
-            } else {
-                format!("{base}-{count}")
-            };
-            *count += 1;
-            for mark in marks {
-                if let Some(name) = mark.attr_ns(Ns::W, "name") {
-                    self.anchors.insert(name.to_string(), slug.clone());
-                }
-            }
+    /// Heading level from the paragraph's outline level or else from its style.
+    fn heading_level(&self, ppr: Option<&Element>) -> Option<u8> {
+        let property = |name: &str| ppr.and_then(|x| x.child(Ns::W, name)).and_then(val);
+        match property("outlineLvl").and_then(|v| v.parse::<u8>().ok()) {
+            Some(outline) => outline_to_level(outline),
+            None => self
+                .setup
+                .styles
+                .heading_level(property("pStyle").unwrap_or("")),
         }
     }
 
-    fn anchor_url(&self, anchor: &str) -> String {
-        let slug = self.anchors.get(anchor).map_or(anchor, String::as_str);
-        format!("#{slug}")
-    }
-
-    /// Rewrites `#bookmark` destinations to heading anchors.
-    fn resolve_url(&self, url: String) -> String {
+    /// Destination of a link; one to a bookmark goes to the heading with the bookmark. `None` for a
+    /// link without a target and for one that would run script.
+    fn link_url(&mut self, link: &Hyperlink) -> Option<String> {
+        let url = link.external().unwrap_or_else(|| {
+            let anchor = link.anchor.as_deref().unwrap_or("");
+            format!("#{anchor}")
+        });
         match url.strip_prefix('#') {
-            Some(anchor) => self.anchor_url(anchor),
-            None => url,
+            Some("") => None,
+            Some(anchor) => Some(self.links.link(anchor)),
+            None => Some(url).filter(|url| !is_unsafe_link(url)),
         }
     }
 
@@ -800,11 +774,6 @@ impl<'m> Converter<'m> {
             .and_then(val)
             .unwrap_or("")
             .to_string();
-        let direct_num = ppr.and_then(read_num_pr);
-        let outline = ppr
-            .and_then(|x| x.child(Ns::W, "outlineLvl"))
-            .and_then(val)
-            .and_then(|v| v.parse::<u8>().ok());
         let justification = ppr.and_then(|x| x.child(Ns::W, "jc")).and_then(val);
         let page_break_before = ppr
             .and_then(|x| x.child(Ns::W, "pageBreakBefore"))
@@ -825,147 +794,259 @@ impl<'m> Converter<'m> {
         self.inline_children(p, &mut inlines, false);
         let pending = std::mem::take(&mut self.pending);
 
-        let level = match outline {
-            Some(o) => outline_to_level(o),
-            None => self.setup.styles.heading_level(&style),
-        };
-        let all_code = !inlines.is_empty()
+        let level = self.heading_level(ppr);
+        let is_quote = self.setup.styles.is_quote_paragraph(&style);
+        let num = self.paragraph_num(ppr, &style);
+        let plain = level.is_none() && num.is_none() && !is_quote;
+        let all_code = plain
+            && !inlines.is_empty()
             && inlines
                 .iter()
                 .all(|i| matches!(i, Inl::Text { fmt, .. } if fmt.code));
         let is_code = self.setup.styles.is_code_paragraph(&style) || all_code;
-        let is_quote = self.setup.styles.is_quote_paragraph(&style);
-        let num = match direct_num {
-            Some(n) => n,
-            None => self.setup.styles.num_ref(&style).flatten(),
-        };
         if !self.in_cell
             && matches!(justification, Some("center" | "right" | "end"))
             && has_visible(&inlines)
         {
             self.loss(LossKind::Alignment, 1);
         }
-        let inlines = Self::display_single_math(inlines);
+        let blank = !has_visible(&inlines) && !inlines.contains(&Inl::PageBreak);
+        if blank && ppr.is_some_and(has_border) {
+            push_block(out, Block::Rule);
+        } else if blank && !is_code && level.is_none() && !mark_deleted(ppr) {
+            // Word numbers an item without text as well
+            self.push_item(num.as_ref(), &style, "", out);
+        }
 
+        let mut bookmarks = Vec::new();
+        find_outside_boxes(p, Ns::W, "bookmarkStart", &mut bookmarks);
+        let mut names: Vec<String> = bookmarks
+            .iter()
+            .filter_map(|mark| mark.attr_ns(Ns::W, "name"))
+            .map(str::to_string)
+            .collect();
         let mut first_text = true;
-        for piece in split_inlines(inlines) {
+        for piece in split_inlines(Self::place_math(inlines, plain)) {
             match piece {
                 Piece::PageBreak => push_block(out, Block::PageBreak),
                 Piece::Rule => push_block(out, Block::Rule),
                 Piece::DisplayMath(tex) => push_block(out, Block::Math(tex)),
                 Piece::Inlines(list) => {
                     if !has_visible(&list) {
+                        // an empty line of code
+                        if is_code && let Some(Block::Code(code)) = out.last_mut() {
+                            code.push('\n');
+                        }
                         continue;
                     }
                     if is_code {
-                        push_block(out, Block::Code(plain_code_text(&list)));
+                        let (code, rest) = split_code(list);
+                        if !code.trim().is_empty() {
+                            push_block(out, Block::Code(code));
+                        }
+                        if has_visible(&rest) {
+                            push_block(out, Block::Para(render_inlines(&rest)));
+                        }
                         continue;
                     }
-                    let rendered = render_inlines(&list);
+                    let rendered = render_inlines(trim_blank(&list));
                     if let Some(level) = level {
                         let text = flatten_breaks(&rendered);
                         let text = escape_heading(text.trim_matches(is_space));
+                        let text = self.links.heading(std::mem::take(&mut names), &text);
                         push_block(out, Block::Heading(level, text));
-                        first_text = false;
                         continue;
                     }
                     // `has_visible` guarantees a character that no trimming removes
                     let text = escape_lines(&rendered);
                     if is_quote {
                         push_block(out, Block::Quote(text));
-                    } else if let Some(item) = self.list_item(num.as_ref(), &text, out, first_text)
-                    {
-                        push_block(out, item);
-                    } else {
+                        continue;
+                    }
+                    let is_item = first_text && self.push_item(num.as_ref(), &style, &text, out);
+                    if !is_item && !self.continue_item(ppr, &style, &text, out) {
                         push_block(out, Block::Para(text));
                     }
                     first_text = false;
                 }
             }
         }
-        for block in pending {
-            push_block(out, block);
+        if !pending.blocks.is_empty() {
+            self.push_boxed(pending, out);
         }
     }
 
-    /// A paragraph consisting only of one inline equation is a display equation.
-    fn display_single_math(inlines: Vec<Inl>) -> Vec<Inl> {
+    /// Puts the content of the text boxes behind their paragraph. A list right below an item would
+    /// join the list of that item, so it nests in the item.
+    fn push_boxed(&mut self, boxed: Boxed, out: &mut Vec<Block>) {
+        // the item above, unless it is empty: see `push_item`
+        let (mut nesting, above) = match out.last() {
+            Some(Block::Item { text, .. }) => (true, text.trim_start().contains(' ')),
+            _ => (false, false),
+        };
+        let pad = " ".repeat(self.open_items.last().map_or(0, |o| o.nested));
+        for (index, mut block) in boxed.blocks.into_iter().enumerate() {
+            match &mut block {
+                Block::Item { text, apart } if nesting => {
+                    if index == 0 {
+                        *apart = above && !interrupts_paragraph(text);
+                    }
+                    let lines = text.split('\n').map(|line| match line {
+                        "" => String::new(),
+                        line => format!("{pad}{line}"),
+                    });
+                    *text = lines.collect::<Vec<_>>().join("\n");
+                }
+                _ => nesting = false,
+            }
+            push_block(out, block);
+        }
+        if nesting {
+            md::nest_list(&mut self.open_items, boxed.open_items);
+        } else {
+            self.open_items = boxed.open_items;
+        }
+    }
+
+    /// The list a paragraph belongs to. Its own properties can name the list, remove the one of
+    /// the style, or only change the level of that one.
+    fn paragraph_num(&self, ppr: Option<&Element>, style: &str) -> Option<NumRef> {
+        if let Some(direct) = ppr.and_then(read_num_pr) {
+            return direct;
+        }
+        let mut num = self.setup.styles.num_ref(style).flatten()?;
+        let level = ppr
+            .and_then(|x| x.child(Ns::W, "numPr"))
+            .and_then(|x| x.child(Ns::W, "ilvl"))
+            .and_then(val)
+            .and_then(|v| v.parse::<u8>().ok());
+        if let Some(level) = level {
+            num.level = level.min(8);
+        }
+        Some(num)
+    }
+
+    /// A `plain` paragraph that consists only of one inline equation is a display equation. List
+    /// items, headings and quotes keep every equation in their text.
+    fn place_math(inlines: Vec<Inl>, plain: bool) -> Vec<Inl> {
         let visible = inlines
             .iter()
             .filter(|i| has_visible(std::slice::from_ref(i)))
             .count();
-        if visible != 1 {
-            return inlines;
-        }
         inlines
             .into_iter()
             .map(|inl| match inl {
-                Inl::Math { tex, .. } => Inl::Math { tex, display: true },
+                Inl::Math { tex, display } => Inl::Math {
+                    tex,
+                    display: plain && (display || visible == 1),
+                },
                 other => other,
             })
             .collect()
     }
 
-    /// The list item block for `text` when the paragraph is a list item.
-    fn list_item(
+    /// Adds an unnumbered paragraph of the style `List Paragraph` to the list item in front of it,
+    /// under whose text Word shows it. Returns false for any other paragraph.
+    fn continue_item(
         &mut self,
-        num: Option<&NumRef>,
+        ppr: Option<&Element>,
+        style: &str,
         text: &str,
-        out: &[Block],
-        first_text: bool,
-    ) -> Option<Block> {
-        let num = num.filter(|_| first_text)?;
-        let level = self.setup.numbering.level(&num.num_id, num.level)?;
-        if level.kind == Kind::None {
-            return None;
-        }
-        let previous_is_item = matches!(out.last(), Some(Block::Item(_)));
-        if !previous_is_item || self.last_list.as_deref() != Some(num.num_id.as_str()) {
-            self.list_run += 1;
-        }
-        self.last_list = Some(num.num_id.clone());
-        let parity = (self.list_run + 1) % 2;
-        let base = match level.kind {
-            Kind::Ordered => {
-                if !level.decimal {
-                    self.loss(LossKind::ListNumberingStyle, 1);
-                }
-                let number = self.counters.next(&num.num_id, num.level, level.start);
-                let delimiter = if parity == 0 { '.' } else { ')' };
-                format!("{number}{delimiter}")
-            }
-            _ => if parity == 0 { "-" } else { "*" }.to_string(),
+        out: &mut [Block],
+    ) -> bool {
+        let Some(Block::Item { text: item, .. }) = out.last_mut() else {
+            return false;
         };
-        let marker = match level.task() {
-            Some(true) => format!("{base} [x]"),
-            Some(false) => format!("{base} [ ]"),
-            None => base.clone(),
-        };
-        let depth = usize::from(num.level);
-        self.list_widths.truncate(depth);
-        while self.list_widths.len() < depth {
-            self.list_widths.push(2);
+        if !self.setup.styles.is_list_paragraph(style) {
+            return false;
         }
-        let indent: usize = self.list_widths.iter().sum();
-        let width = base.chars().count() + 1;
-        self.list_widths.push(width);
-        let pad = " ".repeat(indent);
-        let continuation = " ".repeat(indent + width);
-        let mut lines = text.split('\n');
-        let mut item = format!("{pad}{marker} {}", lines.next().unwrap_or(""));
-        for line in lines {
+        // the item above can be one of a text box, whose list has ended
+        self.open_items.pop_if(|o| o.closed);
+        if self.open_items.is_empty() {
+            return false;
+        }
+        // every list level is indented by another half inch
+        let indent = ppr.and_then(|x| x.child(Ns::W, "ind"));
+        let left = indent
+            .and_then(|i| i.attr_ns(Ns::W, "left").or(i.attr_ns(Ns::W, "start")))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(720);
+        let level = u8::try_from((left / 720).saturating_sub(1)).unwrap_or(u8::MAX);
+        let pad = " ".repeat(md::continue_item(&mut self.open_items, level));
+        item.push('\n');
+        for line in text.split('\n') {
             item.push('\n');
-            item.push_str(&continuation);
+            item.push_str(&pad);
             item.push_str(line);
         }
-        Some(Block::Item(item))
+        true
+    }
+
+    /// Appends the list item `text`; returns false when the paragraph is not a list item.
+    fn push_item(
+        &mut self,
+        num: Option<&NumRef>,
+        style: &str,
+        text: &str,
+        out: &mut Vec<Block>,
+    ) -> bool {
+        let Some(num) = num else { return false };
+        let numbering = &self.setup.numbering;
+        let Some(level) = numbering
+            .level(&num.num_id, num.level)
+            .filter(|level| level.kind != Kind::None)
+        else {
+            return false;
+        };
+        let number = (level.kind == Kind::Ordered).then(|| {
+            let restart = numbering.overrides_start(&num.num_id, num.level)
+                && self.counters.is_first(&num.num_id, num.level);
+            let definition = numbering.definition(&num.num_id).unwrap_or_default();
+            self.counters
+                .next(definition, num.level, level.start, restart)
+                .min(MAX_NUMBER)
+        });
+        let depth = num.level.max(self.setup.styles.list_depth(style));
+        if level.kind == Kind::Ordered && !level.decimal {
+            self.loss(LossKind::ListNumberingStyle, 1);
+        }
+        // the item above, unless it is empty: a nested list directly below it follows its text
+        let above = match out.last() {
+            Some(Block::Item { text, .. }) => text.trim_start().contains(' '),
+            _ => {
+                self.open_items.clear();
+                false
+            }
+        };
+        let nested = self.open_items.last().is_some_and(|o| o.level < depth);
+        // a box belongs to the list around it, whichever of the two lists for boxes it uses
+        let list = level.task().map_or(num.num_id.as_str(), |_| "");
+        let (indent, alternate) = place_item(&mut self.open_items, depth, number, list, 0);
+        let marker = match number {
+            Some(n) => format!("{n}{}", if alternate { ')' } else { '.' }),
+            None => if alternate { "*" } else { "-" }.to_string(),
+        };
+        let continuation = " ".repeat(indent + marker.len() + 1);
+        let mut item = format!("{}{marker} ", &continuation[..indent]);
+        item.push_str(match level.task() {
+            Some(true) => "[x] ",
+            Some(false) => "[ ] ",
+            None => "",
+        });
+        for (index, line) in text.split('\n').enumerate() {
+            if index > 0 {
+                item.push('\n');
+                item.push_str(&continuation);
+            }
+            item.push_str(line);
+        }
+        let text = item.trim_end().to_string();
+        let apart = nested && above && !interrupts_paragraph(&text);
+        push_block(out, Block::Item { text, apart });
+        true
     }
 
     // ---- inline content ------------------------------------------------------------------------
-
-    fn in_instruction(&self) -> bool {
-        self.fields.last().is_some_and(|f| !f.in_result)
-    }
 
     fn inline_children(&mut self, parent: &Element, out: &mut Vec<Inl>, in_link: bool) {
         for child in parent.elements() {
@@ -1018,17 +1099,20 @@ impl<'m> Converter<'m> {
             return;
         }
         let raw = std::mem::take(text);
-        let cleaned = raw.replace(['\n', '\r', '\t'], " ");
+        let cleaned = raw.replace(['\n', '\r'], " ");
+        let mut fmt = fmt.clone();
+        if fmt.strike && fmt.underline {
+            // `~~` and `~` cannot nest
+            fmt.underline = false;
+            self.loss(LossKind::Underline, 1);
+        }
         if props.sup_sub == Some(true) {
             self.loss(LossKind::SubSuperscript, 1);
         }
         if props.colored || props.shaded {
             self.loss(LossKind::FontsAndColors, 1);
         }
-        out.push(Inl::Text {
-            text: cleaned,
-            fmt: fmt.clone(),
-        });
+        out.push(Inl::Text { text: cleaned, fmt });
     }
 
     fn run_content(&mut self, el: &Element, props: &RunProps, out: &mut Vec<Inl>, in_link: bool) {
@@ -1049,12 +1133,11 @@ impl<'m> Converter<'m> {
         let mut text = String::new();
         for child in el.elements() {
             match (child.ns, child.name.as_str()) {
-                (Ns::W, "t") => {
-                    if !self.in_instruction() {
-                        text.push_str(&child.text());
-                    }
-                }
-                (Ns::W, "tab" | "ptab") => text.push(' '),
+                (Ns::W, "t") => match self.fields.last().and_then(|f| f.instruction) {
+                    Some(index) => self.fields[index].instr.push_str(&child.text()),
+                    None => text.push_str(&child.text()),
+                },
+                (Ns::W, "tab" | "ptab") => text.push('\t'),
                 (Ns::W, "noBreakHyphen") => text.push('-'),
                 (Ns::W, "br" | "cr") => {
                     self.emit_text(&mut text, &fmt, props, out);
@@ -1086,7 +1169,7 @@ impl<'m> Converter<'m> {
                 }
                 (Ns::W, "drawing") => {
                     self.emit_text(&mut text, &fmt, props, out);
-                    self.drawing(child, out);
+                    self.drawing(child, out, in_link);
                 }
                 (Ns::W, "pict" | "object") => {
                     self.emit_text(&mut text, &fmt, props, out);
@@ -1114,15 +1197,21 @@ impl<'m> Converter<'m> {
 
     fn field_char(&mut self, el: &Element, out: &mut Vec<Inl>) {
         match el.attr_ns(Ns::W, "fldCharType") {
-            Some("begin") => self.fields.push(Field {
-                instr: String::new(),
-                in_result: false,
-                para: self.para_seq,
-                result_start: out.len(),
-            }),
+            Some("begin") => {
+                let outer = self.fields.last().and_then(|f| f.instruction);
+                self.fields.push(Field {
+                    instr: String::new(),
+                    in_result: false,
+                    para: self.para_seq,
+                    result_start: out.len(),
+                    instruction: Some(self.fields.len()),
+                    outer,
+                });
+            }
             Some("separate") => {
                 if let Some(field) = self.fields.last_mut() {
                     field.in_result = true;
+                    field.instruction = field.outer;
                     field.result_start = out.len();
                 }
             }
@@ -1136,79 +1225,67 @@ impl<'m> Converter<'m> {
     }
 
     fn finish_field(&mut self, field: &Field, out: &mut Vec<Inl>) {
-        let instr = field.instr.trim();
-        let kind = instr
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if kind == "HYPERLINK" {
-            if field.in_result
-                && field.para == self.para_seq
-                && field.result_start <= out.len()
-                && let Some(url) = hyperlink_target(instr)
-            {
-                let children = out.split_off(field.result_start);
-                if !children.is_empty() {
-                    let url = self.resolve_url(url);
-                    out.push(Inl::Link { url, children });
-                }
-            }
-        } else if !kind.is_empty() {
+        let Some(link) = hyperlink(&field.instr) else {
+            self.field_loss(&field.instr);
+            return;
+        };
+        if field.in_result && field.para == self.para_seq && field.result_start <= out.len() {
+            let children = out.split_off(field.result_start);
+            push_link(self.link_url(&link), children, out);
+        }
+    }
+
+    /// Reports a field whose result stays in the text without the field.
+    fn field_loss(&mut self, instr: &str) {
+        if let Some(kind) = instr.split_whitespace().next() {
+            let kind = kind.to_ascii_uppercase();
             self.result.record_loss(LossKind::Fields, 1, Some(kind));
         }
     }
 
     fn simple_field(&mut self, el: &Element, out: &mut Vec<Inl>, in_link: bool) {
-        let instr = el.attr_ns(Ns::W, "instr").unwrap_or("").trim().to_string();
-        let kind = instr
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let instr = el.attr_ns(Ns::W, "instr").unwrap_or("");
+        let link = hyperlink(instr);
         let mut children = Vec::new();
-        self.inline_children(el, &mut children, in_link || kind == "HYPERLINK");
-        if kind == "HYPERLINK"
-            && let Some(url) = hyperlink_target(&instr)
-            && !children.is_empty()
-        {
-            let url = self.resolve_url(url);
-            out.push(Inl::Link { url, children });
-            return;
+        self.inline_children(el, &mut children, in_link || link.is_some());
+        if link.is_none() {
+            self.field_loss(instr);
         }
-        if kind != "HYPERLINK" && !kind.is_empty() {
-            self.result.record_loss(LossKind::Fields, 1, Some(kind));
-        }
-        out.extend(children);
+        push_link(link.and_then(|l| self.link_url(&l)), children, out);
     }
 
     fn hyperlink(&mut self, el: &Element, out: &mut Vec<Inl>) {
         let mut children = Vec::new();
         self.inline_children(el, &mut children, true);
-        let anchor = el.attr_ns(Ns::W, "anchor");
-        let external = el
-            .attr_ns(Ns::R, "id")
-            .and_then(|id| self.setup.rels.get(id))
-            .map(|rel| rel.target.clone());
-        let url = match (external, anchor) {
-            (Some(target), Some(anchor)) => Some(format!("{target}#{anchor}")),
-            (Some(target), None) => Some(target),
-            (None, Some(anchor)) => Some(self.anchor_url(anchor)),
-            (None, None) => None,
+        let link = Hyperlink {
+            url: self.related_url(el),
+            anchor: el.attr_ns(Ns::W, "anchor").map(str::to_string),
         };
-        match url {
-            Some(url) if !children.is_empty() => out.push(Inl::Link { url, children }),
-            _ => out.extend(children),
-        }
+        push_link(self.link_url(&link), children, out);
+    }
+
+    /// Target of the relationship `r:id` of `el`; empty without one.
+    fn related_url(&self, el: &Element) -> String {
+        el.attr_ns(Ns::R, "id")
+            .and_then(|id| self.setup.rels.get(id))
+            .map(|rel| rel.target.clone())
+            .unwrap_or_default()
     }
 
     fn math(&mut self, el: &Element, display: bool, out: &mut Vec<Inl>) {
         match omml::to_latex(el) {
-            Ok(tex) => {
-                if !tex.trim().is_empty() {
-                    out.push(Inl::Math { tex, display });
+            Ok(tex) if tex.is_empty() => {}
+            Ok(tex) => match out.last_mut() {
+                // `$a$$b$` does not read as two equations.
+                Some(Inl::Math {
+                    tex: before,
+                    display: false,
+                }) if !display => {
+                    before.push(' ');
+                    before.push_str(&tex);
                 }
-            }
+                _ => out.push(Inl::Math { tex, display }),
+            },
             Err(_) => {
                 self.loss(LossKind::UnsupportedEquations, 1);
                 out.push(Inl::Raw("[equation]".to_string()));
@@ -1222,33 +1299,36 @@ impl<'m> Converter<'m> {
         let Some(id) = el.attr_ns(Ns::W, "id") else {
             return;
         };
-        let note = if endnote {
-            self.setup.endnotes.get(id)
-        } else {
-            self.setup.footnotes.get(id)
+        let note = (endnote, id.to_string());
+        let next = self.notes.len() + 1;
+        let number = *self.note_numbers.entry(note.clone()).or_insert(next);
+        if number == next {
+            self.notes.push(note);
         }
-        .cloned();
-        self.note_count += 1;
-        let label = self.note_count.to_string();
-        out.push(Inl::NoteRef(label.clone()));
-        let body = note
-            .map(|n| self.note_text(&n, endnote))
-            .unwrap_or_default();
-        self.note_defs
-            .push(format!("[^{label}]: {body}").trim_end().to_string());
+        out.push(Inl::NoteRef(number.to_string()));
     }
 
-    fn note_text(&mut self, note: &Element, endnote: bool) -> String {
-        let notes_rels = std::mem::take(if endnote {
+    /// Exchanges the relationships of the current part with the ones of a notes part.
+    fn swap_rels(&mut self, endnote: bool) {
+        let notes_rels = if endnote {
             &mut self.setup.endnote_rels
         } else {
             &mut self.setup.footnote_rels
-        });
-        let saved_rels = std::mem::replace(&mut self.setup.rels, notes_rels);
-        let saved_fields = std::mem::take(&mut self.fields);
-        let saved_seq = self.para_seq;
-        let saved_pending = std::mem::take(&mut self.pending);
-        let saved_cell = std::mem::replace(&mut self.in_cell, true);
+        };
+        std::mem::swap(&mut self.setup.rels, notes_rels);
+    }
+
+    fn note_text(&mut self, id: &str, endnote: bool) -> String {
+        let notes = if endnote {
+            &mut self.setup.endnotes
+        } else {
+            &mut self.setup.footnotes
+        };
+        let Some(note) = notes.remove(id) else {
+            return String::new();
+        };
+        self.swap_rels(endnote);
+        self.fields.clear();
         let mut paragraphs = Vec::new();
         for p in note.descendants(Ns::W, "p") {
             self.para_seq += 1;
@@ -1257,19 +1337,11 @@ impl<'m> Converter<'m> {
             let text = flatten_breaks(&render_inlines(&inlines));
             let text = text.trim_matches(is_space);
             if !text.is_empty() {
-                paragraphs.push(text.to_string());
+                paragraphs.push(escape_line_start(text));
             }
         }
-        self.fields = saved_fields;
-        self.para_seq = saved_seq;
-        self.pending = saved_pending;
-        self.in_cell = saved_cell;
-        let notes_rels = std::mem::replace(&mut self.setup.rels, saved_rels);
-        if endnote {
-            self.setup.endnote_rels = notes_rels;
-        } else {
-            self.setup.footnote_rels = notes_rels;
-        }
+        self.pending = Boxed::default();
+        self.swap_rels(endnote);
         paragraphs.join("\n\n    ")
     }
 
@@ -1277,10 +1349,11 @@ impl<'m> Converter<'m> {
 
     fn extract_image(&mut self, part: &str) -> Option<String> {
         if let Some(path) = self.images.get(part) {
-            return Some(path.clone());
+            return path.clone();
         }
         let Some(bytes) = (self.media)(part) else {
             self.loss(LossKind::CorruptParts, 1);
+            self.images.insert(part.to_string(), None);
             return None;
         };
         let ext = part
@@ -1304,7 +1377,7 @@ impl<'m> Converter<'m> {
             relative_path: path.clone(),
             bytes,
         });
-        self.images.insert(part.to_string(), path.clone());
+        self.images.insert(part.to_string(), Some(path.clone()));
         Some(path)
     }
 
@@ -1335,19 +1408,22 @@ impl<'m> Converter<'m> {
 
     fn text_box_blocks(&mut self, boxes: &[&Element]) {
         self.loss(LossKind::TextBoxes, boxes.len());
-        let saved = std::mem::take(&mut self.pending);
-        let mut blocks = Vec::new();
+        let mut boxed = std::mem::take(&mut self.pending);
+        std::mem::swap(&mut self.open_items, &mut boxed.open_items);
         for text_box in boxes {
-            self.blocks(text_box, &mut blocks);
+            self.blocks(text_box, &mut boxed.blocks);
+            // neither the next box nor the text around the boxes goes on with a list of this one
+            md::close_list(&mut self.open_items);
         }
-        self.pending = saved;
-        self.pending.extend(blocks);
+        std::mem::swap(&mut self.open_items, &mut boxed.open_items);
+        self.pending = boxed;
     }
 
-    fn drawing(&mut self, drawing: &Element, out: &mut Vec<Inl>) {
-        let blips = drawing.descendants(Ns::A, "blip");
+    fn drawing(&mut self, drawing: &Element, out: &mut Vec<Inl>, in_link: bool) {
+        let mut blips = Vec::new();
+        find_outside_boxes(drawing, Ns::A, "blip", &mut blips);
         let mut boxes = Vec::new();
-        text_boxes(drawing, &mut boxes);
+        find_outside_boxes(drawing, Ns::W, "txbxContent", &mut boxes);
         let frame = drawing
             .child(Ns::Wp, "inline")
             .or_else(|| drawing.child(Ns::Wp, "anchor"));
@@ -1369,11 +1445,19 @@ impl<'m> Converter<'m> {
         } else {
             None
         };
+        let url = properties
+            .and_then(|p| p.child(Ns::A, "hlinkClick"))
+            .filter(|_| !in_link)
+            .map(|click| Hyperlink {
+                url: self.related_url(click),
+                anchor: None,
+            })
+            .and_then(|link| self.link_url(&link));
         for blip in &blips {
             let embed = blip.attr_ns(Ns::R, "embed");
             let link = blip.attr_ns(Ns::R, "link");
             if let Some(image) = self.image_inline(embed, link, alt, width) {
-                out.push(image);
+                push_link(url.clone(), vec![image], out);
             }
         }
         if !boxes.is_empty() {
@@ -1388,9 +1472,10 @@ impl<'m> Converter<'m> {
     }
 
     fn pict(&mut self, pict: &Element, out: &mut Vec<Inl>) {
-        let images = pict.descendants(Ns::V, "imagedata");
+        let mut images = Vec::new();
+        find_outside_boxes(pict, Ns::V, "imagedata", &mut images);
         let mut boxes = Vec::new();
-        text_boxes(pict, &mut boxes);
+        find_outside_boxes(pict, Ns::W, "txbxContent", &mut boxes);
         for image in &images {
             let embed = image
                 .attr_ns(Ns::R, "id")
@@ -1421,6 +1506,23 @@ impl<'m> Converter<'m> {
 
     // ---- tables --------------------------------------------------------------------------------
 
+    /// The rows of a table without the ones that a tracked change deletes.
+    fn rows<'e>(&mut self, table: &'e Element) -> Vec<&'e Element> {
+        let changed = |row: &Element, change: &str| {
+            row.child(Ns::W, "trPr")
+                .is_some_and(|p| p.child(Ns::W, change).is_some())
+        };
+        let mut rows = Vec::new();
+        members(table, "tr", &mut rows);
+        let tracked = rows
+            .iter()
+            .filter(|row| changed(row, "ins") || changed(row, "del"))
+            .count();
+        self.loss(LossKind::TrackedChanges, tracked);
+        rows.retain(|row| !changed(row, "del"));
+        rows
+    }
+
     fn collect_cell(&mut self, parent: &Element, parts: &mut Vec<String>) {
         for child in parent.elements() {
             match (child.ns, child.name.as_str()) {
@@ -1428,7 +1530,7 @@ impl<'m> Converter<'m> {
                     self.para_seq += 1;
                     let mut inlines = Vec::new();
                     self.inline_children(child, &mut inlines, false);
-                    self.pending.clear();
+                    self.pending = Boxed::default();
                     let text = flatten_breaks(&render_inlines(&inlines));
                     let text = text.trim_matches(is_space);
                     if !text.is_empty() {
@@ -1437,8 +1539,10 @@ impl<'m> Converter<'m> {
                 }
                 (Ns::W, "tbl") => {
                     self.loss(LossKind::NestedTables, 1);
-                    for row in child.elements().filter(|e| e.is(Ns::W, "tr")) {
-                        for cell in row.elements().filter(|e| e.is(Ns::W, "tc")) {
+                    for row in self.rows(child) {
+                        let mut cells = Vec::new();
+                        members(row, "tc", &mut cells);
+                        for cell in cells {
                             self.collect_cell(cell, parts);
                         }
                     }
@@ -1448,7 +1552,9 @@ impl<'m> Converter<'m> {
                         self.collect_cell(content, parts);
                     }
                 }
-                (Ns::W, "sdtContent" | "ins" | "moveTo") => self.collect_cell(child, parts),
+                (Ns::W, "sdtContent" | "customXml" | "ins" | "moveTo") => {
+                    self.collect_cell(child, parts);
+                }
                 _ => {}
             }
         }
@@ -1469,24 +1575,31 @@ impl<'m> Converter<'m> {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut aligns: Vec<Vec<&'static str>> = Vec::new();
         let mut merged = 0;
-        for row in table.elements().filter(|e| e.is(Ns::W, "tr")) {
-            let mut cells = Vec::new();
-            let mut row_aligns = Vec::new();
-            for cell in row.elements().filter(|e| e.is(Ns::W, "tc")) {
+        // number of grid columns that a row or cell property names
+        let grid = |properties: Option<&Element>, name: &str| {
+            properties
+                .and_then(|p| p.child(Ns::W, name))
+                .and_then(val)
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or(0, |count| count.min(64))
+        };
+        for row in self.rows(table) {
+            let skipped = grid(row.child(Ns::W, "trPr"), "gridBefore");
+            let mut cells = vec![String::new(); skipped];
+            let mut row_aligns = vec!["---"; skipped];
+            let mut row_cells = Vec::new();
+            members(row, "tc", &mut row_cells);
+            for cell in row_cells {
                 let properties = cell.child(Ns::W, "tcPr");
-                let span = properties
-                    .and_then(|p| p.child(Ns::W, "gridSpan"))
-                    .and_then(val)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 64);
-                let vertical = properties.and_then(|p| p.child(Ns::W, "vMerge"));
-                let continued = vertical.is_some_and(|v| val(v).is_none_or(|s| s != "restart"));
-                let horizontal = properties.is_some_and(|p| p.child(Ns::W, "hMerge").is_some());
-                if span > 1 || vertical.is_some() || horizontal {
+                let span = grid(properties, "gridSpan").max(1);
+                let merge = |name: &str| properties.and_then(|p| p.child(Ns::W, name));
+                let merges = [merge("vMerge"), merge("hMerge")];
+                let mut merges = merges.iter().flatten().peekable();
+                if span > 1 || merges.peek().is_some() {
                     merged += 1;
                 }
-                let text = if continued || horizontal {
+                let continued = merges.any(|m| val(m) != Some("restart"));
+                let text = if continued {
                     String::new()
                 } else {
                     self.cell_text(cell)
@@ -1524,7 +1637,7 @@ impl<'m> Converter<'m> {
         for (index, row) in rows.iter().enumerate() {
             let cells: Vec<String> = (0..columns)
                 .map(|c| {
-                    let text = row.get(c).map_or("", String::as_str).replace('|', "\\|");
+                    let text = escape_pipes(row.get(c).map_or("", String::as_str));
                     format!(" {text} ")
                 })
                 .collect();
@@ -2064,7 +2177,7 @@ mod tests {
         let result = convert_with(&fixture, &body);
         assert_eq!(
             result.markdown,
-            "- bullet\n  - [ ] open task\n    - [x] done task\n- styled\n\nbreak\n\n4) one\n   1) sub\n\nplain\n\n5. two\n\nno list\n\nunknown list\n"
+            "- bullet\n  - [ ] open task\n    - [x] done task\n- styled\n\nbreak\n\n4. one\n   1. sub\n\nplain\n\n5. two\n\nno list\n\nunknown list\n"
         );
         assert_eq!(kinds(&result), [(LossKind::ListNumberingStyle, 1)]);
     }
@@ -2099,10 +2212,15 @@ mod tests {
         };
         let broken = format!("{}<w:r><w:br/></w:r>{}", r("a"), r("b"));
         let body = format!("{}{}", item(0, &broken), item(2, &r("c")));
-        // a second line is indented under the item text; a skipped level is two columns wide
+        // a second line is indented under the item text; a skipped level takes no columns, which
+        // would turn an item four columns further in into code
         assert_eq!(
             convert_with(&fixture, &body).markdown,
-            "- a\\\n  b\n    - c\n"
+            "- a\\\n  b\n  - c\n"
+        );
+        assert_eq!(
+            convert_with(&fixture, &item(2, &r("first"))).markdown,
+            "- first\n"
         );
     }
 
@@ -2223,7 +2341,7 @@ mod tests {
     fn footnotes_endnotes_and_comments_in_order() {
         let fixture = Fixture {
             footnotes: r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
-<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> First </w:t></w:r></w:p><w:p><w:r><w:t>Second para</w:t></w:r></w:p></w:footnote>
+<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> First </w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Second para</w:t></w:r></w:p></w:footnote>
 <w:endnote w:id="2"><w:p><w:r><w:t>An end note</w:t></w:r></w:p></w:endnote>
 <w:footnote w:id="3"/>
 <w:footnote><w:p><w:r><w:t>without an id</w:t></w:r></w:p></w:footnote>"#,
@@ -2274,6 +2392,38 @@ mod tests {
             "see $\\frac{a}{b}$ here\n\n$$\n\\frac{a}{b}\n$$\n\nx\n\n$$\n\\frac{a}{b}\n$$\n\ny\n\n[equation]\n"
         );
         assert_eq!(kinds(&result), [(LossKind::UnsupportedEquations, 1)]);
+    }
+
+    #[test]
+    fn equations_stay_readable_next_to_each_other_and_in_table_cells() {
+        let math = |tex: &str| format!("<m:oMath><m:r><m:t>{tex}</m:t></m:r></m:oMath>");
+        let body = format!(
+            "{}<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>",
+            p(&format!(
+                "{}{}{}{}",
+                r("see "),
+                math("a"),
+                math("b"),
+                r(" x")
+            )),
+            p(&format!("{}{}", r("size "), math("|v|")))
+        );
+        let markdown = convert_with(&Fixture::default(), &body).markdown;
+        assert_eq!(
+            markdown,
+            "see $a b$ x\n\n| size $\\vert v\\vert$ |\n| --- |\n"
+        );
+        let doc = ssw_core::markdown::parse_document(&markdown);
+        let equations: Vec<&str> = doc
+            .iter_blocks()
+            .flat_map(|block| block.inline_groups())
+            .flat_map(ssw_core::markdown::ast::iter_inlines)
+            .filter_map(|inline| match &inline.kind {
+                ssw_core::markdown::ast::InlineKind::InlineMath { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(equations, ["a b", "\\vert v\\vert"]);
     }
 
     fn drawing(extent: &str, blip: &str, descr: &str) -> String {
@@ -2461,13 +2611,16 @@ mod tests {
     }
 
     #[test]
-    fn code_paragraphs_keep_only_text_and_breaks() {
+    fn code_paragraphs_keep_their_link_text() {
         let fixture = Fixture {
             styles: r#"<w:style w:type="paragraph" w:styleId="Code"><w:name w:val="Source Code"/></w:style>"#,
             ..Fixture::default()
         };
         let body = "<w:p><w:pPr><w:pStyle w:val=\"Code\"/></w:pPr><w:r><w:t>run()</w:t></w:r><w:hyperlink w:anchor=\"x\"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>";
-        assert_eq!(convert_with(&fixture, body).markdown, "```\nrun()\n```\n");
+        assert_eq!(
+            convert_with(&fixture, body).markdown,
+            "```\nrun()link\n```\n"
+        );
     }
 
     #[test]
@@ -2587,27 +2740,9 @@ mod tests {
         assert_eq!(md_dest("a b(1).png"), "<a b(1).png>");
         assert_eq!(md_dest(""), "<>");
         assert_eq!(md_dest("x<y>\tz"), "<x%3Cy%3E%20z>");
-        assert_eq!(slugify("Hello, World! A_b-c"), "hello-world-a_b-c");
         assert_eq!(escape_heading("a #"), "a \\#");
         assert_eq!(flatten_breaks("a\\\nb\nc"), "a b c");
         assert_eq!(wrap_mark("**", "**", "  "), "  ");
-        assert_eq!(
-            hyperlink_target(" HYPERLINK \"u\" \\l \"a\""),
-            Some("u#a".to_string())
-        );
-        assert_eq!(
-            hyperlink_target("HYPERLINK \\l \"a\""),
-            Some("#a".to_string())
-        );
-        assert_eq!(
-            hyperlink_target("HYPERLINK mailto:x"),
-            Some("mailto:x".to_string())
-        );
-        assert_eq!(hyperlink_target("HYPERLINK"), None);
-        assert_eq!(
-            hyperlink_target("HYPERLINK \"unterminated"),
-            Some("\"unterminated".to_string())
-        );
         assert_eq!(escape_line_start("7)"), "7\\)");
         assert_eq!(escape_line_start("1234567890. x"), "1234567890. x");
         assert_eq!(escape_line_start("####### x"), "####### x");
@@ -2620,6 +2755,573 @@ mod tests {
         );
         assert!(has_visible(&[Inl::Raw("x".into())]));
         assert!(!has_visible(&[Inl::Break]));
+    }
+
+    /// Bullets are list 1, tasks 3 and 4; the ordered lists 5, 6 and 7 share one definition.
+    const LISTS: &str = r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x2610;"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x2611;"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="3"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="4"/><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num>
+<w:num w:numId="3"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="4"><w:abstractNumId w:val="2"/></w:num>
+<w:num w:numId="5"><w:abstractNumId w:val="3"/></w:num><w:num w:numId="6"><w:abstractNumId w:val="3"/></w:num>
+<w:num w:numId="7"><w:abstractNumId w:val="3"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#;
+
+    fn lists() -> Fixture {
+        Fixture {
+            styles: r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/></w:style>
+<w:style w:type="paragraph" w:styleId="Q"><w:name w:val="Quote"/></w:style>
+<w:style w:type="paragraph" w:styleId="Code"><w:name w:val="Source Code"/></w:style>
+<w:style w:type="paragraph" w:styleId="LP"><w:name w:val="List Paragraph"/></w:style>
+<w:style w:type="paragraph" w:styleId="MyBody"><w:name w:val="My Body"/><w:basedOn w:val="LP"/></w:style>
+<w:style w:type="paragraph" w:styleId="LB"><w:name w:val="List Bullet"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="LB2"><w:name w:val="List Bullet 2"/><w:pPr><w:numPr><w:numId w:val="2"/></w:numPr></w:pPr></w:style>"#,
+            numbering: LISTS,
+            rels: r#"<Relationship Id="img" Type="http://x/image" Target="media/i.png"/>
+<Relationship Id="web" Type="http://x/hyperlink" Target="https://e.org/" TargetMode="External"/>
+<Relationship Id="js" Type="http://x/hyperlink" Target="JavaScript:alert(1)" TargetMode="External"/>"#,
+            media: vec![("word/media/i.png", vec![9])],
+            ..Fixture::default()
+        }
+    }
+
+    /// A paragraph with these paragraph properties and runs.
+    fn pp(props: &str, runs: &str) -> String {
+        format!("<w:p><w:pPr>{props}</w:pPr>{runs}</w:p>")
+    }
+
+    fn style(id: &str, runs: &str) -> String {
+        pp(&format!("<w:pStyle w:val=\"{id}\"/>"), runs)
+    }
+
+    fn item(num: u8, level: u8, runs: &str) -> String {
+        let props =
+            format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{num}\"/></w:numPr>");
+        pp(&props, runs)
+    }
+
+    fn list_md(paragraphs: &[String]) -> String {
+        convert_with(&lists(), &paragraphs.concat()).markdown
+    }
+
+    const IMAGE: &str = "<w:r><w:drawing><wp:inline><wp:docPr id=\"1\"/><a:graphic><a:blip r:embed=\"img\"/></a:graphic></wp:inline></w:drawing></w:r>";
+    const FRACTION: &str = "<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>";
+
+    #[test]
+    fn lists_of_one_definition_count_on_unless_the_start_is_overridden() {
+        // ECMA-376 part 1, 17.9.15 and 17.9.27: list 6 continues list 5, list 7 starts over once
+        let body = [
+            item(5, 0, &r("a")),
+            item(5, 0, &r("b")),
+            item(6, 0, &r("c")),
+            item(7, 0, &r("d")),
+            item(7, 0, &r("e")),
+        ];
+        assert_eq!(list_md(&body), "1. a\n2. b\n3. c\n1) d\n2) e\n");
+    }
+
+    #[test]
+    fn items_without_text_keep_their_number() {
+        let deleted = "<w:numPr><w:numId w:val=\"5\"/></w:numPr><w:rPr><w:del w:id=\"1\"/></w:rPr>";
+        let body = [
+            item(5, 0, &r("one")),
+            // a number other than 1 cannot start a list right below a line of text
+            item(5, 1, &r("four")),
+            item(5, 0, ""),
+            item(5, 1, &r("four")),
+            // the deleted paragraph mark joins this paragraph with the next one
+            pp(deleted, ""),
+            item(5, 0, &r("three")),
+        ];
+        assert_eq!(
+            list_md(&body),
+            "1. one\n\n   4. four\n2.\n   4. four\n3. three\n"
+        );
+        assert_eq!(list_md(&[item(1, 0, &r("a")), item(1, 0, "")]), "- a\n-\n");
+    }
+
+    #[test]
+    fn task_boxes_in_either_state_stay_in_the_list_around_them() {
+        let body = [
+            item(3, 0, &r("open")),
+            item(4, 0, &r("done")),
+            item(1, 0, &r("plain")),
+            item(3, 0, &r("open")),
+        ];
+        assert_eq!(
+            list_md(&body),
+            "- [ ] open\n- [x] done\n- plain\n- [ ] open\n"
+        );
+    }
+
+    #[test]
+    fn a_nested_list_does_not_change_the_marker_of_the_outer_one() {
+        let body = [
+            item(5, 0, &r("a")),
+            item(1, 1, &r("b")),
+            item(5, 0, &r("c")),
+        ];
+        assert_eq!(list_md(&body), "1. a\n   - b\n2. c\n");
+    }
+
+    #[test]
+    fn list_styles_nest_and_list_paragraphs_continue_an_item() {
+        let indented = |left: &str, runs: &str| {
+            let props = format!("<w:pStyle w:val=\"LP\"/><w:ind w:{left}/>");
+            pp(&props, runs)
+        };
+        let lines = format!("{}<w:r><w:br/></w:r>{}", r("x"), r("y"));
+        let body = [
+            style("LB", &r("a")),
+            style("LB2", &r("b")),
+            indented("left=\"1440\"", &r("in b")),
+            style("LP", &lines),
+            style("LB", &r("c")),
+            // the paragraph changes only the level of the list its style names
+            pp(
+                "<w:pStyle w:val=\"LB\"/><w:numPr><w:ilvl w:val=\"1\"/></w:numPr>",
+                &r("d"),
+            ),
+            indented("start=\"720\"", &r("in c")),
+            p(&r("end")),
+            style("LP", &r("alone")),
+        ];
+        assert_eq!(
+            list_md(&body),
+            "- a\n  - b\n\n    in b\n\n  x\\\n  y\n- c\n  - d\n\n  in c\n\nend\n\nalone\n"
+        );
+    }
+
+    #[test]
+    fn styles_based_on_list_paragraph_continue_an_item() {
+        let body = [
+            item(1, 0, &r("a")),
+            style("MyBody", &r("b")),
+            item(1, 0, &r("c")),
+        ];
+        assert_eq!(list_md(&body), "- a\n\n  b\n- c\n");
+    }
+
+    #[test]
+    fn a_list_in_a_text_box_is_a_list_of_its_own() {
+        let text_box = |content: &str| {
+            format!(
+                "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"
+            )
+        };
+        let boxed = text_box(&item(1, 0, &r("boxed")));
+        let host = p(&format!("{}{boxed}", r("host")));
+        let after = style("LP", &r("after"));
+        let cases = [
+            (
+                vec![host.clone(), after.clone()],
+                "host\n\n- boxed\n\nafter\n",
+            ),
+            (
+                vec![item(1, 0, &r("a")), host.clone(), after.clone()],
+                "- a\n\nhost\n\n- boxed\n\nafter\n",
+            ),
+            // the outer list goes on with a marker of its own, and so does its text
+            (
+                vec![
+                    item(1, 0, &r("a")),
+                    host.clone(),
+                    item(1, 0, &r("b")),
+                    after.clone(),
+                ],
+                "- a\n\nhost\n\n- boxed\n* b\n\n  after\n",
+            ),
+            (
+                vec![item(1, 0, &r("a")), host, item(1, 1, &r("b"))],
+                "- a\n\nhost\n\n- boxed\n* b\n",
+            ),
+            // the number after the boxed one
+            (
+                vec![
+                    item(5, 0, &r("a")),
+                    p(&format!(
+                        "{}{}",
+                        r("host"),
+                        text_box(&item(7, 0, &r("boxed")))
+                    )),
+                    item(5, 0, &r("b")),
+                ],
+                "1. a\n\nhost\n\n1. boxed\n2) b\n",
+            ),
+            // the lists of two boxes, and a box without text
+            (
+                vec![p(&format!(
+                    "{}{boxed}{}",
+                    r("host"),
+                    text_box(&format!("{}{after}", item(1, 0, &r("c"))))
+                ))],
+                "host\n\n- boxed\n* c\n\n  after\n",
+            ),
+            (
+                vec![item(1, 0, &format!("{}{}", r("a"), text_box(""))), after],
+                "- a\n\n  after\n",
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(list_md(&body), want);
+        }
+    }
+
+    #[test]
+    fn a_list_in_a_text_box_of_an_item_nests_in_the_item() {
+        let host = |text: &str, content: &str| {
+            format!(
+                "{text}<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"
+            )
+        };
+        let boxed = item(1, 0, &r("boxed"));
+        let bullet = item(1, 0, &host(&r("a"), &boxed));
+        let last = item(1, 0, &r("b"));
+        let cases = [
+            // the outer list and its text go on
+            (
+                vec![bullet.clone(), style("LP", &r("after")), last.clone()],
+                "- a\n  - boxed\n\n  after\n- b\n",
+            ),
+            (
+                vec![
+                    item(5, 0, &r("a")),
+                    item(5, 0, &host(&r("b"), &item(7, 0, &r("boxed")))),
+                    item(5, 0, &r("c")),
+                ],
+                "1. a\n2. b\n   1. boxed\n3. c\n",
+            ),
+            // a nested outer item does not join the boxed list
+            (
+                vec![bullet, item(1, 1, &r("deep")), last.clone()],
+                "- a\n  - boxed\n  * deep\n- b\n",
+            ),
+            // only the number 1 can follow a line of text
+            (
+                vec![item(1, 0, &host(&r("a"), &item(5, 1, &r("x"))))],
+                "- a\n\n  4. x\n",
+            ),
+            (vec![item(1, 0, &host("", &boxed))], "-\n  - boxed\n"),
+            // lines of a boxed item, and text that ends the boxed list
+            (
+                vec![
+                    item(
+                        1,
+                        0,
+                        &host(
+                            &r("a"),
+                            &format!("{boxed}{}{}", style("LP", &r("more")), p(&r("text"))),
+                        ),
+                    ),
+                    last.clone(),
+                ],
+                "- a\n  - boxed\n\n    more\n\ntext\n\n- b\n",
+            ),
+            // every item of the boxed list nests
+            (
+                vec![
+                    item(1, 0, &host(&r("a"), &format!("{boxed}{boxed}"))),
+                    last.clone(),
+                ],
+                "- a\n  - boxed\n  - boxed\n- b\n",
+            ),
+            // an empty paragraph often holds the box
+            (
+                vec![item(1, 0, &r("a")), p(&host("", &boxed)), last],
+                "- a\n  - boxed\n- b\n",
+            ),
+            (
+                vec![
+                    p(&host(&r("a"), &boxed)),
+                    p(&host("", &boxed)),
+                    item(1, 1, &r("b")),
+                ],
+                "a\n\n- boxed\n  - boxed\n* b\n",
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(list_md(&body), want);
+        }
+    }
+
+    #[test]
+    fn monospace_items_headings_and_quotes_keep_their_structure() {
+        let mono = rp("<w:rFonts w:ascii=\"Consolas\"/>", "x");
+        let body = [
+            item(1, 0, &mono),
+            style("H1", &mono),
+            style("Q", &mono),
+            p(&mono),
+        ];
+        assert_eq!(list_md(&body), "- `x`\n\n# `x`\n\n> `x`\n\n```\nx\n```\n");
+    }
+
+    #[test]
+    fn equations_stay_inside_list_items() {
+        let body = [item(5, 0, FRACTION), item(5, 0, &r("b")), p(FRACTION)];
+        assert_eq!(
+            list_md(&body),
+            "1. $\\frac{a}{b}$\n2. b\n\n$$\n\\frac{a}{b}\n$$\n"
+        );
+    }
+
+    #[test]
+    fn code_paragraphs_keep_tabs_blank_lines_and_pictures() {
+        let body = [
+            style("Code", ""),
+            style("Code", &format!("<w:r><w:tab/></w:r>{}", r("a\tb"))),
+            style("Code", ""),
+            style("Code", &r("  ")),
+            style("Code", &format!("{}{IMAGE}", r("c"))),
+            style("Code", IMAGE),
+            style("Code", &r("d")),
+            style("Code", ""),
+            p(&format!(
+                "{}<w:r><w:tab/></w:r>{}",
+                r("e"),
+                rp("<w:b/>", "f\t")
+            )),
+        ];
+        assert_eq!(
+            list_md(&body),
+            "```\n\ta\tb\n\n\nc\n```\n\n![](doc_assets/image-1.png)\n\n![](doc_assets/image-1.png)\n\n```\nd\n```\n\ne **f**\n"
+        );
+    }
+
+    #[test]
+    fn empty_paragraphs_with_a_line_are_rules() {
+        let border =
+            |side: &str, style: &str| format!("<w:pBdr><w:{side} w:val=\"{style}\"/></w:pBdr>");
+        let body = [
+            pp(&border("bottom", "single"), &r("text")),
+            pp(&border("bottom", "single"), ""),
+            pp(&border("top", "single"), ""),
+            pp(&border("bottom", "nil"), ""),
+            pp(&border("left", "single"), ""),
+            p(&r("end")),
+        ];
+        assert_eq!(list_md(&body), "text\n\n---\n\n---\n\nend\n");
+    }
+
+    #[test]
+    fn line_breaks_at_the_ends_of_a_paragraph_are_dropped() {
+        let br = "<w:r><w:br/></w:r>";
+        let body = [
+            p(&format!("{br}{}{br}{br}", r("a"))),
+            p(&format!("{}{br}{}", r("b"), r("c"))),
+        ];
+        assert_eq!(list_md(&body), "a\n\nb\\\nc\n");
+    }
+
+    #[test]
+    fn later_lines_of_a_paragraph_do_not_turn_it_into_a_heading_or_table() {
+        let lines = |a: &str, b: &str| p(&format!("{}<w:r><w:br/></w:r>{}", r(a), r(b)));
+        let cases = [
+            ("a", "--", "a\\\n\\--\n"),
+            ("a", "=", "a\\\n\\=\n"),
+            ("a", "- - -", "a\\\n\\- - -\n"),
+            ("a | b", ":-- | --:", "a | b\\\n\\:-- | --:\n"),
+            ("a | b", "|--|--|", "a | b\\\n\\|--|--|\n"),
+            ("a", "--b", "a\\\n--b\n"),
+        ];
+        for (first, second, want) in cases {
+            assert_eq!(md(&lines(first, second)), want);
+        }
+    }
+
+    #[test]
+    fn strikethrough_wins_over_underline() {
+        let body = p(&rp("<w:strike/><w:u w:val=\"single\"/>", "x"));
+        let result = convert_with(&Fixture::default(), &body);
+        assert_eq!(result.markdown, "~~x~~\n");
+        assert_eq!(kinds(&result), [(LossKind::Underline, 1)]);
+    }
+
+    #[test]
+    fn fields_nested_in_an_instruction_belong_to_it() {
+        let fld = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+        let instr = |text: &str| format!("<w:r><w:instrText>{text}</w:instrText></w:r>");
+        let body = p(&[
+            fld("begin"),
+            instr(" HYPERLINK \""),
+            fld("begin"),
+            instr(" DOCPROPERTY Site "),
+            fld("separate"),
+            r("https://n.org/"),
+            fld("end"),
+            instr("\" \\l \"part\" \\o \"Screen tip\" "),
+            fld("separate"),
+            r("label"),
+            fld("end"),
+            r(" end"),
+        ]
+        .concat());
+        let result = convert_with(&Fixture::default(), &body);
+        assert_eq!(result.markdown, "[label](https://n.org/#part) end\n");
+        assert_eq!(kinds(&result), [(LossKind::Fields, 1)]);
+    }
+
+    #[test]
+    fn linked_pictures_keep_the_link_and_script_links_are_dropped() {
+        let picture = |click: &str| {
+            IMAGE.replace(
+                "<wp:docPr id=\"1\"/>",
+                &format!("<wp:docPr id=\"1\"><a:hlinkClick r:id=\"{click}\"/></wp:docPr>"),
+            )
+        };
+        let link =
+            |id: &str, runs: &str| format!("<w:hyperlink r:id=\"{id}\">{runs}</w:hyperlink>");
+        let image = "![](doc_assets/image-1.png)";
+        let cases = [
+            (picture("web"), format!("[{image}](https://e.org/)\n")),
+            (picture("js"), format!("{image}\n")),
+            (picture("gone"), format!("{image}\n")),
+            (
+                link("web", &picture("web")),
+                format!("[{image}](https://e.org/)\n"),
+            ),
+            (link("js", &r("text")), "text\n".to_string()),
+        ];
+        for (runs, want) in cases {
+            assert_eq!(list_md(&[p(&runs)]), want, "{runs}");
+        }
+    }
+
+    #[test]
+    fn pictures_in_text_boxes_appear_once() {
+        let vml = "<w:r><w:pict><v:shape><v:imagedata r:id=\"img\"/></v:shape></w:pict></w:r>";
+        let boxes = [
+            format!(
+                "<w:r><w:drawing><wp:anchor><a:graphic><w:txbxContent>{}</w:txbxContent></a:graphic></wp:anchor></w:drawing></w:r>",
+                p(IMAGE)
+            ),
+            format!(
+                "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>",
+                p(vml)
+            ),
+        ];
+        for text_box in boxes {
+            assert_eq!(
+                list_md(&[p(&text_box)]),
+                "![](doc_assets/image-1.png)\n",
+                "{text_box}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_find_headings_in_text_boxes_and_headings_without_letters() {
+        let mark = |name: &str| format!("<w:bookmarkStart w:id=\"1\" w:name=\"{name}\"/>");
+        let link = |name: &str| {
+            p(&format!(
+                "<w:hyperlink w:anchor=\"{name}\">{}</w:hyperlink>",
+                r("go")
+            ))
+        };
+        let text_box = format!(
+            "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>",
+            style("H1", &format!("{}{}", mark("inner"), r("T")))
+        );
+        let body = [
+            style("H1", &format!("{}{}{text_box}", mark("host"), r("T"))),
+            style("H1", &format!("{}{}", mark("after"), r("T"))),
+            style("H1", &format!("{}{}", mark("emoji"), r("😀"))),
+            link("host"),
+            link("inner"),
+            link("after"),
+            link("emoji"),
+        ];
+        // GitHub drops the emoji from the anchor, and the editor finds that heading by `#`
+        assert_eq!(
+            list_md(&body),
+            "# T\n\n# T\n\n# T\n\n# 😀\n\n[go](#t)\n\n[go](#t-1)\n\n[go](#t-2)\n\n[go](#)\n"
+        );
+    }
+
+    #[test]
+    fn links_count_every_heading_of_the_same_title() {
+        let target = "<w:bookmarkStart w:id=\"1\" w:name=\"here\"/>";
+        let body = [
+            format!(
+                "<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>",
+                style("H1", &r("T"))
+            ),
+            style("H1", ""),
+            format!(
+                "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>",
+                style("H1", &r("T"))
+            ),
+            style("H1", &format!("{target}{}", r("T"))),
+            p(&format!(
+                "<w:hyperlink w:anchor=\"here\">{}</w:hyperlink>",
+                r("go")
+            )),
+        ];
+        assert_eq!(
+            list_md(&body),
+            "| T |\n| --- |\n\n# T\n\n# T\n\n[go](#t-1)\n"
+        );
+    }
+
+    #[test]
+    fn table_rows_and_cells_survive_wrappers_merges_and_tracked_changes() {
+        let cell = |props: &str, text: &str| {
+            format!("<w:tc><w:tcPr>{props}</w:tcPr>{}</w:tc>", p(&r(text)))
+        };
+        let row = |props: &str, cells: &[String]| {
+            format!("<w:tr><w:trPr>{props}</w:trPr>{}</w:tr>", cells.concat())
+        };
+        let sdt = |content: &str| {
+            format!("<w:sdt><w:sdtPr/><w:sdtContent>{content}</w:sdtContent></w:sdt>")
+        };
+        let picture = IMAGE.replace(
+            "<wp:docPr id=\"1\"/>",
+            "<wp:extent cx=\"190500\"/><wp:docPr id=\"1\" descr=\"x|y*\"/>",
+        );
+        let table = format!(
+            "<w:tbl>{}{}{}{}{}</w:tbl>",
+            row(
+                "",
+                &[
+                    cell("<w:hMerge w:val=\"restart\"/>", "A"),
+                    cell("<w:hMerge/>", "")
+                ]
+            ),
+            sdt(&row("", &[sdt(&cell("", "B")), cell("", "C")])),
+            row("<w:del w:id=\"1\"/>", &[cell("", "gone")]),
+            row(
+                "<w:ins w:id=\"2\"/>",
+                &[
+                    format!("<w:tc><w:customXml>{}</w:customXml></w:tc>", p(&r("D"))),
+                    format!("<w:tc>{}</w:tc>", p(&picture))
+                ]
+            ),
+            row("<w:gridBefore w:val=\"1\"/>", &[cell("", "E")])
+        );
+        let result = convert_with(&lists(), &table);
+        assert_eq!(
+            result.markdown,
+            "| A |  |\n| --- | --- |\n| B | C |\n| D | ![x\\\\|y\\*\\|20](doc_assets/image-1.png) |\n|  | E |\n"
+        );
+        assert_eq!(
+            kinds(&result),
+            [(LossKind::MergedCells, 2), (LossKind::TrackedChanges, 2)]
+        );
+    }
+
+    #[test]
+    fn notes_escape_block_syntax_and_may_refer_to_each_other() {
+        let fixture = Fixture {
+            footnotes: r#"<w:footnote w:id="1"><w:p><w:r><w:t>2019. See</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:footnote>
+<w:footnote w:id="2"><w:p><w:r><w:t># b</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:footnote>"#,
+            ..Fixture::default()
+        };
+        let reference = "<w:r><w:footnoteReference w:id=\"1\"/></w:r>";
+        let body = p(&format!("{}{reference}{reference}", r("x")));
+        assert_eq!(
+            convert_with(&fixture, &body).markdown,
+            "x[^1][^1]\n\n[^1]: 2019\\. See[^2]\n\n[^2]: \\# b[^1]\n"
+        );
     }
 
     fn zip(parts: &[(&str, &str)]) -> Vec<u8> {

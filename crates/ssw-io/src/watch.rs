@@ -23,6 +23,7 @@ use windows::core::{Owned, PCWSTR};
 use crate::fault::{check, gate_io};
 use crate::fs::{FileSystem, FsError, io, wide, win};
 use crate::save::SaveStamp;
+use crate::store::key_of;
 
 /// Quiet period after the last raw change before events are released.
 pub const DEBOUNCE: Duration = Duration::from_millis(50);
@@ -225,7 +226,11 @@ impl Coalescer {
             }
             (FsEventKind::Renamed { from }, Incoming::Removed) => {
                 self.insert(path, FsEventKind::Removed);
-                self.merge(from, Incoming::Removed);
+                // Unless the old name is taken again: programs save by moving the old version
+                // aside, writing a new file and deleting the old version.
+                if !self.index.contains_key(&path_key(&from)) {
+                    self.insert(from, FsEventKind::Removed);
+                }
             }
             (FsEventKind::Removed, Incoming::Created) => {
                 self.insert(path, FsEventKind::Modified);
@@ -240,12 +245,20 @@ impl Coalescer {
     }
 
     fn rename(&mut self, from: PathBuf, to: PathBuf) {
-        // A file created and renamed within the window simply appears under the new name.
-        let kind = match self.cancel(&from) {
-            Some(FsEvent {
-                kind: FsEventKind::Created,
-                ..
-            }) => FsEventKind::Created,
+        let kind = match self.cancel(&from).map(|event| event.kind) {
+            // A file created and renamed within the window simply appears under the new name.
+            Some(FsEventKind::Created) => FsEventKind::Created,
+            // Renamed before in this window: `first` is the only name anybody knows.
+            Some(FsEventKind::Renamed { from: first }) => {
+                if path_key(&first) == path_key(&to) {
+                    FsEventKind::Modified
+                } else if self.index.contains_key(&path_key(&first)) {
+                    // That name is taken again and has an event of its own.
+                    FsEventKind::Created
+                } else {
+                    FsEventKind::Renamed { from: first }
+                }
+            }
             _ => FsEventKind::Renamed { from },
         };
         self.insert(to, kind);
@@ -284,11 +297,13 @@ impl Coalescer {
     }
 }
 
-/// Case-insensitive, separator-normalized key for comparing Windows paths.
+/// Case-insensitive, separator-normalized key for comparing Windows paths: two paths have the
+/// same one exactly when Windows takes them for the same name (`ı` and `i` are two letters).
 #[must_use]
 pub fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    text.trim_end_matches('\\').to_lowercase()
+    let mut key = key_of(&path.to_string_lossy());
+    key.truncate(key.trim_end_matches('\\').len());
+    key
 }
 
 /// Result of waiting on a [`ChangeSource`].

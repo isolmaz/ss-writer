@@ -79,6 +79,20 @@ impl ScrollModel {
         }
     }
 
+    /// Sets the total extent after what is above the view grew by `above`. The offset moves along,
+    /// so the view keeps showing the same content, also while it eases. An easing whose target is
+    /// no longer in the content goes on to the end that is there now.
+    pub fn reflow(&mut self, content: f32, above: f32) {
+        self.offset.shift(above);
+        self.content = content.max(0.0);
+        let target = self.target();
+        if self.offset() != self.clamp(self.offset()) {
+            self.jump(target);
+        } else if target != self.clamp(target) {
+            self.animate_to(target);
+        }
+    }
+
     #[must_use]
     pub fn viewport(&self) -> f32 {
         self.viewport
@@ -480,7 +494,7 @@ impl ScrollBar {
                 cx.invalidate(self.bounds);
                 EventResult::handled()
             }
-            PointerEventKind::Up if left && self.drag.is_some() => {
+            _ if event.ends_press() && self.drag.is_some() => {
                 self.drag = None;
                 cx.release_pointer();
                 self.set_hovered(cx, self.bounds.contains(event.position) && scrollable);
@@ -1029,6 +1043,49 @@ mod tests {
         assert_eq!((flat.percent(), flat.view_percent()), (0.0, 100.0));
         assert_eq!(model(0.0, 0.0).view_percent(), 100.0);
         assert_eq!((m.viewport(), m.content()), (100.0, 150.0));
+    }
+
+    #[test]
+    fn kit_scroll_model_keeps_the_view_when_the_content_above_it_changes() {
+        let mut m = ScrollModel::new(Motion::full());
+        m.set_extent(100.0, 1000.0);
+        m.jump(300.0);
+        m.animate_to(200.0);
+        m.tick(Duration::from_millis(1000));
+        // 40 more above the view: the easing goes on towards the same content.
+        m.reflow(1040.0, 40.0);
+        assert!(m.is_animating());
+        assert_eq!((m.offset(), m.target()), (340.0, 240.0));
+        m.tick(Duration::from_millis(1300));
+        assert_eq!(m.offset(), 240.0);
+        // The offset stays within the content at both ends.
+        m.reflow(1000.0, -400.0);
+        assert_eq!(m.offset(), 0.0);
+        m.jump(900.0);
+        m.reflow(500.0, 0.0);
+        assert_eq!(m.offset(), 400.0);
+    }
+
+    #[test]
+    fn kit_scroll_model_eases_on_when_the_content_shrinks_past_the_target() {
+        // (easing to, content after, above, offset right after, end)
+        let cases = [
+            (200.0, 750.0, -250.0, 50.0, 0.0),
+            (400.0, 450.0, 0.0, 300.0, 350.0),
+        ];
+        for (to, content, above, offset, end) in cases {
+            let mut m = ScrollModel::new(Motion::full());
+            m.set_extent(100.0, 1000.0);
+            m.jump(300.0);
+            m.animate_to(to);
+            m.tick(Duration::from_millis(1000));
+            m.reflow(content, above);
+            assert!(m.is_animating());
+            assert_eq!((m.offset(), m.target()), (offset, end));
+            m.tick(Duration::from_millis(1010));
+            m.tick(Duration::from_millis(1300));
+            assert_eq!(m.offset(), end);
+        }
     }
 
     #[test]
@@ -1637,7 +1694,7 @@ mod tests {
         let mut view = ScrollView::new(Box::new(block), "c");
         harness.arrange(&mut view, viewport);
         assert!(harness.key(&mut view, 0x41).handled);
-        assert_eq!(state.borrow().keys, 1);
+        assert_eq!(state.borrow().keys, 2, "the press and the release");
         assert!(view.scroll_to_smooth(Point::new(0.0, 100.0)));
         // The owner asks for the frames an eased scroll needs.
         harness.requests.request_animation_frame();

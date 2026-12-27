@@ -8,6 +8,7 @@
 //! document (and snapshotting it first, spec §4.5) is the app's job.
 
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
 use ssw_core::i18n::{Arg, Localizer};
@@ -15,14 +16,17 @@ use ssw_core::i18n::{Arg, Localizer};
 use crate::access::{AccessAction, AccessNode, AccessTree, Role};
 use crate::canvas::Canvas;
 use crate::geometry::{Point, Rect, Size};
-use crate::input::{Event, vk};
-use crate::text::{FontWeight, TextStyle};
+use crate::input::{Event, KeyEvent, Modifiers, PointerButton, PointerEventKind, vk};
+use crate::text::{FontWeight, TextLayoutEngine, TextStyle};
+use crate::theme::Theme;
 use crate::widget::{AccessCx, EventCx, EventResult, LayoutCx, PaintCx, Widget, WidgetId};
 use crate::widgets::anim::Motion;
 use crate::widgets::button::{Button, ButtonKind};
 use crate::widgets::list::{ListEvent, ListView, SelectionMode};
-use crate::widgets::scroll::{Axis, BAR_WIDTH, ScrollBar};
-use crate::widgets::{CONTROL_HEIGHT, Control, FONT_SIZE, ui_style};
+use crate::widgets::scroll::{Axis, BAR_WIDTH, ScrollBar, WHEEL_STEP, scroll_info};
+use crate::widgets::{
+    CONTROL_HEIGHT, Control, FONT_SIZE, focus_ring, perform_focus, step_focus, ui_style,
+};
 
 use super::settings::form::forward;
 
@@ -50,6 +54,9 @@ const GUTTER_GAP: f32 = 6.0;
 const MARKER_WIDTH: f32 = 14.0;
 /// Opacity of the added / removed line backgrounds.
 const LINE_TINT: f32 = 0.16;
+/// Longest part of a line in one row, in bytes: a longer line takes several rows, so showing some
+/// of it never lays out all of it.
+const MAX_ROW_BYTES: usize = 2_000;
 /// Shortest and tallest version list.
 const LIST_HEIGHT: (f32, f32) = (96.0, 240.0);
 
@@ -124,24 +131,77 @@ enum Diff {
     Ready(Vec<DiffHunk>),
 }
 
-/// One row of the flattened diff: a hunk header or one of its lines.
+/// One row of the flattened diff: a hunk header, or one of its lines or a part of a long one.
 #[derive(Debug, Clone, Copy)]
 struct DiffRow {
     hunk: usize,
-    line: Option<usize>,
+    part: Option<LinePart>,
 }
 
-/// Geometry of the rows, rebuilt when the diff or the width changes.
+/// The bytes `start..end` of the line with index `line` of a hunk.
+#[derive(Debug, Clone, Copy)]
+struct LinePart {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+impl LinePart {
+    fn text(self, line: &DiffLine) -> &str {
+        &line.text[self.start..self.end]
+    }
+}
+
+/// The byte ranges of the rows `text` takes: one, or several that end after a space where the
+/// text has any.
+fn row_parts(text: &str) -> impl Iterator<Item = (usize, usize)> {
+    let end_of = move |start: usize| {
+        let limit = text.floor_char_boundary(start + MAX_ROW_BYTES);
+        if limit == text.len() {
+            return limit;
+        }
+        text[start..limit]
+            .rfind(' ')
+            .map_or(limit, |space| start + space + 1)
+    };
+    std::iter::successors(Some((0, end_of(0))), move |&(_, end)| {
+        (end < text.len()).then(|| (end, end_of(end)))
+    })
+}
+
+/// Geometry of the rows, rebuilt when the diff or the width changes. Laying out text is slow, so
+/// a row has an estimated height until it comes into view.
 #[derive(Debug, Default)]
 struct RowMetrics {
     /// Top of every row and, last, the total height.
     tops: Vec<f32>,
+    /// Height of every row.
+    heights: Vec<f32>,
+    /// Whether the height of a row is the one of its text.
+    measured: Vec<bool>,
     /// Width of one line-number gutter.
     number_width: f32,
     /// Width available to the text of a line.
     text_width: f32,
     /// The width the metrics were computed for; `None` when stale.
     for_width: Option<f32>,
+}
+
+impl RowMetrics {
+    fn total(&self) -> f32 {
+        self.tops.last().copied().unwrap_or(0.0)
+    }
+
+    /// Places the rows again after the heights of `changed` were set.
+    fn stack(&mut self, changed: Range<usize>) {
+        for row in changed.start..self.heights.len() {
+            let bottom = self.tops[row] + self.heights[row];
+            if row >= changed.end && self.tops[row + 1] == bottom {
+                break;
+            }
+            self.tops[row + 1] = bottom;
+        }
+    }
 }
 
 /// The version history panel.
@@ -266,6 +326,7 @@ impl HistoryPanel {
             self.restore.id(),
             self.close.id(),
             self.bar.id(),
+            self.diff_id,
         ]
         .contains(&id)
     }
@@ -328,17 +389,18 @@ impl HistoryPanel {
             .iter()
             .enumerate()
             .flat_map(|(hunk, h)| {
-                std::iter::once(DiffRow { hunk, line: None }).chain((0..h.lines.len()).map(
-                    move |line| DiffRow {
+                let lines = h.lines.iter().enumerate().flat_map(move |(line, content)| {
+                    row_parts(&content.text).map(move |(start, end)| DiffRow {
                         hunk,
-                        line: Some(line),
-                    },
-                ))
+                        part: Some(LinePart { line, start, end }),
+                    })
+                });
+                std::iter::once(DiffRow { hunk, part: None }).chain(lines)
             })
             .collect();
         self.row_ids = self.rows.iter().map(|_| WidgetId::allocate()).collect();
         self.diff = Diff::Ready(hunks);
-        self.metrics.for_width = None;
+        self.metrics = RowMetrics::default();
         self.bar.model_mut().jump(0.0);
         true
     }
@@ -353,7 +415,7 @@ impl HistoryPanel {
         self.diff = Diff::None;
         self.rows.clear();
         self.row_ids.clear();
-        self.metrics.for_width = None;
+        self.metrics = RowMetrics::default();
     }
 
     fn choose(&mut self, id: i64) {
@@ -364,7 +426,7 @@ impl HistoryPanel {
         self.diff = Diff::Loading;
         self.rows.clear();
         self.row_ids.clear();
-        self.metrics.for_width = None;
+        self.metrics = RowMetrics::default();
         self.bar.model_mut().jump(0.0);
         self.restore.set_enabled(true);
         self.events.push(HistoryEvent::Selected(id));
@@ -392,16 +454,16 @@ impl HistoryPanel {
         }
     }
 
-    fn line(&self, row: DiffRow) -> Option<&DiffLine> {
-        self.hunks()
-            .get(row.hunk)
-            .and_then(|hunk| row.line.and_then(|line| hunk.lines.get(line)))
+    /// The line of a row and the part of it the row shows; `None` for a hunk header.
+    fn line(&self, row: DiffRow) -> Option<(&DiffLine, LinePart)> {
+        row.part
+            .map(|part| (&self.hunks()[row.hunk].lines[part.line], part))
     }
 
     /// The text of a row: the hunk header or the line.
     fn row_text(&self, row: DiffRow) -> String {
         match self.line(row) {
-            Some(line) => line.text.clone(),
+            Some((line, part)) => part.text(line).to_owned(),
             None => self.hunks().get(row.hunk).map_or_else(String::new, |hunk| {
                 let old_first = hunk.old_start + 1;
                 let new_first = hunk.new_start + 1;
@@ -427,7 +489,7 @@ impl HistoryPanel {
     /// The accessible name of a row.
     fn row_name(&self, row: DiffRow) -> String {
         let text = self.row_text(row);
-        match self.line(row).map(|line| line.kind) {
+        match self.line(row).map(|(line, _)| line.kind) {
             Some(DiffLineKind::Added) => self
                 .loc
                 .format("history-line-added", &[("text", Arg::Str(&text))]),
@@ -441,60 +503,90 @@ impl HistoryPanel {
         }
     }
 
-    /// Recomputes the row heights for the current diff and width.
-    fn measure_rows(&mut self, cx: &LayoutCx) {
+    /// Estimates the row heights for the current diff and width.
+    fn estimate_rows(&mut self, cx: &LayoutCx) {
         let width = self.diff_rect.width;
         if self.metrics.for_width == Some(width) {
             return;
         }
-        let font = cx.theme.tokens.metrics.mono_font;
-        let digits = self
-            .hunks()
-            .iter()
-            .flat_map(|hunk| hunk.lines.iter())
-            .flat_map(|line| [line.old_line, line.new_line])
-            .flatten()
-            .max()
-            .map_or(1, |last| (last + 1).to_string().len());
-        let number_width = cx
-            .text
-            .layout(
-                &"0".repeat(digits),
-                &mono_style(font),
-                &[],
-                &[],
-                f32::INFINITY,
-            )
-            .size()
-            .width;
+        let style = mono_style(cx.theme.tokens.metrics.mono_font);
+        let digit = cx.text.layout("0", &style, &[], &[], f32::INFINITY).size();
+        // The numbers grow from hunk to hunk: the last ones are the widest.
+        let last = self.hunks().last().map_or(1, |hunk| {
+            (hunk.old_start + hunk.old_count).max(hunk.new_start + hunk.new_count)
+        });
+        let number_width = digit.width * last.to_string().len() as f32;
         let text_x = 2.0 * number_width + 3.0 * GUTTER_GAP + MARKER_WIDTH;
         let text_width = (width - BAR_WIDTH - text_x - GUTTER_GAP).max(0.0);
-        let mut tops = Vec::with_capacity(self.rows.len() + 1);
-        let mut top = 0.0;
-        for row in &self.rows {
-            tops.push(top);
-            top += if row.line.is_some() {
-                let text = self.row_text(*row);
-                cx.text
-                    .layout(&text, &mono_style(font), &[], &[], text_width)
-                    .size()
-                    .height
-                    + 2.0 * LINE_PAD
-            } else {
-                HUNK_HEIGHT
-            };
-        }
-        tops.push(top);
+        let columns = (text_width / digit.width).max(1.0);
+        let heights: Vec<f32> = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.part.map_or(HUNK_HEIGHT, |part| {
+                    let lines = ((part.end - part.start) as f32 / columns).ceil().max(1.0);
+                    lines * digit.height + 2.0 * LINE_PAD
+                })
+            })
+            .collect();
+        let first = self.visible_rows().start;
+        let before = self.metrics.tops.get(first).copied().unwrap_or(0.0);
         self.metrics = RowMetrics {
-            tops,
+            tops: vec![0.0; heights.len() + 1],
+            measured: self.rows.iter().map(|row| row.part.is_none()).collect(),
+            heights,
             number_width,
             text_width,
             for_width: Some(width),
         };
+        self.metrics.stack(0..self.rows.len());
+        let above = self.metrics.tops[first] - before;
+        self.bar.model_mut().reflow(self.metrics.total(), above);
+    }
+
+    /// Lays out the rows that came into view and gives them their real heights. What row `anchor`
+    /// shows stays where it is on the screen when rows above it turn out taller or shorter.
+    fn settle(&mut self, text: &dyn TextLayoutEngine, theme: &Theme, anchor: usize) {
+        let style = mono_style(theme.tokens.metrics.mono_font);
+        loop {
+            let visible = self.visible_rows();
+            if visible.clone().all(|row| self.metrics.measured[row]) {
+                return;
+            }
+            for row in visible.clone() {
+                if let Some((line, part)) = self.line(self.rows[row])
+                    && !self.metrics.measured[row]
+                {
+                    let width = self.metrics.text_width;
+                    let size = text.layout(part.text(line), &style, &[], &[], width).size();
+                    self.metrics.heights[row] = size.height + 2.0 * LINE_PAD;
+                    self.metrics.measured[row] = true;
+                }
+            }
+            let before = self.metrics.tops[anchor];
+            self.metrics.stack(visible);
+            let above = self.metrics.tops[anchor] - before;
+            self.bar.model_mut().reflow(self.metrics.total(), above);
+        }
+    }
+
+    /// [`settle`](Self::settle) after the view jumped to a scroll offset, which it keeps.
+    fn settle_here(&mut self, text: &dyn TextLayoutEngine, theme: &Theme) {
+        self.settle(text, theme, self.visible_rows().start);
+    }
+
+    /// [`settle_here`](Self::settle_here) that stays at the end after a jump there: the real
+    /// heights of the rows that come into view move the end.
+    fn settle_jump(&mut self, text: &dyn TextLayoutEngine, theme: &Theme) {
+        let at_end = self.bar.offset() >= self.bar.model().max_offset();
+        self.settle_here(text, theme);
+        while at_end && self.bar.model_mut().jump(f32::MAX) {
+            self.settle_here(text, theme);
+        }
     }
 
     /// The rows intersecting the viewport as `first..end`.
-    fn visible_rows(&self) -> std::ops::Range<usize> {
+    fn visible_rows(&self) -> Range<usize> {
         let tops = &self.metrics.tops;
         if tops.len() < 2 {
             return 0..0;
@@ -581,6 +673,9 @@ impl Widget for HistoryPanel {
         let list_id = self.list.id();
         self.list
             .arrange(&mut cx.for_widget(list_id), self.list_rect);
+        if !self.rows.is_empty() {
+            cx.for_widget(self.diff_id).add_tab_stop();
+        }
         let restore_id = self.restore.id();
         let restore_size = self
             .restore
@@ -594,11 +689,11 @@ impl Widget for HistoryPanel {
                 CONTROL_HEIGHT,
             ),
         );
-        self.measure_rows(cx);
-        let total = self.metrics.tops.last().copied().unwrap_or(0.0);
+        self.estimate_rows(cx);
         self.bar
             .model_mut()
-            .set_extent(self.diff_rect.height, total);
+            .set_extent(self.diff_rect.height, self.metrics.total());
+        self.settle_here(cx.text, cx.theme);
         let bar_id = self.bar.id();
         self.bar.arrange(
             &mut cx.for_widget(bar_id),
@@ -666,12 +761,17 @@ impl Widget for HistoryPanel {
             }
             None => self.paint_rows(cx, canvas),
         }
+        if cx.for_widget(self.diff_id).is_focused() {
+            let radius = tokens.metrics.control_radius;
+            focus_ring::paint(canvas, self.diff_rect, radius, cx.theme);
+        }
         self.restore
             .paint(&cx.for_widget(self.restore.id()), canvas);
         self.bar.paint(&cx.for_widget(self.bar.id()), canvas);
     }
 
     fn event(&mut self, cx: &mut EventCx, e: &Event) -> EventResult {
+        let first = self.visible_rows().start;
         let mut result = forward(&mut self.close, cx, e);
         result = result.or(forward(&mut self.list, cx, e));
         result = result.or(forward(&mut self.restore, cx, e));
@@ -684,10 +784,22 @@ impl Widget for HistoryPanel {
                     result = result.or(EventResult::handled());
                 }
             }
-            Event::Pointer(_) => {
+            Event::Pointer(pointer) => {
                 result = result.or(self.bar.event(&mut cx.for_widget(bar_id), e));
                 if self.bar.take_changed() {
                     cx.invalidate(self.diff_rect);
+                }
+                if self.bar.is_dragging() {
+                    self.settle_jump(cx.text, cx.theme);
+                }
+                if pointer.kind == PointerEventKind::Down
+                    && pointer.button == Some(PointerButton::Left)
+                    && !result.handled
+                    && self.diff_rect.contains(pointer.position)
+                {
+                    cx.focus.focus(self.diff_id);
+                    cx.invalidate(self.bounds);
+                    result = EventResult::handled();
                 }
             }
             Event::AnimationFrame(now) => {
@@ -695,17 +807,12 @@ impl Widget for HistoryPanel {
                     cx.invalidate(self.diff_rect);
                 }
             }
-            Event::Key(key)
-                if key.is_down
-                    && key.vk == vk::ESCAPE
-                    && key.mods.is_empty()
-                    && !result.handled =>
-            {
-                self.events.push(HistoryEvent::Close);
-                result = result.or(EventResult::handled());
+            Event::Key(key) if key.is_down && !result.handled && self.key(cx, key) => {
+                result = EventResult::handled();
             }
             _ => {}
         }
+        self.settle(cx.text, cx.theme, first);
         self.harvest();
         result
     }
@@ -743,15 +850,18 @@ impl Widget for HistoryPanel {
             self.bar.access(&cx.for_widget(self.bar.id()), out);
             diff_children.push(self.bar.id());
         }
-        out.insert(
-            AccessNode::new(
-                self.diff_id,
-                Role::List,
-                self.loc.text("history-diff"),
-                self.diff_rect,
-            )
-            .with_children(diff_children),
-        );
+        let diff_cx = cx.for_widget(self.diff_id);
+        let mut diff = AccessNode::new(
+            self.diff_id,
+            Role::List,
+            self.loc.text("history-diff"),
+            self.diff_rect,
+        )
+        .with_children(diff_children);
+        diff.state.focusable = diff_cx.is_focusable();
+        diff.state.focused = diff_cx.is_focused();
+        diff.patterns.scroll = Some(scroll_info(&Default::default(), self.bar.model()));
+        out.insert(diff);
         out.insert(
             AccessNode::new(
                 self.id,
@@ -776,18 +886,79 @@ impl Widget for HistoryPanel {
             self.restore.perform(&mut cx.for_widget(target), a)
         } else if target == self.bar.id() {
             self.bar.perform(&mut cx.for_widget(target), a)
+        } else if target == self.diff_id {
+            self.perform_diff(cx, a)
         } else if target == self.list.id() {
             self.list.perform(&mut cx.for_widget(target), a)
         } else {
             self.list
                 .perform_item(&mut cx.for_widget(target), target, a)
         };
+        if target == self.bar.id() || target == self.diff_id {
+            self.settle_jump(cx.text, cx.theme);
+            cx.invalidate(self.diff_rect);
+        }
         self.harvest();
         handled
     }
 }
 
 impl HistoryPanel {
+    /// Esc closes the panel, Tab walks through its controls. While the changes have the keyboard
+    /// the arrow and page keys scroll them.
+    fn key(&mut self, cx: &mut EventCx, key: &KeyEvent) -> bool {
+        let plain = key.mods.is_empty();
+        match key.vk {
+            vk::ESCAPE if plain => self.events.push(HistoryEvent::Close),
+            vk::TAB if plain || key.mods == Modifiers::SHIFT => {
+                let stops = [
+                    self.close.id(),
+                    self.list.id(),
+                    self.diff_id,
+                    self.restore.id(),
+                ];
+                step_focus(cx.focus, &stops, plain);
+            }
+            _ => return plain && cx.focus.is_focused(self.diff_id) && self.scroll_key(cx, key.vk),
+        }
+        cx.invalidate(self.bounds);
+        true
+    }
+
+    fn scroll_key(&mut self, cx: &mut EventCx, key: u16) -> bool {
+        let model = self.bar.model_mut();
+        let page = model.page();
+        match key {
+            vk::UP => model.scroll_by(-WHEEL_STEP),
+            vk::DOWN => model.scroll_by(WHEEL_STEP),
+            vk::PAGE_UP => model.scroll_by(-page),
+            vk::PAGE_DOWN => model.scroll_by(page),
+            vk::HOME => model.jump(0.0),
+            vk::END => model.jump(f32::MAX),
+            _ => return false,
+        };
+        if matches!(key, vk::HOME | vk::END) {
+            self.settle_jump(cx.text, cx.theme);
+        }
+        cx.invalidate(self.diff_rect);
+        true
+    }
+
+    /// Carries out `a` on the list of changes.
+    fn perform_diff(&mut self, cx: &mut EventCx, a: &AccessAction) -> bool {
+        match a {
+            AccessAction::Focus => perform_focus(&mut cx.for_widget(self.diff_id)),
+            AccessAction::ScrollTo {
+                vertical: Some(percent),
+                ..
+            } => {
+                self.bar.model_mut().jump_percent(*percent);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn harvest(&mut self) {
         let selection = self
             .list
@@ -820,7 +991,7 @@ impl HistoryPanel {
         for index in self.visible_rows() {
             let row = self.rows[index];
             let rect = self.row_rect(index);
-            let Some(line) = self.line(row) else {
+            let Some((line, part)) = self.line(row) else {
                 canvas.fill_rect(rect, tokens.code_bg);
                 let layout = cx
                     .text
@@ -844,32 +1015,34 @@ impl HistoryPanel {
                 canvas.fill_rect(rect, tint.with_alpha(LINE_TINT));
             }
             let number_width = self.metrics.number_width;
-            let columns = [
-                (line.old_line, rect.x + GUTTER_GAP),
-                (line.new_line, rect.x + 2.0 * GUTTER_GAP + number_width),
-            ];
-            for (number, x) in columns {
-                if let Some(number) = number {
-                    let layout =
-                        cx.text
-                            .layout(&(number + 1).to_string(), &style, &[], &[], f32::INFINITY);
-                    canvas.draw_text_layout(
-                        layout.as_ref(),
-                        Point::new(x + number_width - layout.size().width, rect.y + LINE_PAD),
-                        tokens.text_muted,
-                    );
-                }
-            }
             let marker_x = rect.x + 3.0 * GUTTER_GAP + 2.0 * number_width;
-            let marker_layout = cx.text.layout(marker, &style, &[], &[], f32::INFINITY);
-            canvas.draw_text_layout(
-                marker_layout.as_ref(),
-                Point::new(marker_x, rect.y + LINE_PAD),
-                tokens.text_muted,
-            );
-            let text_layout = cx
-                .text
-                .layout(&line.text, &style, &[], &[], self.metrics.text_width);
+            // The numbers and the marker stand once, at the start of the line.
+            if part.start == 0 {
+                let columns = [
+                    (line.old_line, rect.x + GUTTER_GAP),
+                    (line.new_line, rect.x + 2.0 * GUTTER_GAP + number_width),
+                ];
+                for (number, x) in columns {
+                    if let Some(number) = number {
+                        let number = (number + 1).to_string();
+                        let layout = cx.text.layout(&number, &style, &[], &[], f32::INFINITY);
+                        canvas.draw_text_layout(
+                            layout.as_ref(),
+                            Point::new(x + number_width - layout.size().width, rect.y + LINE_PAD),
+                            tokens.text_muted,
+                        );
+                    }
+                }
+                let layout = cx.text.layout(marker, &style, &[], &[], f32::INFINITY);
+                canvas.draw_text_layout(
+                    layout.as_ref(),
+                    Point::new(marker_x, rect.y + LINE_PAD),
+                    tokens.text_muted,
+                );
+            }
+            let text_layout =
+                cx.text
+                    .layout(part.text(line), &style, &[], &[], self.metrics.text_width);
             canvas.draw_text_layout(
                 text_layout.as_ref(),
                 Point::new(marker_x + MARKER_WIDTH, rect.y + LINE_PAD),

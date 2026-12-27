@@ -9,14 +9,15 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use ssw_ui::services::{ServiceError, Shell};
+use ssw_ui::services::{RecycleOutcome, ServiceError, Shell};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    AssocIsDangerous, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FileOperation,
-    IFileOperation, IFileOperationProgressSink, ILCreateFromPathW, ILFree, IShellItem,
-    SEE_MASK_NOASYNC, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetPathFromIDListW,
+    AssocIsDangerous, COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO,
+    FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FileOperation, IFileOperation,
+    IFileOperationProgressSink, ILCreateFromPathW, ILFree, IShellItem, SEE_MASK_NOASYNC,
+    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetPathFromIDListW,
     SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -51,10 +52,13 @@ pub fn is_dangerous_extension(extension: &str) -> bool {
     unsafe { AssocIsDangerous(&HSTRING::from(extension)) }.as_bool()
 }
 
-/// The extension of `path` with a leading dot (empty when it has none).
+/// The extension of `path` with a leading dot (empty when it has none). Dots and spaces at the
+/// end of a name do not count: Windows drops them, so `setup.exe.` opens `setup.exe`.
 #[must_use]
 pub fn dotted_extension(path: &Path) -> String {
-    path.extension()
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Path::new(name.trim_end_matches(['.', ' ']))
+        .extension()
         .map(|extension| format!(".{}", extension.to_string_lossy()))
         .unwrap_or_default()
 }
@@ -217,7 +221,7 @@ impl<H: ShellHost> Shell for WindowsShell<H> {
             .map_err(|error| failed(SERVICE, error))
     }
 
-    fn recycle(&mut self, path: &Path) -> Result<(), ServiceError> {
+    fn recycle(&mut self, path: &Path) -> Result<RecycleOutcome, ServiceError> {
         // SAFETY: standard IFileOperation usage.
         let operation: IFileOperation =
             check(unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) })
@@ -227,7 +231,7 @@ impl<H: ShellHost> Shell for WindowsShell<H> {
             SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>)
         }
         .map_err(|error| failed(SERVICE, error))?;
-        recycle_item(&operation, &item)
+        recycle_item(&operation, &item, self.owner_window().unwrap_or_default())
     }
 
     fn open_default_apps_settings(&mut self) -> Result<(), ServiceError> {
@@ -236,20 +240,37 @@ impl<H: ShellHost> Shell for WindowsShell<H> {
     }
 }
 
-/// Moves `item` to the Recycle Bin with `operation`, synchronously and without any
-/// confirmation or error window.
-fn recycle_item(operation: &IFileOperation, item: &IShellItem) -> Result<(), ServiceError> {
+/// How an item is recycled: no progress or error window, but the question of the system before it
+/// deletes something for good (network shares and many removable drives have no Recycle Bin, and
+/// a file can be too large for it). `FOF_NOCONFIRMATION` must stay out: with it, items on a
+/// network share are deleted for good without a question, whatever `FOF_WANTNUKEWARNING` says.
+const RECYCLE_FLAGS: FILEOPERATION_FLAGS =
+    FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOF_NOERRORUI.0 | FOF_SILENT.0 | FOF_WANTNUKEWARNING.0);
+
+/// Moves `item` to the Recycle Bin with `operation`, synchronously. `owner` is the window the
+/// question before a permanent deletion belongs to.
+fn recycle_item(
+    operation: &IFileOperation,
+    item: &IShellItem,
+    owner: HWND,
+) -> Result<RecycleOutcome, ServiceError> {
     // SAFETY: live COM objects; the operation runs synchronously, so nothing outlives the call.
     unsafe {
+        // Without an owner the question is a window of its own: no reason to fail.
+        let _ = operation.SetOwnerWindow(owner);
         operation
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT)
+            .SetOperationFlags(RECYCLE_FLAGS)
             .map_err(|error| failed(SERVICE, error))?;
         operation
             .DeleteItem(item, None::<&IFileOperationProgressSink>)
             .map_err(|error| failed(SERVICE, error))?;
-        operation
-            .PerformOperations()
-            .map_err(|error| failed(SERVICE, error))?;
+        match operation.PerformOperations() {
+            Err(error) if error.code() == COPYENGINE_E_USER_CANCELLED => {
+                return Ok(RecycleOutcome::Declined);
+            }
+            performed => performed.map_err(|error| failed(SERVICE, error))?,
+        }
+        // An item that is in use or protected ends the operation without an error code.
         if operation
             .GetAnyOperationsAborted()
             .map_err(|error| failed(SERVICE, error))?
@@ -258,21 +279,21 @@ fn recycle_item(operation: &IFileOperation, item: &IShellItem) -> Result<(), Ser
             return Err(failed(SERVICE, "the Recycle Bin operation was aborted"));
         }
     }
-    Ok(())
+    Ok(RecycleOutcome::Deleted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::com::ComGuard;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyChangeArray;
     use windows::Win32::UI::Shell::{
-        FILEOPERATION_FLAGS, IFileOperation_Impl, IOperationsProgressDialog, SEE_MASK_FLAG_NO_UI,
+        IFileOperation_Impl, IOperationsProgressDialog, SEE_MASK_FLAG_NO_UI,
     };
-    use windows::core::{BOOL, IUnknown, Ref, implement};
+    use windows::core::{BOOL, HRESULT, IUnknown, Ref, implement};
 
     /// The methods of a file operation that recycling never calls.
     macro_rules! unsupported {
@@ -289,25 +310,30 @@ mod tests {
     /// the one scripted and answers whether the operation was aborted.
     #[implement(IFileOperation)]
     struct ScriptedOperation {
-        failing: Option<usize>,
+        failing: Option<(usize, HRESULT)>,
         aborted: bool,
         calls: Rc<RefCell<Vec<&'static str>>>,
         flags: Rc<RefCell<Option<i32>>>,
+        owner: Rc<Cell<HWND>>,
     }
 
     impl ScriptedOperation {
         fn step(&self, name: &'static str) -> windows::core::Result<()> {
             let index = self.calls.borrow().len();
             self.calls.borrow_mut().push(name);
-            if self.failing == Some(index) {
-                Err(E_FAIL.into())
-            } else {
-                Ok(())
+            match self.failing {
+                Some((step, code)) if step == index => Err(code.into()),
+                _ => Ok(()),
             }
         }
     }
 
     impl IFileOperation_Impl for ScriptedOperation_Impl {
+        fn SetOwnerWindow(&self, owner: HWND) -> windows::core::Result<()> {
+            self.owner.set(owner);
+            Ok(())
+        }
+
         fn SetOperationFlags(&self, flags: FILEOPERATION_FLAGS) -> windows::core::Result<()> {
             *self.flags.borrow_mut() = Some(flags.0 as i32);
             self.step("SetOperationFlags")
@@ -336,7 +362,6 @@ mod tests {
             SetProgressMessage(_message: &PCWSTR) -> ();
             SetProgressDialog(_dialog: Ref<IOperationsProgressDialog>) -> ();
             SetProperties(_properties: Ref<IPropertyChangeArray>) -> ();
-            SetOwnerWindow(_owner: HWND) -> ();
             ApplyPropertiesToItem(_item: Ref<IShellItem>) -> ();
             ApplyPropertiesToItems(_items: Ref<IUnknown>) -> ();
             RenameItem(_item: Ref<IShellItem>, _name: &PCWSTR, _sink: Ref<IFileOperationProgressSink>) -> ();
@@ -353,16 +378,22 @@ mod tests {
     /// Recycles a folder through a scripted operation (nothing is moved, whatever happens);
     /// returns the outcome, the calls made and the flags the operation was given.
     fn recycle_through(
-        failing: Option<usize>,
+        failing: Option<(usize, HRESULT)>,
         aborted: bool,
-    ) -> (Result<(), ServiceError>, Vec<&'static str>, Option<i32>) {
+    ) -> (
+        Result<RecycleOutcome, ServiceError>,
+        Vec<&'static str>,
+        Option<i32>,
+    ) {
         let calls = Rc::new(RefCell::new(Vec::new()));
         let flags = Rc::new(RefCell::new(None));
+        let owner = Rc::new(Cell::new(HWND::default()));
         let operation: IFileOperation = ScriptedOperation {
             failing,
             aborted,
             calls: Rc::clone(&calls),
             flags: Rc::clone(&flags),
+            owner: Rc::clone(&owner),
         }
         .into();
         // SAFETY: valid NUL-terminated path of an existing folder.
@@ -373,17 +404,19 @@ mod tests {
             )
         }
         .unwrap();
-        let outcome = recycle_item(&operation, &item);
+        let asking = HWND(std::ptr::dangling_mut());
+        let outcome = recycle_item(&operation, &item, asking);
+        assert_eq!(owner.get(), asking, "a question belongs to this window");
         let calls = calls.borrow().clone();
         let flags = *flags.borrow();
         (outcome, calls, flags)
     }
 
     #[test]
-    fn recycling_asks_for_no_confirmation_and_no_error_window() {
+    fn recycling_asks_only_before_it_would_delete_for_good() {
         let _com = ComGuard::apartment_threaded().unwrap();
         let (outcome, calls, flags) = recycle_through(None, false);
-        outcome.unwrap();
+        assert_eq!(outcome, Ok(RecycleOutcome::Deleted));
         assert_eq!(
             calls,
             [
@@ -395,16 +428,27 @@ mod tests {
         );
         assert_eq!(
             flags,
-            Some((FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as i32),
-            "undo (the Recycle Bin), no prompt, no error window, no progress window"
+            Some(0x4444),
+            "undo (the Recycle Bin, 0x40), a warning before a permanent deletion (0x4000), no \
+             error window (0x400), no progress window (0x4); with 0x10 (no confirmation) a \
+             network share would lose the item without a question"
         );
+    }
+
+    #[test]
+    fn declining_to_delete_for_good_is_an_answer_and_no_failure() {
+        let _com = ComGuard::apartment_threaded().unwrap();
+        // The system reports the refusal as the error of the third call, and as an abort.
+        let (outcome, calls, _) = recycle_through(Some((2, COPYENGINE_E_USER_CANCELLED)), true);
+        assert_eq!(outcome, Ok(RecycleOutcome::Declined));
+        assert_eq!(calls.len(), 3);
     }
 
     #[test]
     fn a_failing_step_ends_the_recycling_with_a_shell_error() {
         let _com = ComGuard::apartment_threaded().unwrap();
         for (failing, steps) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
-            let (outcome, calls, _) = recycle_through(Some(failing), false);
+            let (outcome, calls, _) = recycle_through(Some((failing, E_FAIL)), false);
             let error = outcome.unwrap_err();
             assert!(
                 matches!(
@@ -428,6 +472,7 @@ mod tests {
             aborted: false,
             calls: Rc::clone(&calls),
             flags: Rc::new(RefCell::new(None)),
+            owner: Rc::new(Cell::new(HWND::default())),
         }
         .into();
         let (no_sink, no_item, no_items) = (
@@ -446,7 +491,6 @@ mod tests {
                     .SetProgressDialog(None::<&IOperationsProgressDialog>)
                     .err(),
                 operation.SetProperties(None::<&IPropertyChangeArray>).err(),
-                operation.SetOwnerWindow(HWND::default()).err(),
                 operation.ApplyPropertiesToItem(no_item).err(),
                 operation.ApplyPropertiesToItems(no_items).err(),
                 operation.RenameItem(no_item, name, no_sink).err(),
@@ -507,6 +551,11 @@ mod tests {
         assert!(!is_dangerous_extension(".txt"));
         assert_eq!(dotted_extension(Path::new("C:\\a\\b.MD")), ".MD");
         assert_eq!(dotted_extension(Path::new("C:\\a\\noext")), "");
+        // Windows opens `setup.exe` for all of these.
+        for name in ["setup.exe.", "setup.exe ", "setup.exe. ."] {
+            assert_eq!(dotted_extension(&Path::new("C:\\a").join(name)), ".exe");
+        }
+        assert_eq!(dotted_extension(Path::new("C:\\")), "");
     }
 
     #[test]

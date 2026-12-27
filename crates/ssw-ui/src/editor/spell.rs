@@ -1,11 +1,12 @@
-//! Spell check (spec §2.6): red squiggles under misspelled words of paragraphs and headings, and
-//! the data of the spelling context menu.
+//! Spell check (spec §2.6): red squiggles under misspelled words, and the data of the spelling
+//! context menu.
 //!
 //! The checker itself is behind [`SpellProvider`] (the app implements it with the Windows
 //! `ISpellCheckerFactory` of `ssw-win`). [`SpellRenderer`] wraps the renderer of a block class:
 //! while the block is measured it extracts the checkable text of the block, and when the block
 //! is painted it paints a wavy underline below each misspelled word after the wrapped layout
-//! has painted.
+//! has painted. The paragraphs and headings inside lists, quotes, callouts and footnotes and the
+//! cells of tables are checked the same way, each as a text of its own.
 //!
 //! Laying a block out never waits for the checker (a call into the system costs more than
 //! shaping the text): a painted block whose text has no answer yet shows no squiggles and
@@ -30,6 +31,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::iter;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -266,10 +268,11 @@ impl Default for SpellStrings {
     }
 }
 
-/// Wraps the paragraph and heading renderers of `registry` with spell checking by `spell`.
-/// Renderers that other modules register for these classes afterwards replace the wrapper; wrap
-/// them with [`SpellRenderer::new`] instead.
+/// Wraps the paragraph and heading renderers of `registry` with spell checking by `spell`, which
+/// also checks the text inside containers and tables. Renderers that other modules register for
+/// these classes afterwards replace the wrapper; wrap them with [`SpellRenderer::new`] instead.
 pub fn register(registry: &mut BlockRegistry, spell: Rc<SpellCheck>) {
+    registry.set_spell(Rc::clone(&spell));
     registry.register(
         BlockClass::Paragraph,
         Rc::new(SpellRenderer::new(
@@ -308,29 +311,49 @@ impl SpellRenderer {
 impl BlockRenderer for SpellRenderer {
     fn measure(&self, cx: &BlockCx<'_>, block: &Block) -> Box<dyn BlockLayout> {
         let layout = self.inner.measure(cx, block);
-        if !self.spell.enabled() {
-            return layout;
-        }
-        let checkable = Checkable::collect(cx.buffer, &block.inlines);
-        if checkable.text.trim().is_empty() {
-            return layout;
-        }
-        // A text known to be clean needs no wrapper; any other (answered or not) gets one,
-        // which asks for the answer when it is painted.
-        if self
-            .spell
-            .cached(&checkable.text)
-            .is_some_and(|found| found.is_empty())
-        {
-            return layout;
-        }
-        Box::new(SpellLayout {
-            inner: layout,
+        checked(
+            &self.spell,
+            cx,
+            layout,
+            iter::once(block.inlines.as_slice()),
+        )
+    }
+}
+
+/// `layout` with squiggles under the misspelled words of `texts`, the inline content of its
+/// paragraphs or table cells.
+pub(super) fn checked<'a>(
+    spell: &Rc<SpellCheck>,
+    cx: &BlockCx<'_>,
+    layout: Box<dyn BlockLayout>,
+    texts: impl Iterator<Item = &'a [Inline]>,
+) -> Box<dyn BlockLayout> {
+    if !spell.enabled() {
+        return layout;
+    }
+    // A text known to be clean needs no squiggles; any other (answered or not) is kept and asks
+    // for the answer when it is painted.
+    let texts: Vec<CheckedText> = texts
+        .map(|inlines| Checkable::collect(cx.buffer, inlines))
+        .filter(|checkable| {
+            !checkable.text.trim().is_empty()
+                && spell
+                    .cached(&checkable.text)
+                    .is_none_or(|found| !found.is_empty())
+        })
+        .map(|checkable| CheckedText {
             checkable,
             found: OnceCell::new(),
-            spell: Rc::clone(&self.spell),
         })
+        .collect();
+    if texts.is_empty() {
+        return layout;
     }
+    Box::new(SpellLayout {
+        inner: layout,
+        texts,
+        spell: Rc::clone(spell),
+    })
 }
 
 /// A misspelled word: where it is in the document and what it says.
@@ -403,7 +426,7 @@ impl Checkable {
                     self.gap = true;
                 }
                 InlineKind::Code { .. }
-                | InlineKind::InlineMath
+                | InlineKind::InlineMath { .. }
                 | InlineKind::FootnoteRef { .. }
                 | InlineKind::HardBreak
                 | InlineKind::SoftBreak
@@ -457,36 +480,66 @@ impl Checkable {
     }
 }
 
-/// The wrapped layout plus the squiggles.
-struct SpellLayout {
-    inner: Box<dyn BlockLayout>,
-    /// The text that is checked and the map back to the document.
+/// The text of one paragraph, heading or table cell and what the service said about it.
+struct CheckedText {
+    /// The text that is checked and the map back to the document; never empty.
     checkable: Checkable,
     /// The misspelled words, once the service has answered for the text.
     found: OnceCell<Vec<Miss>>,
+}
+
+impl CheckedText {
+    /// The misspelled words; `None` while the text waits for its check.
+    fn misses(&self, spell: &SpellCheck) -> Option<&[Miss]> {
+        if let Some(found) = self.found.get() {
+            return Some(found);
+        }
+        let ranges = spell.cached(&self.checkable.text)?;
+        Some(self.found.get_or_init(|| {
+            ranges
+                .iter()
+                .filter_map(|range| self.checkable.miss(range))
+                .collect()
+        }))
+    }
+
+    /// Where the text is in the document.
+    fn source(&self) -> TextRange {
+        let pieces = &self.checkable.pieces;
+        let last = &pieces[pieces.len() - 1];
+        TextRange::new(pieces[0].source, last.source + last.len)
+    }
+
+    /// The heights the text covers in `layout`.
+    fn extent(&self, layout: &dyn BlockLayout) -> (f32, f32) {
+        let source = self.source();
+        let top = layout.caret_rect(source.start).y;
+        (top, layout.caret_rect(source.end).bottom())
+    }
+}
+
+/// The wrapped layout plus the squiggles.
+struct SpellLayout {
+    inner: Box<dyn BlockLayout>,
+    /// In source order.
+    texts: Vec<CheckedText>,
     spell: Rc<SpellCheck>,
 }
 
 impl SpellLayout {
-    /// The misspelled words; none while the text waits for its check (it is requested again
-    /// every time this is asked and the answer is still missing, so a service that started over
-    /// or forgot the request is asked once more).
-    fn misses(&self) -> &[Miss] {
-        if let Some(found) = self.found.get() {
-            return found;
-        }
-        match self.spell.cached(&self.checkable.text) {
-            Some(ranges) => self.found.get_or_init(|| {
-                ranges
-                    .iter()
-                    .filter_map(|range| self.checkable.miss(range))
-                    .collect()
-            }),
-            None => {
-                self.spell.request(&self.checkable.text);
-                &[]
-            }
-        }
+    /// The texts that can be in view between the block-local heights `visible`: those of the
+    /// shown rows of a table, all of them in a layout that cannot tell.
+    fn near(&self, (top, bottom): (f32, f32)) -> &[CheckedText] {
+        let Some(shown) = self.inner.source_between(top, bottom) else {
+            return &self.texts;
+        };
+        let first = self
+            .texts
+            .partition_point(|text| text.source().end <= shown.start);
+        let end = self
+            .texts
+            .partition_point(|text| text.source().start < shown.end);
+        &self.texts[first..end]
     }
 }
 
@@ -514,9 +567,21 @@ impl BlockLayout for SpellLayout {
 
     fn paint(&self, cx: &BlockPaintCx<'_>, canvas: &mut dyn Canvas) {
         self.inner.paint(cx, canvas);
-        for miss in self.misses() {
-            for rect in self.inner.selection_rects(miss.range) {
-                squiggle(canvas, rect, cx.theme.tokens.error);
+        for text in self.near(cx.visible) {
+            let (top, bottom) = text.extent(self.inner.as_ref());
+            if !cx.shows(top, bottom) {
+                continue;
+            }
+            let Some(misses) = text.misses(&self.spell) else {
+                // Asked again at every paint until the answer is there: a service that started
+                // over or forgot the request is asked once more.
+                self.spell.request(&text.checkable.text);
+                continue;
+            };
+            for miss in misses {
+                for rect in self.inner.selection_rects(miss.range) {
+                    squiggle(canvas, rect, cx.theme.tokens.error);
+                }
             }
         }
     }
@@ -550,7 +615,12 @@ impl BlockLayout for SpellLayout {
     }
 
     fn context_menu(&self, point: Point, origin: Point) -> Option<EditorEvent> {
-        for miss in self.misses() {
+        let misses = self
+            .texts
+            .iter()
+            .filter_map(|text| text.misses(&self.spell))
+            .flatten();
+        for miss in misses {
             let hit = self
                 .inner
                 .selection_rects(miss.range)

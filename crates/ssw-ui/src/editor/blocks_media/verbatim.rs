@@ -210,7 +210,8 @@ pub(super) struct SourceText {
 
 impl SourceText {
     /// Lays `display` out with `base` (and its styles) in `width`.
-    pub fn new(display: Display, base: &TextStyle, width: f32, cx: &BlockCx<'_>) -> Self {
+    pub fn new(mut display: Display, base: &TextStyle, width: f32, cx: &BlockCx<'_>) -> Self {
+        display.color_selection(cx.reveal, &cx.theme.tokens, base);
         let layout = display.layout(cx.text, base, width);
         Self {
             layout,

@@ -374,8 +374,11 @@ pub enum InlineKind {
     FootnoteRef {
         label: String,
     },
-    /// `$x$`; `content` is the TeX source.
-    InlineMath,
+    /// `$x$`; `text` is the TeX source, without the line prefixes of the blocks around it and
+    /// without the backslashes that escape the pipes of a table cell.
+    InlineMath {
+        text: String,
+    },
     /// Backslash or two-plus spaces before a line ending; `markers` holds the backslash or
     /// spaces. `range` includes the line ending.
     HardBreak,

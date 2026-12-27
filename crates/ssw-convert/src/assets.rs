@@ -117,6 +117,20 @@ pub fn is_external_url(dest: &str) -> bool {
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
+/// True for link targets that run script or carry their own document. Browsers ignore white space
+/// and control characters inside the scheme, so these do not hide it.
+pub(crate) fn is_unsafe_link(dest: &str) -> bool {
+    let start: String = dest
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take("javascript:".len())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["javascript:", "vbscript:", "data:"]
+        .iter()
+        .any(|scheme| start.starts_with(scheme))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

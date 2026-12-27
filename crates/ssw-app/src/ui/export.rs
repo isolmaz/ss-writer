@@ -3,10 +3,13 @@
 //! File → Export → *format* asks for the target file (Save dialog: the document's name and
 //! folder, or the Documents folder for an untitled buffer), runs the conversion on a worker
 //! ([`job`]) with the options of the Export settings, writes atomically, shows taskbar progress
-//! while it runs and reports the result with "open" / "show in folder". Print lays the pages
-//! out on a worker and prints them through the [`Printing`] seam; Share hands the saved file to
-//! the [`Sharing`] seam. The real adapters ([`SystemPrinting`], [`SystemSharing`]) sit over
-//! `ssw_win::print` and `ssw_win::share`; tests install recording ones.
+//! while it runs and reports the result with "open" / "show in folder". The user asked for the
+//! file, so an export goes on when its window closes, and leaving the application waits for it,
+//! but gives up with a message when no job ends for 5 minutes ([`Controller::finish_exports`]).
+//! Print lays the pages out on a worker and prints them through the [`Printing`] seam; Share
+//! hands the saved file to the [`Sharing`] seam. The real adapters ([`SystemPrinting`],
+//! [`SystemSharing`]) sit over `ssw_win::print` and `ssw_win::share`; tests install recording
+//! ones.
 //!
 //! A worker's completion callback runs inside the application core's pump: nothing here
 //! touches [`Controller::core`] from a callback.
@@ -17,6 +20,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ssw_core::command::CommandId;
 use ssw_core::i18n::Arg;
@@ -52,6 +56,18 @@ pub use job::{
 
 /// Job keys of exports start here (above the keys of the other jobs).
 const EXPORT_KEY_BASE: u64 = 0x5353_5745_0000_0000;
+
+/// How often leaving the application looks whether the last exports are done.
+const FINISH_POLL: Duration = Duration::from_millis(10);
+
+/// How long leaving the application waits while no job ends. Meant to be longer than the export
+/// of a very large document and than Windows takes to report a share that is gone, so that only
+/// a worker that hangs gets here.
+const FINISH_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// The most that the time between two looks counts as waiting. After a longer one the computer
+/// was asleep, and the exports with it.
+const FINISH_STEP: Duration = Duration::from_secs(10);
 
 /// The export format a File → Export command stands for.
 #[must_use]
@@ -213,6 +229,8 @@ pub struct ExportState {
     sharing: RefCell<Option<Box<dyn Sharing>>>,
     numbers: Cell<u64>,
     running: RefCell<HashMap<WindowId, usize>>,
+    /// Exports whose result was not reported yet, whichever window they started in.
+    unfinished: RefCell<Vec<Rc<Label>>>,
 }
 
 impl fmt::Debug for ExportState {
@@ -447,28 +465,58 @@ impl Controller {
         });
     }
 
+    /// Runs the export `work` on a worker and tells the user how it ended. It belongs to no
+    /// window: the file is written whether or not `cell` stays open.
     fn run_export_job<F>(&self, cell: &Rc<WindowCell>, label: Label, work: F)
     where
         F: FnOnce() -> Result<Vec<PathBuf>, ExportFailure> + Send + 'static,
     {
-        let done_label = label.clone();
-        let submitted =
-            self.submit_export(cell, JobKind::Export, work, move |controller, outcome| {
-                controller.report_export(&done_label, outcome);
-            });
-        if let Err(error) = submitted {
-            let reason = self.i18n().format(
-                "export-reason-busy",
-                &[("reason", Arg::Str(&error.to_string()))],
-            );
-            self.report_failure(&label, &reason);
+        let label = Rc::new(label);
+        self.export.unfinished.borrow_mut().push(Rc::clone(&label));
+        let done = move |controller: &Controller, outcome: Outcome| {
+            let unfinished = &controller.export.unfinished;
+            unfinished
+                .borrow_mut()
+                .retain(|other| !Rc::ptr_eq(other, &label));
+            controller.report_export(&label, outcome);
+        };
+        // Only the work of a closed window is refused.
+        let _ = self.submit_export(cell, None, JobKind::Export, work, done);
+    }
+
+    /// The application leaves: waits until every export the user started has written its file.
+    /// When no job ends for `FINISH_LIMIT`, a worker hangs in a drive or share that does not
+    /// answer: the exports that are left are given up, which the user is told, and the pool
+    /// leaves the worker behind when it is dropped. Every target file is as it was or complete:
+    /// the pages of a PNG or JPG export that were written stay. Only a TextBundle folder can be
+    /// left half-written.
+    pub fn finish_exports(&self) {
+        let workers = Rc::clone(&self.core().borrow().workers);
+        let mut waited = Duration::ZERO;
+        let mut last = self.clock.now();
+        while !self.export.unfinished.borrow().is_empty() {
+            let now = self.clock.now();
+            waited += (now - last).min(FINISH_STEP);
+            last = now;
+            if workers.poll() > 0 {
+                waited = Duration::ZERO;
+            } else if waited < FINISH_LIMIT {
+                std::thread::sleep(FINISH_POLL);
+            } else {
+                let reason = self.i18n().text("app-error-file");
+                for label in self.export.unfinished.take() {
+                    self.report_failure(&label, &reason);
+                }
+            }
         }
     }
 
-    /// Runs `work` on a worker with taskbar progress; `done` runs on the UI thread.
+    /// Runs `work` on a worker with taskbar progress on the button of `cell`; `done` runs on the
+    /// UI thread. The job ends with the window `owner`.
     fn submit_export<T, F, D>(
         &self,
         cell: &Rc<WindowCell>,
+        owner: Option<WindowId>,
         kind: JobKind,
         work: F,
         done: D,
@@ -483,7 +531,7 @@ impl Controller {
         self.export.numbers.set(number);
         let spec = JobSpec {
             kind,
-            window: Some(id),
+            window: owner,
             key: JobKey(EXPORT_KEY_BASE + number),
             generation: number,
         };
@@ -534,6 +582,8 @@ impl Controller {
     fn report_export(&self, label: &Label, outcome: Outcome) {
         let i18n = self.i18n();
         match outcome {
+            // The user has left the application: only a failure is still worth a message.
+            Ok(Ok(_)) if self.windows().is_empty() => {}
             Ok(Ok(files)) => self.report_done(label, &files),
             Ok(Err(failure)) => {
                 let reason = self.failure_reason(&failure);
@@ -646,6 +696,7 @@ impl Controller {
         let title = stem.clone();
         let submitted = self.submit_export(
             cell,
+            Some(cell.id),
             JobKind::Render,
             move || layout_pages(&markdown, plain, source_dir.as_deref(), &options, &title),
             move |controller, outcome| controller.finish_print(owner, &stem, outcome),
@@ -708,17 +759,22 @@ impl Controller {
             return;
         };
         let i18n = self.i18n();
-        let Some(path) = entry.path() else {
+        if entry.is_untitled() {
             self.say(
                 "export-share-title",
                 i18n.text("export-share-unsaved"),
                 MessageBoxIcon::Information,
             );
             return;
-        };
+        }
         if entry.is_dirty() {
             self.run_command(cell.id, CommandId::FileSave);
         }
+        // Saving an imported document gives it another file, so the path is read after it. When
+        // the save failed (the user was told) or was cancelled, the file is not the document.
+        let Some(path) = entry.path().filter(|_| !entry.is_dirty()) else {
+            return;
+        };
         let title = entry.title(i18n);
         let Some(mut sharing) = self.export.sharing.borrow_mut().take() else {
             self.say(
@@ -891,6 +947,14 @@ mod tests {
         let (one, folder) = (&dialogs[before].1, &dialogs[before + 2].1);
         assert!(one.contains("notes.pdf"), "{one}");
         assert!(folder.contains("C:\\out"), "{folder}");
+
+        // The user has left: a finished export asks nothing any more.
+        for window in controller.windows() {
+            controller.close_window(window.id);
+        }
+        let file = PathBuf::from("C:\\out\\notes.pdf");
+        controller.report_export(&label(), Ok(Ok(vec![file])));
+        assert_eq!(shown(&services).len(), before + 4);
     }
 
     fn label() -> Label {

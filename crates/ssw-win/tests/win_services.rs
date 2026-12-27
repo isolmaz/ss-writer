@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use ssw_ui::services::{
     Clock, Dialogs, FileFilter, MessageBoxButtons, MessageBoxIcon, MessageBoxOptions,
-    MessageBoxResult, OpenFileOptions, PickFolderOptions, SaveFileOptions, ServiceError, Shell,
+    MessageBoxResult, OpenFileOptions, PickFolderOptions, RecycleOutcome, SaveFileOptions,
+    ServiceError, Shell,
 };
 use ssw_win::com::{ComGuard, WinError};
 use ssw_win::services::clock::QpcClock;
@@ -1017,7 +1018,7 @@ fn recycling_moves_a_file_to_the_bin_and_the_test_purges_it_again() {
     let file = std::env::temp_dir().join(bin.name("-note.md"));
     std::fs::write(&file, b"recycle me").unwrap();
     let (mut shell, executed, revealed) = shell(false);
-    shell.recycle(&file).unwrap();
+    assert_eq!(shell.recycle(&file), Ok(RecycleOutcome::Deleted));
     assert!(!file.exists(), "the file left its folder");
     assert!(executed.borrow().is_empty() && revealed.borrow().is_empty());
     assert_eq!(

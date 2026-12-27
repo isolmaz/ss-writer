@@ -298,6 +298,29 @@ fn a_file_opened_for_the_first_time_shows_its_top_with_the_caret_at_the_start() 
 const CYRILLIC_1251: &[u8] = b"\xCF\xF0\xE8\xE2\xE5\xF2\n";
 
 #[test]
+fn a_heading_read_in_another_encoding_names_no_file() {
+    with_rig(&[("cyr.md", b"# \xCF\xF0\xE8\xE2\xE5\xF2\n")], |rig| {
+        let reopen = |encoding: &str| {
+            let popup = rig.status_popup(StatusSegment::Encoding);
+            rig.choose(&popup, encoding, Some("Reopen with encoding"));
+            rig.controller.sync_file_names();
+        };
+        let mut settings = rig.controller.settings().clone();
+        settings.general.sync_file_name_with_heading = true;
+        rig.controller.install_settings(settings, false);
+        for (encoding, text) in [
+            ("windows-1252", "# Ïðèâåò\n"),
+            ("windows-1251", "# Привет\n"),
+        ] {
+            reopen(encoding);
+            assert_eq!(rig.text(), text);
+            let path = rig.entry().path().unwrap();
+            assert_eq!(path.file_name().unwrap(), "cyr.md");
+        }
+    });
+}
+
+#[test]
 fn reopening_with_an_encoding_decodes_the_file_again_and_the_status_bar_follows() {
     with_rig(&[("cyr.md", CYRILLIC_1251)], |rig| {
         let popup = rig.status_popup(StatusSegment::Encoding);

@@ -8,6 +8,8 @@ use quick_xml::Reader;
 use quick_xml::escape::{resolve_predefined_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
 
+use crate::ooxml::MAX_XML_NODES;
+
 /// Deepest element nesting accepted, so recursive consumers cannot overflow the stack.
 pub(super) const MAX_DEPTH: usize = 128;
 
@@ -81,7 +83,7 @@ impl Element {
 fn element_of(start: &BytesStart<'_>) -> Element {
     let name = start.name().as_ref().to_string();
     let mut attrs = Vec::new();
-    for attr in start.attributes().flatten() {
+    for attr in start.attributes().flatten().take(MAX_XML_NODES) {
         let key = attr.key.as_ref().to_string();
         if key == "xmlns" || key.starts_with("xmlns:") {
             continue;
@@ -130,12 +132,22 @@ fn attach(
 /// Parses one XML part. A leading UTF-8 byte order mark is accepted; entities other than the
 /// predefined ones and character references are dropped.
 pub(super) fn parse(bytes: &[u8]) -> Result<Element, XmlError> {
+    parse_tree(bytes, MAX_XML_NODES)
+}
+
+fn parse_tree(bytes: &[u8], max_nodes: usize) -> Result<Element, XmlError> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
     let mut reader = Reader::from_reader(bytes);
     let mut buf = Vec::new();
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
+    let mut nodes = 0;
     loop {
+        if nodes > max_nodes {
+            return Err(XmlError::Malformed(format!(
+                "more than {max_nodes} elements and attributes"
+            )));
+        }
         buf.clear();
         let event = reader
             .read_event_into(&mut buf)
@@ -145,9 +157,15 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Element, XmlError> {
                 if stack.len() >= MAX_DEPTH {
                     return Err(XmlError::TooDeep);
                 }
-                stack.push(element_of(&start));
+                let element = element_of(&start);
+                nodes += 1 + element.attrs.len();
+                stack.push(element);
             }
-            Event::Empty(start) => attach(&mut stack, &mut root, element_of(&start))?,
+            Event::Empty(start) => {
+                let element = element_of(&start);
+                nodes += 1 + element.attrs.len();
+                attach(&mut stack, &mut root, element)?;
+            }
             Event::End(_) => {
                 // The reader refuses an end tag that closes nothing, so an element is open.
                 stack
@@ -179,6 +197,18 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Element, XmlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_with_too_many_elements_and_attributes_is_refused() {
+        let xml = b"<a><b x=\"1\"></b><c/></a>";
+        assert!(parse_tree(xml, 4).is_ok());
+        assert_eq!(
+            parse_tree(xml, 3),
+            Err(XmlError::Malformed(
+                "more than 3 elements and attributes".into()
+            ))
+        );
+    }
 
     #[test]
     fn empty_cdata_adds_no_text_node() {

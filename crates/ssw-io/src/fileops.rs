@@ -231,8 +231,8 @@ pub fn copy_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsEr
 /// [`copy_tree`] that lists in `seen` what `from` holds, a folder before its content, with the
 /// metadata each item had right before it was copied. `root` is the folder a move started at:
 /// the copy then stops with [`FsError::NotFound`] at a folder that another program took away
-/// since it was listed, also when a link is in its place. The content that belongs into the copy
-/// is somewhere else by then, and the link can lead to other content.
+/// since it was listed, also when a link or a file is in its place. The content that belongs into
+/// the copy is somewhere else by then, and the link can lead to other content.
 fn copy_entries(
     fs: &dyn FileSystem,
     root: Option<&Path>,
@@ -248,15 +248,17 @@ fn copy_entries(
         let source = from.join(&entry.name);
         let target = to.join(&entry.name);
         // The listing can lag behind the size and time of a file, and since it was made another
-        // program can have put a link in the place of a folder.
+        // program can have put a link or a file in the place of a folder.
         let meta = fs.metadata(&source).unwrap_or(entry.meta);
+        let is_folder = |meta: FileMeta| meta.is_dir() && !meta.link;
+        if root.is_some() && is_folder(entry.meta) && !is_folder(meta) {
+            return Err(FsError::NotFound(source));
+        }
         seen.push((source.clone(), meta));
         if !meta.is_dir() {
             fs.copy_file(&source, &target)?;
         } else if !meta.link {
             copy_entries(fs, root, &source, &target, seen)?;
-        } else if root.is_some() && !entry.meta.link {
-            return Err(FsError::NotFound(source));
         }
     }
     Ok(())

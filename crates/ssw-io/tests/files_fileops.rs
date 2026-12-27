@@ -478,10 +478,16 @@ fn a_folder_that_is_replaced_during_a_move_stops_it_and_what_replaced_it_stays()
         let root = copied.parent().unwrap().parent().unwrap();
         junction(&folder, &root.join("outside"));
     }
+    /// Puts a file in the place of the folder `b` next to `copied`.
+    fn file_b(copied: &Path) {
+        let folder = copied.with_file_name("b");
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "a file").unwrap();
+    }
     // What another program does after which file is copied, what is left in the source and what is
     // in the copy: `b` is replaced after it was listed, and after it was copied.
     let copied_all = ["src\\", "src\\a.md=a", "src\\b\\", "src\\c.md=c"];
-    let cases: [(Meddle, &[&str], &[&str]); 3] = [
+    let cases: [(Meddle, &[&str], &[&str]); 4] = [
         (
             |copied| {
                 if copied.ends_with("a.md") {
@@ -503,13 +509,20 @@ fn a_folder_that_is_replaced_during_a_move_stops_it_and_what_replaced_it_stays()
         (
             |copied| {
                 if copied.ends_with("c.md") {
-                    let folder = copied.with_file_name("b");
-                    std::fs::remove_dir(&folder).unwrap();
-                    std::fs::write(&folder, "a file").unwrap();
+                    file_b(copied);
                 }
             },
             &["a.md", "b"],
             &copied_all,
+        ),
+        (
+            |copied| {
+                if copied.ends_with("a.md") {
+                    file_b(copied);
+                }
+            },
+            &["a.md", "b", "c.md"],
+            &copied_all[..2],
         ),
     ];
     for (meddle, left, copy) in cases {

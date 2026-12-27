@@ -8,6 +8,7 @@
 //! tolerated.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::discriminant;
 use std::rc::Rc;
 
 use ssw_core::markdown::ast::HighlightColor;
@@ -15,9 +16,11 @@ use ssw_core::markdown::ast::HighlightColor;
 use crate::assets::is_unsafe_link;
 use crate::doc::fields::hyperlink;
 use crate::doc::md::{self, Align, Block, Ctx, Fmt, Inline, MAX_NUMBER};
-use crate::docx::styles::{is_mono_font, is_quote_style};
+use crate::docx::styles::{MAX_CHAIN, is_mono_font, is_quote_style};
 use crate::import::{Asset, ImportError, ImportResult, LossKind, fit_table};
 use crate::odt::styles::highlight_from_hex;
+
+use super::write::CODE_END;
 
 /// Group nesting beyond this depth is ignored (the groups are still balanced).
 const MAX_DEPTH: usize = 256;
@@ -72,6 +75,10 @@ struct State {
     left: i32,
     /// The paragraph has a line above or below it.
     ruled: bool,
+    /// The paragraph has a background color.
+    shaded: bool,
+    /// The space below the paragraph is [`CODE_END`].
+    code_end: bool,
     /// Destination of the HYPERLINK field whose result this group is part of.
     link: Option<Rc<str>>,
 }
@@ -100,9 +107,42 @@ impl State {
             align: Align::None,
             left: 0,
             ruled: false,
+            shaded: false,
+            code_end: false,
             link: None,
         }
     }
+}
+
+/// What a paragraph is part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Page,
+    Quote,
+    /// The list item above, at this level.
+    Item(u8),
+}
+
+impl Place {
+    /// The place that the name of a style stands for.
+    fn of(style: &str, left: i32) -> Option<Self> {
+        if is_quote_style(style) {
+            Some(Place::Quote)
+        } else if style.eq_ignore_ascii_case("list paragraph") {
+            // every list level is indented by another half inch
+            let level = u8::try_from((left / 720 - 1).max(0)).unwrap_or(u8::MAX);
+            Some(Place::Item(level))
+        } else {
+            None
+        }
+    }
+}
+
+/// A paragraph style.
+struct Style {
+    name: String,
+    /// `\sbasedon`
+    based_on: Option<i32>,
 }
 
 /// A piece of a paragraph and the link it belongs to.
@@ -322,8 +362,9 @@ struct Reader {
     colors: Vec<Option<HighlightColor>>,
     /// Red, green and blue of the entry that is being read.
     color: Option<[i32; 3]>,
-    styles: HashMap<i32, String>,
+    styles: HashMap<i32, Style>,
     style_def: Option<i32>,
+    style_base: Option<i32>,
     style_name: String,
     lists: HashMap<i32, ListLevels>,
     cur_levels: ListLevels,
@@ -354,6 +395,8 @@ struct Reader {
     image_count: usize,
     footnotes: Vec<String>,
     blocks: Vec<Block>,
+    /// The code block that is being read: its place and its lines.
+    code: Option<(Place, String)>,
     cells: Vec<String>,
     cell_aligns: Vec<Align>,
     rows: Vec<Vec<String>>,
@@ -382,6 +425,7 @@ impl Reader {
             color: None,
             styles: HashMap::new(),
             style_def: None,
+            style_base: None,
             style_name: String::new(),
             lists: HashMap::new(),
             cur_levels: ListLevels::default(),
@@ -407,6 +451,7 @@ impl Reader {
             image_count: 0,
             footnotes: Vec::new(),
             blocks: Vec::new(),
+            code: None,
             cells: Vec::new(),
             cell_aligns: Vec::new(),
             rows: Vec::new(),
@@ -485,7 +530,12 @@ impl Reader {
         if self.stack.len() <= 1 {
             return;
         }
+        let font = self.cur().font;
         let popped = self.stack.pop().map(|s| s.dest);
+        if self.stack.len() == 1 {
+            // the last paragraph may have no `\par` that shows the font of its mark
+            self.state().font = font;
+        }
         let parent = self.cur().dest;
         if let Some(dest) = popped
             && dest != parent
@@ -593,11 +643,11 @@ impl Reader {
                 }
                 _ => {}
             },
-            Dest::Stylesheet => {
-                if name == "s" {
-                    self.style_def = param;
-                }
-            }
+            Dest::Stylesheet => match name {
+                "s" => self.style_def = param,
+                "sbasedon" => self.style_base = param,
+                _ => {}
+            },
             Dest::ListTable => match name {
                 "list" => self.cur_levels = ListLevels::default(),
                 "listlevel" => self.cur_levels.nfc.push(None),
@@ -767,12 +817,16 @@ impl Reader {
                 s.align = Align::None;
                 s.left = 0;
                 s.ruled = false;
+                s.shaded = false;
+                s.code_end = false;
             }
             "qc" => self.state().align = Align::Center,
             "qr" => self.state().align = Align::Right,
             "ql" | "qj" => self.state().align = Align::None,
             "li" => self.state().left = param.unwrap_or(0),
             "brdrt" | "brdrb" => self.state().ruled = true,
+            "cbpat" => self.state().shaded = param.is_some_and(|color| color > 0),
+            "sa" => self.state().code_end = param == Some(CODE_END),
             "s" => self.state().style = param,
             "outlinelevel" => self.state().outline = param.and_then(|p| u8::try_from(p).ok()),
             "ls" => self.state().ls = param,
@@ -811,6 +865,7 @@ impl Reader {
             "page" => {
                 self.end_paragraph();
                 self.flush_table();
+                self.end_code();
                 self.blocks.push(Block::PageBreak);
             }
             "u" => {
@@ -985,8 +1040,10 @@ impl Reader {
             Dest::Stylesheet => {
                 for c in s.chars() {
                     if c == ';' {
+                        let based_on = self.style_base.take();
                         if let Some(n) = self.style_def.take() {
-                            self.styles.insert(n, self.style_name.trim().to_string());
+                            let name = self.style_name.trim().to_string();
+                            self.styles.insert(n, Style { name, based_on });
                         }
                         self.style_name.clear();
                     } else {
@@ -1058,14 +1115,12 @@ impl Reader {
         if state.align != Align::None && !runs.is_empty() {
             self.result.record_loss(LossKind::Alignment, 1, None);
         }
-        let style = state
-            .style
-            .and_then(|s| self.styles.get(&s))
-            .cloned()
-            .unwrap_or_default();
-        let heading = heading_level_from_name(&style)
+        let heading = self
+            .style(state.style)
+            .and_then(|style| heading_level_from_name(&style.name))
             .or_else(|| state.outline.filter(|o| *o <= 8).map(|o| (o + 1).min(6)));
         if let Some(level) = heading {
+            self.end_code();
             let text = md::render_inlines(&inlines(runs, false), Ctx::Heading);
             if !text.is_empty() {
                 let text = md::escape_heading(&text);
@@ -1074,6 +1129,7 @@ impl Reader {
             return;
         }
         if state.ls.is_some_and(|ls| ls > 0 && ls != 2047) || !label.is_empty() {
+            self.end_code();
             let (level, marker) = self.marker(&state, label);
             let text = md::render_inlines(&inlines(runs, true), Ctx::Body);
             self.blocks.push(Block::Item {
@@ -1084,44 +1140,91 @@ impl Reader {
             return;
         }
         self.counters.remove(&NO_LIST);
-        let code = code_text(&runs);
-        let text = md::render_inlines(&inlines(runs, true), Ctx::Body);
-        let last = self.blocks.last_mut();
-        if text.is_empty() {
-            if state.ruled {
-                self.blocks.push(Block::Rule);
-            } else if self.mono_fonts.contains(&state.font)
-                && let Some(Block::Code(lines)) = last
-            {
-                // an empty line of code
-                lines.push('\n');
-            }
-        } else if is_quote_style(&style) {
-            let text = md::escape_block_starts(&text);
-            match last {
-                Some(Block::Quote(quote)) => {
-                    quote.push_str("\n\n");
-                    quote.push_str(&text);
-                }
-                _ => self.blocks.push(Block::Quote(text)),
-            }
-        } else if let Some(code) = code {
-            match last {
-                Some(Block::Code(lines)) => {
-                    lines.push('\n');
-                    lines.push_str(&code);
-                }
-                _ => self.blocks.push(Block::Code(code)),
-            }
-        } else if style.eq_ignore_ascii_case("list paragraph")
-            && matches!(last, Some(Block::Item { .. } | Block::Continued { .. }))
-        {
-            // every list level is indented by another half inch
-            let level = u8::try_from((state.left / 720 - 1).max(0)).unwrap_or(u8::MAX);
-            self.blocks.push(Block::Continued { level, text });
-        } else {
-            self.blocks.push(Block::Para(text));
+        let place = self.place(&state);
+        // the lines of a code block in an item can have indents of their own
+        let elsewhere = |(open, _): &(Place, String)| discriminant(open) != discriminant(&place);
+        if self.code.as_ref().is_some_and(elsewhere) {
+            self.end_code();
         }
+        // The mark (`\par`) of a code line has the code font too; around inline code that fills
+        // the paragraph it has the font of the text.
+        if self.mono_fonts.contains(&state.font)
+            && let Some(line) = code_text(&runs)
+            && (self.code.is_some() || state.shaded || !line.trim().is_empty())
+        {
+            self.code_line(place, line);
+            if state.shaded && state.code_end {
+                self.end_code();
+            }
+            return;
+        }
+        self.end_code();
+        let text = md::render_inlines(&inlines(runs, true), Ctx::Body);
+        if !text.is_empty() {
+            self.push_block(place, Block::Para(text));
+        } else if state.ruled {
+            self.blocks.push(Block::Rule);
+        }
+    }
+
+    fn style(&self, id: Option<i32>) -> Option<&Style> {
+        id.and_then(|id| self.styles.get(&id))
+    }
+
+    /// What a paragraph is part of, by its style and the ones that style is based on.
+    fn place(&self, state: &State) -> Place {
+        std::iter::successors(self.style(state.style), |style| self.style(style.based_on))
+            .take(MAX_CHAIN)
+            .find_map(|style| Place::of(&style.name, state.left))
+            .unwrap_or(Place::Page)
+    }
+
+    /// Adds a line to the open code block or starts one.
+    fn code_line(&mut self, place: Place, line: String) {
+        match &mut self.code {
+            Some((_, lines)) => {
+                lines.push('\n');
+                lines.push_str(&line);
+            }
+            None => self.code = Some((place, line)),
+        }
+    }
+
+    fn end_code(&mut self) {
+        if let Some((place, lines)) = self.code.take() {
+            self.push_block(place, Block::Code(lines));
+        }
+    }
+
+    /// Adds a paragraph or a code block to the quote or the list item it is part of.
+    fn push_block(&mut self, place: Place, block: Block) {
+        let inner = |block: Block| md::blocks_to_string(&[block]);
+        let block = match (place, self.blocks.last_mut()) {
+            (Place::Quote, Some(Block::Quote(quote))) => {
+                quote.push_str("\n\n");
+                quote.push_str(&inner(block));
+                return;
+            }
+            (Place::Quote, _) => Block::Quote(inner(block)),
+            (
+                Place::Item(level),
+                Some(Block::Item {
+                    level: above, text, ..
+                }),
+            ) if text.is_empty() && *above <= level => {
+                // Markdown ends an item that starts with an empty line
+                *text = inner(block);
+                return;
+            }
+            (Place::Item(level), Some(Block::Item { .. } | Block::Continued { .. })) => {
+                Block::Continued {
+                    level,
+                    text: inner(block),
+                }
+            }
+            _ => block,
+        };
+        self.blocks.push(block);
     }
 
     /// `\levelnfc` of a list level.
@@ -1210,6 +1313,7 @@ impl Reader {
             self.result.record_loss(LossKind::CorruptParts, 1, None);
         }
         if !rows.is_empty() {
+            self.end_code();
             let align = md::majority_alignments(&rows, &aligns);
             self.blocks.push(Block::Table { rows, align });
         }
@@ -1231,6 +1335,7 @@ impl Reader {
         }
         self.end_paragraph();
         self.flush_table();
+        self.end_code();
         let mut out = md::blocks_to_string(&self.blocks);
         for (i, note) in self.footnotes.iter().enumerate() {
             let definition = md::footnote_definition(&(i + 1).to_string(), note);
@@ -1268,7 +1373,7 @@ fn inlines(runs: Vec<Run>, keep_bold: bool) -> Vec<Inline> {
     out
 }
 
-/// The text of a paragraph that is code from start to end.
+/// The text of a paragraph that has nothing but code in it.
 fn code_text(runs: &[Run]) -> Option<String> {
     let mut code = String::new();
     for run in runs {
@@ -1278,7 +1383,7 @@ fn code_text(runs: &[Run]) -> Option<String> {
             _ => return None,
         }
     }
-    (!code.trim().is_empty()).then_some(code)
+    Some(code)
 }
 
 /// Whether a list label counts (`3.`, `(b)`): a letter alone is a bullet of a symbol font.
@@ -2036,11 +2141,34 @@ mod tests {
 
     #[test]
     fn list_paragraphs_continue_an_item_and_quotes_join() {
-        let styles = "{\\stylesheet{\\s15 Quote;}{\\s16 List Paragraph;}{\\s7 heading 7;}}";
+        let styles = "{\\stylesheet{\\s15 Quote;}{\\s16 List Paragraph;}{\\s7 heading 7;}{\\s17\\sbasedon16 My Body;}{\\s18\\sbasedon15 My Quote;}{\\s19\\sbasedon20 A;}{\\s20\\sbasedon19 B;}{\\cs21\\sbasedon16 C;}{\\s22 D;}}";
         let table = [
+            // styles based on them count too, one after the other and not in a circle
+            (
+                "\\pard{\\pntext 1.\\tab}a\\par\\pard\\s17\\li720 b\\par\\pard\\s18 c\\par\\pard\\s19 d\\par",
+                "1. a\n\n    b\n\n> c\n\nd\n",
+            ),
+            // the base of a character style is not that of the style behind it
+            (
+                "\\pard{\\pntext 1.\\tab}a\\par\\pard\\s22\\li720 b\\par",
+                "1. a\n\nb\n",
+            ),
             (
                 "\\pard{\\pntext 1.\\tab}a\\par\\pard\\s16\\li720 b\\par\\pard{\\pntext 2.\\tab}c\\par",
                 "1. a\n\n    b\n2. c\n",
+            ),
+            (
+                "\\pard{\\pntext\\'b7\\tab}a\\par\\pard\\s16\\li720 # b\\par\\pard\\s16\\li720 - c\\par",
+                "- a\n\n    \\# b\n\n    \\- c\n",
+            ),
+            // the first text of an item without text of its own
+            (
+                "\\pard{\\pntext 1.\\tab}\\par\\pard\\s16\\li720 b\\par",
+                "1. b\n",
+            ),
+            (
+                "\\pard{\\pntext 1.\\tab}a\\par\\pard\\ilvl1{\\pntext 1.\\tab}\\par\\pard\\s16\\li720 b\\par",
+                "1. a\n\n    1.\n\n    b\n",
             ),
             ("\\pard\\s16\\li720 alone\\par", "alone\n"),
             (
@@ -2088,8 +2216,67 @@ mod tests {
 
     #[test]
     fn monospace_text_is_code() {
-        let rtf = "{\\rtf1{\\fonttbl{\\f0 Arial;}{\\f1 Courier New;}}\\pard a {\\f1 b*c} d\\par\\pard\\f1 x\\tab y\\par\\par z\\line w\\par\\pard\\plain end\\par}";
-        assert_eq!(md(rtf), "a `b*c` d\n\n```\nx\ty\n\nz\nw\n```\n\nend\n");
+        let head = "{\\fonttbl{\\f0 Arial;}{\\f1 Courier New;}}{\\stylesheet{\\s15 Quote;}{\\s16 List Paragraph;}}";
+        let table = [
+            (
+                "\\pard a {\\f1 b*c} d\\par\\pard\\f1 x\\tab y\\par\\par z\\line w\\par\\pard\\plain end\\par",
+                "a `b*c` d\n\n```\nx\ty\n\nz\nw\n```\n\nend\n",
+            ),
+            // the paragraph mark has the font of the text: inline code that fills its paragraph
+            (
+                "\\pard {\\f1 a}\\par{\\f1 b}\\line{\\f1 c}\\par",
+                "`a`\n\n`b`\\\n`c`\n",
+            ),
+            ("\\pard\\f1 a{\\f0  b}\\par", "`a` b\n"),
+            // the last paragraph has no mark
+            ("\\pard\\f1 a\\par b", "```\na\nb\n```\n"),
+            // Word puts space below every paragraph, shaded or not; ours ends the block
+            ("\\pard\\sa160\\f1 a\\par b\\par", "```\na\nb\n```\n"),
+            (
+                "\\pard\\sa160\\cbpat2\\f1 a\\par b\\par",
+                "```\na\nb\n```\n",
+            ),
+            (
+                "\\pard\\sa161\\cbpat8\\f1 a\\par b\\par",
+                "```\na\n```\n\n```\nb\n```\n",
+            ),
+            // an empty line starts no block unless it is shaded
+            ("\\pard\\f1\\par a\\par", "```\na\n```\n"),
+            ("\\pard\\cbpat2\\f1\\par a\\par", "```\n\na\n```\n"),
+            (
+                "\\pard\\s15\\f1 a\\par\\pard\\par\\pard\\plain b\\par",
+                "> ```\n> a\n> ```\n\nb\n",
+            ),
+            // a deeper indent in an item is no other block
+            (
+                "\\pard{\\pntext 1.\\tab}x\\par\\pard\\s16\\li720\\f1 a\\par\\li1440 b\\par",
+                "1. x\n\n    ```\n    a\n    b\n    ```\n",
+            ),
+            // whatever is not code ends the block
+            (
+                "\\pard\\s15\\f1 a\\par\\pard b\\par",
+                "> ```\n> a\n> ```\n\n```\nb\n```\n",
+            ),
+            (
+                "\\pard\\f1 a\\par\\pard\\plain\\outlinelevel0 b\\par",
+                "```\na\n```\n\n# b\n",
+            ),
+            (
+                "\\pard\\f1 a\\par\\pard\\plain{\\pntext 1.\\tab}b\\par",
+                "```\na\n```\n\n1. b\n",
+            ),
+            (
+                "\\pard\\f1 a\\par\\trowd\\pard\\plain\\intbl b\\cell\\row\\pard c\\par",
+                "```\na\n```\n\n| b |\n| --- |\n\nc\n",
+            ),
+            (
+                "\\pard\\f1 a\\page\\f0 b\\par",
+                "```\na\n```\n\n<!-- pagebreak -->\n\nb\n",
+            ),
+        ];
+        for (body, expected) in table {
+            assert_eq!(md(&format!("{{\\rtf1{head}{body}}}")), expected, "{body}");
+        }
     }
 
     #[test]

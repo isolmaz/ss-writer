@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ssw_core::links::readable_file;
 use ssw_core::markdown::ast::{BlockKind, ImageKind, InlineKind, LinkKind, iter_inlines};
-use ssw_core::markdown::parse_document;
+use ssw_core::markdown::{html_attribute, parse_document};
 
 use crate::assets::is_external_url;
 use crate::html::percent_encode_path;
@@ -77,28 +77,65 @@ fn is_note(path: &str) -> bool {
         .any(|e| lower.ends_with(e))
 }
 
-/// Byte range of the `src` attribute value inside an `<img …>` tag.
-fn html_src_range(tag: &str) -> Option<(usize, usize)> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(found) = lower[from..].find("src") {
-        let at = from + found;
-        from = at + 3;
-        if at == 0 || !lower.as_bytes()[at - 1].is_ascii_whitespace() {
-            continue;
+/// `src` with other files at its links, images, `<img>` tags and link reference definitions:
+/// `place` gets each destination as the parser reads it and returns the path (with `/`, not
+/// encoded) to write there and the `#fragment` that stays behind it, or `None` to leave the
+/// destination as it is.
+pub fn rewrite_destinations(
+    src: &str,
+    place: &mut dyn FnMut(&str) -> Option<(String, &str)>,
+) -> String {
+    let doc = parse_document(src);
+    // (start, end, destination as resolved by the parser)
+    let mut refs: Vec<(usize, usize, &str)> = Vec::new();
+    for block in doc.iter_blocks() {
+        if let BlockKind::LinkReferenceDefinition(d) = &block.kind {
+            refs.push((d.dest_range.start, d.dest_range.end, d.dest.as_str()));
         }
-        let Some(rest) = tag[at + 3..].trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            continue;
-        };
-        let value_start = tag.len() - rest.len() + 1;
-        let value_len = tag[value_start..].find(quote)?;
-        return Some((value_start, value_start + value_len));
+        for group in block.inline_groups() {
+            for node in iter_inlines(group) {
+                match &node.kind {
+                    InlineKind::Link(l) => {
+                        if let LinkKind::Inline { dest_range, .. } = &l.kind {
+                            refs.push((dest_range.start, dest_range.end, l.dest.as_str()));
+                        }
+                    }
+                    InlineKind::Image(i) => match &i.kind {
+                        ImageKind::Inline { dest_range, .. } => {
+                            refs.push((dest_range.start, dest_range.end, i.dest.as_str()));
+                        }
+                        ImageKind::Html => {
+                            let tag = node.range.get(src).unwrap_or("");
+                            let at = node.range.start;
+                            refs.extend(
+                                html_attribute(tag, "src")
+                                    .map(|src| (at + src.start, at + src.end, i.dest.as_str())),
+                            );
+                        }
+                        ImageKind::Reference { .. } => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
     }
-    None
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, dest) in refs {
+        if let Some((path, fragment)) = place(dest) {
+            edits.push((
+                start,
+                end,
+                format!("{}{fragment}", percent_encode_path(&path)),
+            ));
+        }
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut markdown = src.to_string();
+    for (start, end, text) in edits {
+        markdown.replace_range(start..end, &text);
+    }
+    markdown
 }
 
 /// Plans the export of `src` (a document living in `source_dir`); copies go to
@@ -111,65 +148,27 @@ pub fn plan(src: &str, source_dir: &Path) -> ExportPlan {
 /// separated, no trailing slash) instead of [`ATTACHMENTS_DIR`]: a TextBundle keeps its files
 /// in `assets`.
 pub fn plan_with_folder(src: &str, source_dir: &Path, folder: &str) -> ExportPlan {
-    let doc = parse_document(src);
-    // (start, end, destination as resolved by the parser)
-    let mut refs: Vec<(usize, usize, String)> = Vec::new();
-    for block in doc.iter_blocks() {
-        if let BlockKind::LinkReferenceDefinition(d) = &block.kind {
-            refs.push((d.dest_range.start, d.dest_range.end, d.dest.clone()));
-        }
-        for group in block.inline_groups() {
-            for node in iter_inlines(group) {
-                match &node.kind {
-                    InlineKind::Link(l) => {
-                        if let LinkKind::Inline { dest_range, .. } = &l.kind {
-                            refs.push((dest_range.start, dest_range.end, l.dest.clone()));
-                        }
-                    }
-                    InlineKind::Image(i) => match &i.kind {
-                        ImageKind::Inline { dest_range, .. } => {
-                            refs.push((dest_range.start, dest_range.end, i.dest.clone()));
-                        }
-                        ImageKind::Html => {
-                            let tag = node.range.get(src).unwrap_or("");
-                            if let Some((s, e)) = html_src_range(tag) {
-                                refs.push((
-                                    node.range.start + s,
-                                    node.range.start + e,
-                                    i.dest.clone(),
-                                ));
-                            }
-                        }
-                        ImageKind::Reference { .. } => {}
-                    },
-                    _ => {}
-                }
-            }
-        }
-    }
-
     let mut targets: HashMap<PathBuf, String> = HashMap::new();
     let mut used_names: Vec<String> = Vec::new();
     let mut copies: Vec<(PathBuf, String)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for (start, end, dest) in refs {
-        if dest.is_empty() || dest.starts_with('#') || is_external_url(&dest) {
-            continue;
+    let markdown = rewrite_destinations(src, &mut |dest| {
+        if dest.is_empty() || dest.starts_with('#') || is_external_url(dest) {
+            return None;
         }
         let (path_part, suffix) = match dest.find('#') {
             Some(i) => (&dest[..i], &dest[i..]),
-            None => (dest.as_str(), ""),
+            None => (dest, ""),
         };
         let decoded = percent_decode(path_part);
         if decoded.is_empty() || is_note(&decoded) {
-            continue;
+            return None;
         }
         let Some(full) = readable_file(source_dir, &decoded).filter(|file| file.is_file()) else {
-            if !missing.contains(&dest) {
-                missing.push(dest.clone());
+            if !missing.iter().any(|known| known == dest) {
+                missing.push(dest.to_string());
             }
-            continue;
+            return None;
         };
         let rel = match targets.get(&full) {
             Some(rel) => rel.clone(),
@@ -186,14 +185,8 @@ pub fn plan_with_folder(src: &str, source_dir: &Path, folder: &str) -> ExportPla
                 rel
             }
         };
-        edits.push((start, end, format!("{}{suffix}", percent_encode_path(&rel))));
-    }
-
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
-    let mut markdown = src.to_string();
-    for (start, end, text) in edits {
-        markdown.replace_range(start..end, &text);
-    }
+        Some((rel, suffix))
+    });
     ExportPlan {
         markdown,
         copies,
@@ -201,15 +194,15 @@ pub fn plan_with_folder(src: &str, source_dir: &Path, folder: &str) -> ExportPla
     }
 }
 
-/// `name`, or `stem-2.ext`, `stem-3.ext`… when a case-insensitive equal name is taken.
-fn unique_name(name: &str, used_lowercase: &[String]) -> String {
+/// `name`, a file name or a path with `/`, or `stem-2.ext`, `stem-3.ext`… when a
+/// case-insensitive equal name is taken.
+pub fn unique_name(name: &str, used_lowercase: &[String]) -> String {
     if !used_lowercase.contains(&name.to_lowercase()) {
         return name.to_string();
     }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
+    let file = name.rfind('/').map_or(0, |slash| slash + 1);
+    let dot = name[file..].rfind('.').filter(|&dot| dot > 0);
+    let (stem, ext) = name.split_at(dot.map_or(name.len(), |dot| file + dot));
     let mut n = 2u32;
     loop {
         let candidate = format!("{stem}-{n}{ext}");
@@ -324,7 +317,7 @@ mod tests {
         let plan = plan(md, tmp.path());
         assert_eq!(plan.markdown, md);
         assert!(plan.copies.is_empty());
-        assert_eq!(plan.missing, ["nope.png"]);
+        assert_eq!(plan.missing, ["nope.png", "gone.png"]);
     }
 
     #[test]
@@ -459,12 +452,16 @@ mod tests {
             "a-2.png".to_string(),
             "noext".to_string(),
             ".hidden".to_string(),
+            "v1.2/a".to_string(),
+            "v1.2/.x".to_string(),
         ];
         let table = [
             ("b.png", "b.png"),
             ("A.PNG", "A-3.PNG"),
             ("noext", "noext-2"),
             (".hidden", ".hidden-2"),
+            ("v1.2/A", "v1.2/A-2"),
+            ("v1.2/.X", "v1.2/.X-2"),
         ];
         for (name, expected) in table {
             assert_eq!(unique_name(name, &used), expected);
@@ -493,12 +490,21 @@ mod tests {
             ("<img alt=x src='b c.png' width=1>", Some("b c.png")),
             ("<img data-src=\"no\" src = \"yes\">", Some("yes")),
             ("<img srcset=\"a 1x\" src=\"b.png\">", Some("b.png")),
-            ("<img src=bare.png>", None),
+            ("<img src=bare.png>", Some("bare.png")),
+            ("<img src = bare.png width=1>", Some("bare.png")),
+            ("<img src=bare.png", Some("bare.png")),
+            ("<img alt=\"the src=path\" src=\"a.png\">", Some("a.png")),
+            (
+                "<img title=\"set src = x\" src=\"assets/pic.png\">",
+                Some("assets/pic.png"),
+            ),
+            // On lines of their own inside two block quotes.
+            ("<img alt=x\n> > src=\"a.png\"\n> >>", Some("a.png")),
             ("<img alt=\"x\">", None),
             ("<img src=\"unterminated>", None),
         ];
         for (tag, expected) in table {
-            let got = html_src_range(tag).map(|(s, e)| &tag[s..e]);
+            let got = html_attribute(tag, "src").and_then(|value| value.get(tag));
             assert_eq!(got, expected, "{tag}");
         }
     }

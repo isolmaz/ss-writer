@@ -121,7 +121,8 @@ pub fn text_box_key(command: CommandId) -> Option<KeyEvent> {
     Some(KeyEvent::press(key, Modifiers::CTRL))
 }
 
-/// Commands that change the text of the active document, or open what changes it.
+/// Commands that change the text of the active document or turn a table into its source, or open
+/// what changes the text.
 #[must_use]
 pub fn edits_text(command: CommandId) -> bool {
     use ssw_core::command::CommandGroup as G;
@@ -138,7 +139,7 @@ pub fn edits_text(command: CommandId) -> bool {
         G::Format => true,
         G::Table => !matches!(
             command,
-            C::TableCopyAsMarkdown | C::TableCopyAsCsv | C::TableCopyAsHtml | C::TableEditRaw
+            C::TableCopyAsMarkdown | C::TableCopyAsCsv | C::TableCopyAsHtml
         ),
         _ => command == C::SearchReplace,
     }
@@ -597,6 +598,14 @@ mod tests {
                 assert_eq!(found.enabled, offered, "{command:?}");
             }
         }
+        // A covered table can be copied, but not turned into its source.
+        assert!(covered.enabled(CommandId::TableCopyAsMarkdown));
+        assert!(!covered.enabled(CommandId::TableEditRaw));
+        let in_view = MenuState {
+            text_covered: false,
+            ..covered
+        };
+        assert!(in_view.enabled(CommandId::TableEditRaw));
     }
 
     #[test]

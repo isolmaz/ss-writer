@@ -29,7 +29,6 @@ use windows::Win32::Storage::FileSystem::{
     REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
     WIN32_FIND_DATAW,
 };
-use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
 use windows::core::PCWSTR;
 
 use crate::fault::check;
@@ -332,8 +331,9 @@ pub struct FileMeta {
     pub modified: FileTime,
     /// Attribute bits.
     pub attrs: Attributes,
-    /// A symbolic link or a junction: it stands for another file or folder that operations on
-    /// whole trees must not follow. Cloud placeholders are reparse points but not links.
+    /// A symbolic link, a junction or a link made in WSL: it stands for another file or folder
+    /// that operations on whole trees must not follow. Cloud placeholders are reparse points but
+    /// not links.
     pub link: bool,
 }
 
@@ -526,11 +526,13 @@ impl RealFs {
     }
 }
 
-/// Whether an item with `attributes` and the reparse `tag` of its directory entry is a symbolic
-/// link or a junction (a mount point): the reparse points that name another path.
+/// Whether an item with `attributes` and the reparse `tag` of its directory entry is a reparse
+/// point that names another path, such as a symbolic link or a junction. This is the rule of
+/// `is_symlink` in `std`, which `metadata` asks: the two have to agree on every tag.
 fn is_link(attributes: u32, tag: u32) -> bool {
-    attributes & Attributes::REPARSE_POINT != 0
-        && matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+    /// The bit `IsReparseTagNameSurrogate` tests.
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    attributes & Attributes::REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0
 }
 
 impl FileSystem for RealFs {
@@ -985,16 +987,31 @@ impl FileSystem for FaultFs {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
     use super::*;
 
     #[test]
-    fn only_symbolic_links_and_junctions_are_links() {
+    fn only_reparse_points_that_name_another_path_are_links() {
         let reparse = Attributes::REPARSE_POINT;
         let junction = reparse | Attributes::DIRECTORY;
         assert!(is_link(junction, IO_REPARSE_TAG_MOUNT_POINT));
         assert!(is_link(reparse, IO_REPARSE_TAG_SYMLINK));
-        // A cloud placeholder is a reparse point as well, with the tag IO_REPARSE_TAG_CLOUD.
-        assert!(!is_link(reparse, 0x9000_001A));
+        // IO_REPARSE_TAG_LX_SYMLINK: a link made in WSL.
+        assert!(is_link(junction, 0xA000_001D));
+        // Placeholders of OneDrive (IO_REPARSE_TAG_CLOUD, _CLOUD_7 and _ONEDRIVE) and folders of
+        // DFS (_DFS and _DFSR) are reparse points as well.
+        for tag in [
+            0x9000_001A,
+            0x9000_701A,
+            0x8000_0021,
+            0x8000_000A,
+            0x8000_0012,
+        ] {
+            assert!(!is_link(junction, tag), "{tag:#X}");
+        }
         // Without the attribute the field holds no tag.
         assert!(!is_link(Attributes::DIRECTORY, IO_REPARSE_TAG_SYMLINK));
     }

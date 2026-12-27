@@ -931,9 +931,8 @@ fn an_edited_first_heading_renames_the_file_and_updates_the_links_to_it() {
             rig.messages(),
             ["The links in 1 other file point to Two x.md. Update them to its new location?"]
         );
-        let linking = read(&rig.work.join("b.md"));
-        assert!(linking.starts_with("[[Two x]] "), "{linking}");
-        assert!(!linking.contains("a.md"), "{linking}");
+        // A blank ends a link destination, so it is written as %20; a wikilink takes it as it is.
+        assert_eq!(read(&rig.work.join("b.md")), "[[Two x]] [x](Two%20x.md)\n");
         rig.controller.sync_file_names();
 
         // The heading below it, the text and a removed or empty heading name nothing.
@@ -1053,12 +1052,30 @@ fn a_heading_names_the_file_once_it_is_saved_and_the_caret_has_left_it() {
         rig.set_text("# Last\n\nx\n");
         rig.put_caret(6);
         rig.controller.run_command(rig.id(), CommandId::FileSave);
-        let key = rig.window().view.borrow().active_tab().unwrap().key;
-        rig.controller.close_tab(&rig.window(), key);
-        assert_eq!(read(&rig.work.join("Last.md")), "# Last\n\nx\n");
+        let close_tab = || {
+            let key = rig.window().view.borrow().active_tab().unwrap().key;
+            rig.controller.close_tab(&rig.window(), key);
+        };
+        close_tab();
+        let last = rig.work.join("Last.md");
+        assert_eq!(read(&last), "# Last\n\nx\n");
         assert!(!rig.work.join("New.md").exists());
-        // What was known of the closed file is forgotten with its tab.
+
+        // What was known of a file is forgotten with its tab. The document outlives the tab here,
+        // so that its next tab shows the same one: the heading it got in between is no edit.
+        let docs = rig.controller.docs();
+        rig.controller.open_file(&rig.window(), &last).unwrap();
         rig.controller.sync_file_names();
+        let kept = docs.open(&last).unwrap();
+        close_tab();
+        rig.controller.sync_file_names();
+        replace_text(&mut kept.document().borrow_mut(), "# Other\n\nx\n");
+        docs.save(&kept).unwrap();
+        rig.controller.open_file(&rig.window(), &last).unwrap();
+        assert!(Rc::ptr_eq(&rig.active(), &kept));
+        rig.put_caret(10);
+        rig.controller.sync_file_names();
+        assert_eq!(rig.file_name(), "Last.md");
     });
 }
 
@@ -1168,6 +1185,40 @@ fn links_that_follow_a_file_named_while_the_window_closes_are_saved_too() {
         assert!(rig.controller.request_close_window(rig.id()));
         assert_eq!(read(&rig.work.join("New.md")), "# New\n\nx\n");
         assert_eq!(read(&rig.work.join("b.md")), "[x](New.md)\n");
+        assert_eq!(rig.messages().len(), 2);
+    });
+}
+
+#[test]
+fn a_document_in_two_windows_whose_links_follow_while_they_close_is_asked_about_once() {
+    let files = vec![
+        text_file("a.md", "# A\n\nx\n"),
+        text_file("b.md", "[x](a.md)\n"),
+    ];
+    with_rig(files, "a.md", nothing, |rig| {
+        rig.show();
+        rig.index_ready(2);
+        let linking = rig.work.join("b.md");
+        rig.controller
+            .run_command(rig.id(), CommandId::FileNewWindow);
+        let windows = rig.controller.windows();
+        for window in &windows {
+            rig.controller.open_file(window, &linking).unwrap();
+        }
+        let first = windows[0].view.borrow().tabs()[0].key;
+        windows[0].view.borrow_mut().activate_tab(first);
+        rig.sync_names(true);
+        rig.set_text("# New\n\nx\n");
+        rig.put_caret(5);
+        rig.controller.run_command(rig.id(), CommandId::FileSave);
+
+        // Update the links, then let the open document that has them go unsaved.
+        rig.answer(MessageBoxResult::Yes);
+        rig.answer(MessageBoxResult::DontSave);
+        let both = [windows[0].id, windows[1].id];
+        assert!(rig.controller.request_close_windows(&both));
+        assert!(rig.work.join("New.md").is_file());
+        assert_eq!(read(&linking), "[x](a.md)\n");
         assert_eq!(rig.messages().len(), 2);
     });
 }

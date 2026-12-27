@@ -548,6 +548,26 @@ impl Overlays {
             || self.quick.is_visible()
     }
 
+    /// Whether an open overlay takes the pointer at `point` from the text behind it, as
+    /// [`Overlays::event`] routes it: the export dialog and an open menu take it everywhere, the
+    /// others on their panel. The folder search lies over the sidebar and covers no text.
+    #[must_use]
+    pub fn covers_text(&self, point: Point) -> bool {
+        // The panel of a closed overlay is empty.
+        let panels = [
+            self.toolbar.bounds(),
+            self.link.bounds(),
+            self.wikilink.bounds(),
+            self.quick.panel(),
+            self.goto.panel(),
+            self.find.panel(),
+        ];
+        self.export.is_open()
+            || self.heading.is_open()
+            || self.toolbar.is_menu_open()
+            || panels.iter().any(|panel| panel.contains(point))
+    }
+
     // ----- layout, paint, accessibility ----------------------------------------------------
 
     /// Places the visible overlays.

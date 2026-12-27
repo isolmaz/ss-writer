@@ -33,7 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Alt and F10 could swallow the next key, Alt with a letter could beep, and AltGr alone, Alt+click and Alt+wheel opened the File menu.
 - With the theme set to Dark or Light, the title bar followed a theme change of Windows.
 - With a bar docked at the top or left of the screen, the window moved a little on every start. A window stored on a disconnected monitor opened out of reach; it opens on the nearest one.
-- New windows could not open after a graphics driver restart.
+- After a graphics driver restart, new windows could not open, and a window whose graphics could not be rebuilt at once stayed blank until something else repainted it.
 - An image that could not be drawn, or with a side over 16384 pixels, froze the window. The first is left out, the second shows as failed.
 - High contrast themes made selected text, search matches, labels and the text of hovered or selected items hard to read.
 - In a small window, menus, link suggestions and Quick Open ran over the edge, the B I U pill covered the Help menu, status bar items overlapped, banner text ran under its buttons, and the buttons of the Shortcuts page were cut off.
@@ -57,7 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Pressing a format shortcut twice added more empty markers instead of removing them, and editing a link damaged brackets, backslashes and `&` in it.
 - Undoing Ctrl+Backspace or Ctrl+Delete selected the word instead of restoring the caret.
 - The selection toolbar stayed after the arrow keys, Delete or Backspace and could come back with an old menu open, and Tab did nothing in the link popup.
-- With display scaling above 100 %, the caret that shows where dragged text will land was drawn in the wrong place. The pointer promised a copy over the title bar, the panes and a read-only document, where text cannot be dropped.
+- With display scaling above 100 %, the caret that shows where dragged text will land was drawn in the wrong place. The pointer promised a copy over the title bar, the panes and a read-only document, where text cannot be dropped. Text dropped on the find bar, Quick Open, the export dialog or another popup landed in the document behind it.
 - After a command from the palette, typing did not go to the document.
 - Files full of brackets, stars or backticks opened and edited with long pauses; selecting in a very long paragraph, typing in very long lists, and scrolling long lists and tables were slow.
 
@@ -77,22 +77,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 #### Files and saving
 
 - A document could make Windows send sign-in data to a foreign network share just by naming a picture on it. Pictures and linked files on other shares are not read any more, and exported or copied HTML does not contain the addresses of such pictures.
-- Saving overwrote a change another program had made a moment before, and a change made right after a save, right before a rename or inside an open TextBundle was missed. The file is compared before every save, also when a tab closes; the conflict banner asks what to do.
+- Saving overwrote a change another program had made a moment before, and a change made right after a save, right before a rename or inside an open TextBundle was missed. Save as onto the document's own file did the same. The file is compared before every save, also when a tab closes; the conflict banner asks what to do.
 - When another program saved through a backup copy or by replacing the file, the document followed the backup, missed the change or showed a false error. A file renamed twice quickly lost its tab.
 - The text in view jumped when another program changed the open file above it.
 - Autosave stayed off after a deleted or changed file was back as it was, and changes went unnoticed after a network share had been away.
-- After a crash, the newest text of an unsaved document could be lost while the recovery offer was open; so could unsaved text that could not be stored on exit, and earlier recovery copies while their list was locked.
-- Save as lost the pictures of a document saved as Word, OpenDocument or RTF in another folder, and those of a TextBundle saved in another format. After Save as to another folder, the editor still looked for pictures in the old one. A bundle saved as text could replace a picture of another document, and `data.json` was offered as `data.json.md`.
+- After a crash, the newest text of an unsaved document could be lost while the recovery offer was open; so could unsaved text that could not be stored on exit, and earlier recovery copies while their list was locked. A recovered document whose file was gone lost its encoding and line endings.
+- Save as lost the pictures of a document saved as Word, OpenDocument or RTF in another folder, and those of a TextBundle saved in another format. After Save as to another folder, the editor still looked for pictures in the old one. A Word, OpenDocument, RTF or TextPack document saved as text could replace a picture of another document; its pictures get a folder of their own then. A Word or OpenDocument file with pictures could not be saved as TextBundle or TextPack. `data.json` was offered as `data.json.md`.
 - Files with very long paths or names, or with damaged characters in their name, could not be opened or saved.
 - Files whose names differ only in letters like ı/i or ß/ss shared version history, recent entries and links. Names are compared exactly as Windows does.
-- Moving a folder to another drive lost files when the connection broke while it was read, or when another program added or changed files meanwhile. A folder that became a link during the move was followed, which could delete files outside of the moved folder.
+- Moving a folder to another drive lost files when the connection broke while it was read, or when another program added or changed files meanwhile. A folder that became a link during the move was followed, which could copy or delete files outside of the moved folder.
 - Deleting where there is no Recycle Bin deleted for good without a question; Windows asks first.
 - Saving a file with mixed line endings gave every line the same one without a word; the import banner says so.
 - Damaged or hostile documents could use up the memory or crash the import. Script links in imported documents are dropped.
 - Word import lost or changed list numbers, table cells, linked pictures, notes and code, and equations lost binomials, unusual operators, accents and absolute values. Old `.doc` files showed wrong characters and list numbers.
-- OpenDocument import lost text in numbered paragraphs and controls, and RTF files lost list numbers, highlights, code, picture descriptions and footnotes when opened and saved.
+- OpenDocument import lost numbered paragraphs and text in controls, and mixed a list in a text box inside a list item into the list around it. RTF files lost list numbers, highlights, code, picture descriptions and footnotes when opened and saved.
 - After a Word import, links to headings with a picture or an equation led nowhere. After an OpenDocument import, links to headings in a text box became plain text. After both, a link could lead to the wrong one of several headings with the same title.
-- Some TextPacks, made on a Mac or listing a file twice, could not be saved, saving a TextPack dropped the data and files of other applications in it, and a TextBundle written over an existing one kept its old text file.
+- Some TextPacks, made on a Mac or listing a file twice, could not be saved, saving a TextPack dropped the data and files of other applications in it, and a TextBundle written over an existing one kept its old text file. Saving a TextPack as text failed when a picture in it had a name Windows does not allow; such a picture gets a valid name.
 
 #### Workspace, tabs and search
 
@@ -130,7 +130,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A picture written as an HTML tag on its own line was exported to RTF as its source, and left its quote, list item or footnote in Word, OpenDocument and RTF.
 - Links to headings did not work in exported HTML and across ePub chapters, and ePub files referred to missing files.
 - Mermaid diagrams could carry scripts into exported HTML.
-- Markdown export could overwrite a file of another document in `attachments`; it uses `attachments-2`.
+- Markdown export could overwrite a file of another document in `attachments`; it uses `attachments-2`. Markdown and TextBundle export left out pictures of `<img>` tags without quotes.
+- SS Writer never ended after quitting while a drive or network share did not answer, for example to an export or a picture. It gives an export up after 5 minutes and says so, and other work after 2 seconds.
 - Share sent the old file when saving the changes failed or was cancelled.
 - Pasting from some applications did not work, pasted HTML lost table captions, code lines and list numbers, and some pasted screenshots were shifted by three pixels.
 

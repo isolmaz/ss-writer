@@ -4,11 +4,12 @@
 //! folder, or the Documents folder for an untitled buffer), runs the conversion on a worker
 //! ([`job`]) with the options of the Export settings, writes atomically, shows taskbar progress
 //! while it runs and reports the result with "open" / "show in folder". The user asked for the
-//! file, so an export goes on when its window closes, and leaving the application waits for it
-//! ([`Controller::finish_exports`]). Print lays the pages
-//! out on a worker and prints them through the [`Printing`] seam; Share hands the saved file to
-//! the [`Sharing`] seam. The real adapters ([`SystemPrinting`], [`SystemSharing`]) sit over
-//! `ssw_win::print` and `ssw_win::share`; tests install recording ones.
+//! file, so an export goes on when its window closes, and leaving the application waits for it,
+//! but gives up with a message when no job ends for 5 minutes ([`Controller::finish_exports`]).
+//! Print lays the pages out on a worker and prints them through the [`Printing`] seam; Share
+//! hands the saved file to the [`Sharing`] seam. The real adapters ([`SystemPrinting`],
+//! [`SystemSharing`]) sit over `ssw_win::print` and `ssw_win::share`; tests install recording
+//! ones.
 //!
 //! A worker's completion callback runs inside the application core's pump: nothing here
 //! touches [`Controller::core`] from a callback.
@@ -58,6 +59,15 @@ const EXPORT_KEY_BASE: u64 = 0x5353_5745_0000_0000;
 
 /// How often leaving the application looks whether the last exports are done.
 const FINISH_POLL: Duration = Duration::from_millis(10);
+
+/// How long leaving the application waits while no job ends. Meant to be longer than the export
+/// of a very large document and than Windows takes to report a share that is gone, so that only
+/// a worker that hangs gets here.
+const FINISH_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// The most that the time between two looks counts as waiting. After a longer one the computer
+/// was asleep, and the exports with it.
+const FINISH_STEP: Duration = Duration::from_secs(10);
 
 /// The export format a File → Export command stands for.
 #[must_use]
@@ -220,7 +230,7 @@ pub struct ExportState {
     numbers: Cell<u64>,
     running: RefCell<HashMap<WindowId, usize>>,
     /// Exports whose result was not reported yet, whichever window they started in.
-    unfinished: Cell<usize>,
+    unfinished: RefCell<Vec<Rc<Label>>>,
 }
 
 impl fmt::Debug for ExportState {
@@ -461,10 +471,13 @@ impl Controller {
     where
         F: FnOnce() -> Result<Vec<PathBuf>, ExportFailure> + Send + 'static,
     {
-        self.export.unfinished.set(self.export.unfinished.get() + 1);
+        let label = Rc::new(label);
+        self.export.unfinished.borrow_mut().push(Rc::clone(&label));
         let done = move |controller: &Controller, outcome: Outcome| {
             let unfinished = &controller.export.unfinished;
-            unfinished.set(unfinished.get() - 1);
+            unfinished
+                .borrow_mut()
+                .retain(|other| !Rc::ptr_eq(other, &label));
             controller.report_export(&label, outcome);
         };
         // Only the work of a closed window is refused.
@@ -472,11 +485,28 @@ impl Controller {
     }
 
     /// The application leaves: waits until every export the user started has written its file.
+    /// When no job ends for `FINISH_LIMIT`, a worker hangs in a drive or share that does not
+    /// answer: the exports that are left are given up, which the user is told, and the pool
+    /// leaves the worker behind when it is dropped. Every target file is as it was or complete:
+    /// the pages of a PNG or JPG export that were written stay. Only a TextBundle folder can be
+    /// left half-written.
     pub fn finish_exports(&self) {
         let workers = Rc::clone(&self.core().borrow().workers);
-        while self.export.unfinished.get() > 0 {
-            if workers.poll() == 0 {
+        let mut waited = Duration::ZERO;
+        let mut last = self.clock.now();
+        while !self.export.unfinished.borrow().is_empty() {
+            let now = self.clock.now();
+            waited += (now - last).min(FINISH_STEP);
+            last = now;
+            if workers.poll() > 0 {
+                waited = Duration::ZERO;
+            } else if waited < FINISH_LIMIT {
                 std::thread::sleep(FINISH_POLL);
+            } else {
+                let reason = self.i18n().text("app-error-file");
+                for label in self.export.unfinished.take() {
+                    self.report_failure(&label, &reason);
+                }
             }
         }
     }

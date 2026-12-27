@@ -5,7 +5,7 @@
 //! top-level folder.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read, Seek, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, Write};
 use std::path::Path;
 
 use crate::fault;
@@ -126,8 +126,15 @@ fn read_dir_limited(
     let mut total = 0u64;
     let mut stack = vec![(dir.join("assets"), "assets".to_string())];
     while let Some((path, rel)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            continue;
+        let entries = match fault::io(std::fs::read_dir(&path)) {
+            Ok(entries) => entries,
+            // A bundle without pictures needs no folder for them.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
         };
         for entry in entries {
             let entry = fault::io(entry)?;
@@ -180,8 +187,8 @@ struct PackLayout {
     /// The archive index and the cleaned path ([`entry_path`]) of every file. Of files with the
     /// same path only the first one is here.
     files: Vec<(usize, String)>,
-    /// The archive indices of the other ones.
-    repeated: Vec<usize>,
+    /// The other ones.
+    repeated: Vec<(usize, String)>,
     /// The position of the text file in `files`.
     text: usize,
     /// The folder of the bundle with a `/` at the end; empty at the root of the archive.
@@ -211,7 +218,7 @@ fn pack_layout(
         if seen.insert(path.clone()) {
             files.push((i, path));
         } else {
-            repeated.push(i);
+            repeated.push((i, path));
         }
     }
     let (text, root) = {
@@ -305,13 +312,14 @@ pub fn write_dir(dir: &Path, text: &str, assets: &[Asset]) -> Result<(), TextBun
     }
     std::fs::create_dir_all(dir.join("assets"))?;
     std::fs::write(dir.join("info.json"), INFO_JSON)?;
-    std::fs::write(dir.join(TEXT_NAME), text)?;
+    // The pictures go first: when one fails, the text that names them is not there.
     for a in assets {
         let target = dir.join(&a.relative_path);
         // a validated asset path always has at least the `assets` folder above it
         std::fs::create_dir_all(target.parent().unwrap_or(dir))?;
         std::fs::write(target, &a.bytes)?;
     }
+    std::fs::write(dir.join(TEXT_NAME), text)?;
     for name in file_names(dir)? {
         if is_text_name(&name) && !name.eq_ignore_ascii_case(TEXT_NAME) {
             std::fs::remove_file(dir.join(name))?;
@@ -356,9 +364,9 @@ fn update_into<W: Write + Seek>(
     let assets_prefix = format!("{root}assets/");
     let replaced: HashSet<usize> = files
         .iter()
-        .filter(|(index, path)| index == text_index || path.starts_with(&assets_prefix))
+        .chain(&repeated)
+        .filter(|(_, path)| path == text_path || path.starts_with(&assets_prefix))
         .map(|(index, _)| *index)
-        .chain(repeated)
         .collect();
     let mut zip = zip::ZipWriter::new(sink);
     let info_path = format!("{root}info.json");
@@ -952,16 +960,21 @@ mod tests {
             ("assets/a.png", b"1"),
             ("./assets//a.png", b"2"),
             ("../outside.txt", b"o"),
+            ("notes/n.txt", b"n1"),
+            ("notes//n.txt", b"n2"),
         ]);
         let bundle = read_pack(&pack).unwrap();
         assert_eq!(bundle.text, "first");
         assert_eq!(bundle.assets, [asset("assets/a.png", b"1")]);
-        // The old text must not come back, and the pack can be saved.
+        // The old text must not come back, the pack can be saved, and the files of other
+        // applications stay as they are.
         let updated = update_pack(&pack, "new", &bundle.assets).unwrap();
-        let expected: [(&str, &[u8]); 4] = [
+        let expected: [(&str, &[u8]); 6] = [
             ("info.json", b"{}"),
             ("text.md", b"new"),
             ("../outside.txt", b"o"),
+            ("notes/n.txt", b"n1"),
+            ("notes//n.txt", b"n2"),
             ("assets/a.png", b"1"),
         ];
         assert_eq!(
@@ -1063,6 +1076,7 @@ mod tests {
         let dir = tmp.path().join("blocked-asset");
         std::fs::create_dir_all(dir.join("assets").join("a.bin")).unwrap();
         assert_io_failure(write_dir(&dir, "t", &[asset("assets/a.bin", b"1")]));
+        assert!(!dir.join(TEXT_NAME).exists(), "the text goes last");
     }
 
     /// Holds `path` open without sharing, so that nobody else can read it.

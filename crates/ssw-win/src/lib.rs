@@ -36,7 +36,8 @@
 //! - [`process`]: the bounded wait for another process to end (the updater waits for the
 //!   application).
 //! - `testing` (feature `test-support`): the private desktop tests show and raise real windows
-//!   on, so nothing of them reaches the user's screen or focus.
+//!   on, so nothing of them reaches the user's screen or focus. The feature also adds
+//!   `locale::in_time_zone`.
 
 pub mod assoc;
 pub mod canvas;

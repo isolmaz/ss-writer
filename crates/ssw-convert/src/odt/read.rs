@@ -27,6 +27,8 @@ const MAX_REPEAT: usize = 64;
 const MAX_REPEATED_TEXT: usize = 16 << 20;
 /// Largest number of spaces a single `text:s` stands for.
 const MAX_SPACES: usize = 1000;
+/// The number of levels a list style describes.
+const LIST_LEVELS: usize = 10;
 const UNSUPPORTED_IMAGES: [&str; 5] = ["emf", "wmf", "svm", "pict", "eps"];
 const PAGE_FIELDS: [&str; 3] = [
     "text:page-number",
@@ -428,11 +430,11 @@ struct Converter<'a, 'p> {
     seen_content: bool,
     list_depth: usize,
     list_style: Option<String>,
-    /// (list style, level) → number of the next item.
+    /// (list style or `#` and the name of a list, level) → number of the next item.
     counters: HashMap<(String, usize), u32>,
-    /// Alternate bullets so that adjacent lists stay separate lists.
+    /// The last list has alternate bullets, which keep adjacent lists separate lists.
     parity: bool,
-    /// The kind of the last top-level list.
+    /// The kind of the last list.
     prev_kind: Option<ListKind>,
     /// Blocks found inside text boxes and shapes; they follow the current paragraph.
     pending: Vec<Block>,
@@ -588,7 +590,7 @@ impl<'a, 'p> Converter<'a, 'p> {
                 "text:list" => self.list(child, out),
                 "table:table" => self.table(child, out),
                 "text:section" => self.section(child, out),
-                "text:numbered-paragraph" => self.blocks(child, out),
+                "text:numbered-paragraph" => self.numbered_paragraph(child, out),
                 "text:tracked-changes" => {
                     let regions = child
                         .elements()
@@ -625,6 +627,18 @@ impl<'a, 'p> Converter<'a, 'p> {
         let text = md::render_inlines(&inlines, self.ctx);
         if !text.is_empty() {
             out.push(Block::Para(text));
+        }
+        self.append_pending(out);
+    }
+
+    /// Puts the content of text boxes and shapes behind their paragraph. A list in it nests in the
+    /// list item the paragraph is part of.
+    fn append_pending(&mut self, out: &mut Vec<Block>) {
+        let depth = u8::try_from(self.list_depth).unwrap_or(u8::MAX);
+        for block in &mut self.pending {
+            if let Block::Item { level, .. } = block {
+                *level = level.saturating_add(depth);
+            }
         }
         out.append(&mut self.pending);
     }
@@ -699,7 +713,7 @@ impl<'a, 'p> Converter<'a, 'p> {
         } else {
             self.paragraph_content(el, &info, out);
         }
-        out.append(&mut self.pending);
+        self.append_pending(out);
         if info.break_after {
             push_break(out);
         }
@@ -779,12 +793,9 @@ impl<'a, 'p> Converter<'a, 'p> {
             .map(str::to_string)
             .or_else(|| outer.clone());
         let kind = self.styles.list_level(style.as_deref(), level + 1);
-        if level == 0 {
-            let adjacent = matches!(out.last(), Some(Block::Item { .. }));
-            // a task list whose boxes differ is written as one list per box state
-            self.parity = adjacent && self.prev_kind == Some(kind) && !self.parity;
-            self.prev_kind = Some(kind);
-        }
+        let adjacent = matches!(out.last(), Some(Block::Item { .. }));
+        // a task list whose boxes differ is written as one list per box state
+        let alternate = adjacent && self.prev_kind == Some(kind) && !self.parity;
         let key = (style.clone().unwrap_or_default(), level);
         if let ListKind::Number { decimal, start } = kind {
             self.res
@@ -801,14 +812,47 @@ impl<'a, 'p> Converter<'a, 'p> {
             .elements()
             .filter(|e| matches!(e.name.as_str(), "text:list-item" | "text:list-header"))
         {
-            self.list_item(item, level, kind, &key, out);
+            self.list_item(item, level, kind, &key, alternate, out);
         }
         self.list_depth = level;
         self.list_style = outer;
+        // set last: the items can hold lists of their own
+        self.parity = alternate;
+        self.prev_kind = Some(kind);
     }
 
-    fn marker(&self, kind: ListKind, number: Option<u32>, level: usize) -> (String, &'static str) {
-        let alternate = level == 0 && self.parity;
+    /// An item of a list that has no element: the paragraph itself names the list, its level and
+    /// the list style.
+    fn numbered_paragraph(&mut self, item: &Element, out: &mut Vec<Block>) {
+        let level = item
+            .attr("text:level")
+            .and_then(|l| l.trim().parse::<usize>().ok())
+            .map_or(0, |l| l.clamp(1, LIST_LEVELS) - 1);
+        let kind = self
+            .styles
+            .list_level(item.attr("text:style-name"), level + 1);
+        // `#` keeps the names of lists apart from those of list styles, which cannot contain it
+        let list = item.attr("text:list-id").unwrap_or_default();
+        let mut key = (format!("#{list}"), 0);
+        // the levels below this one start over
+        for deeper in level + 1..LIST_LEVELS {
+            key.1 = deeper;
+            self.counters.remove(&key);
+        }
+        key.1 = level;
+        if let ListKind::Number { decimal, start } = kind
+            && !self.counters.contains_key(&key)
+        {
+            self.res
+                .record_loss(LossKind::ListNumberingStyle, usize::from(!decimal), None);
+            self.counters.insert(key.clone(), start);
+        }
+        let outer = std::mem::replace(&mut self.list_depth, level + 1);
+        self.list_item(item, level, kind, &key, false, out);
+        self.list_depth = outer;
+    }
+
+    fn marker(kind: ListKind, number: Option<u32>, alternate: bool) -> (String, &'static str) {
         let bullet = if alternate { "*" } else { "-" };
         match (kind, number) {
             (ListKind::Number { .. }, Some(n)) => (format!("{n}."), ""),
@@ -825,10 +869,11 @@ impl<'a, 'p> Converter<'a, 'p> {
         level: usize,
         kind: ListKind,
         key: &(String, usize),
+        alternate: bool,
         out: &mut Vec<Block>,
     ) {
         let number = match kind {
-            ListKind::Number { .. } if item.name == "text:list-item" => {
+            ListKind::Number { .. } if item.name != "text:list-header" => {
                 let n = item
                     .attr("text:start-value")
                     .and_then(|v| v.trim().parse::<u32>().ok())
@@ -856,7 +901,7 @@ impl<'a, 'p> Converter<'a, 'p> {
         }
         let text = md::blocks_to_string(&own);
         if !text.is_empty() {
-            let (marker, prefix) = self.marker(kind, number, level);
+            let (marker, prefix) = Self::marker(kind, number, alternate);
             out.push(Block::Item {
                 level: u8::try_from(level).unwrap_or(u8::MAX),
                 marker,
@@ -2612,22 +2657,80 @@ mod tests {
 
     #[test]
     fn text_in_wrappers_and_extension_elements_is_kept() {
+        check(&[(
+            "content control and script",
+            "",
+            "<text:p>a <loext:content-control loext:checkbox=\"true\"><text:span>b</text:span></loext:content-control> c<text:script script:language=\"js\">run()</text:script></text:p>",
+            "a b c\n",
+            &[(LossKind::Fields, 1)],
+        )]);
+    }
+
+    #[test]
+    fn numbered_paragraphs_are_list_items() {
+        let styles = r#"<text:list-style style:name="LN"><text:list-level-style-number text:level="1" style:num-format="1"/><text:list-level-style-number text:level="2" style:num-format="a"/></text:list-style>"#;
+        let item = |attributes: &str, text: &str| {
+            format!(
+                r#"<text:numbered-paragraph text:style-name="LN" {attributes}><text:p>{text}</text:p></text:numbered-paragraph>"#
+            )
+        };
+        let body = [
+            item(r#"text:list-id="A" text:level="1""#, "a"),
+            item(r#"text:list-id="A" text:level="2""#, "b"),
+            item(r#"text:list-id="A" text:level="2""#, "c"),
+            item(
+                r#"text:list-id="A" text:level="1" text:start-value="7""#,
+                "d",
+            ),
+            item(r#"text:list-id="A" text:level="2""#, "e"),
+            // another list has numbers of its own
+            item(r#"text:list-id="B""#, "f"),
+            "<text:p>x</text:p>".to_string(),
+            item(r#"text:list-id="A" text:level="1""#, "g"),
+        ]
+        .concat();
         check(&[
             (
-                "numbered paragraph",
-                "",
-                "<text:numbered-paragraph text:level=\"1\"><text:p>x</text:p></text:numbered-paragraph>",
-                "x\n",
-                &[],
+                "numbers",
+                styles,
+                body.as_str(),
+                "1. a\n    1. b\n    2. c\n7) d\n    1. e\n1. f\n\nx\n\n8. g\n",
+                // the letters of the two lists on level 2
+                &[(LossKind::ListNumberingStyle, 2)],
             ),
             (
-                "content control and script",
+                "no list style",
                 "",
-                "<text:p>a <loext:content-control loext:checkbox=\"true\"><text:span>b</text:span></loext:content-control> c<text:script script:language=\"js\">run()</text:script></text:p>",
-                "a b c\n",
-                &[(LossKind::Fields, 1)],
+                "<text:numbered-paragraph text:level=\"1\"><text:p>x</text:p></text:numbered-paragraph>",
+                "- x\n",
+                &[],
             ),
         ]);
+    }
+
+    #[test]
+    fn a_list_in_a_text_box_nests_in_the_item_around_it() {
+        let item = |content: &str| format!("<text:list-item>{content}</text:list-item>");
+        let text_box = format!(
+            "<draw:frame><draw:text-box><text:list>{}</text:list></draw:text-box></draw:frame>",
+            item("<text:p>boxed</text:p>")
+        );
+        // the second list keeps its marker behind the box, and its nested list has another one
+        let nested = format!("<text:list>{}</text:list>", item("<text:p>deep</text:p>"));
+        let body = format!(
+            "<text:list>{}</text:list><text:list>{}{}</text:list><text:p>host{text_box}</text:p><text:list>{}</text:list>",
+            item("<text:p>a</text:p>"),
+            item(&format!("<text:p>b{text_box}</text:p>{nested}")),
+            item("<text:p>c</text:p>"),
+            item("<text:p>d</text:p>"),
+        );
+        check(&[(
+            "text boxes",
+            "",
+            body.as_str(),
+            "- a\n* b\n    - boxed\n    * deep\n* c\n\nhost\n\n- boxed\n* d\n",
+            &[(LossKind::TextBoxes, 2)],
+        )]);
     }
 
     #[test]

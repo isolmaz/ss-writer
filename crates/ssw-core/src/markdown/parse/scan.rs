@@ -3,6 +3,7 @@
 
 use crate::markdown::entities;
 use crate::markdown::unicode_punct;
+use crate::text::TextRange;
 
 /// Unicode whitespace as used by the delimiter-run rules (Zs, tab, LF, FF, CR).
 pub(super) fn is_unicode_whitespace(c: char) -> bool {
@@ -448,6 +449,21 @@ pub(super) fn tag_attribute(tag: &[u8], name: &str) -> Option<(usize, usize)> {
             return Some(value);
         }
     }
+}
+
+/// Where the value of attribute `name` (case-insensitive) is in `tag`, the source of an opening
+/// tag (`<img …>`), without its quotes.
+pub fn html_attribute(tag: &str, name: &str) -> Option<TextRange> {
+    // In a block quote the source of a tag has the `>` of the quote at the start of its lines.
+    let mut margin = false;
+    let bytes: Vec<u8> = tag
+        .bytes()
+        .map(|b| {
+            margin = b == b'\n' || (margin && matches!(b, b' ' | b'\t' | b'>'));
+            if margin && b == b'>' { b' ' } else { b }
+        })
+        .collect();
+    tag_attribute(&bytes, name).map(|(start, end)| TextRange::new(start, end))
 }
 
 /// Parses a pixel length such as `300` or `300px`.

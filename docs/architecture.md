@@ -65,7 +65,8 @@ Prototype code and full reports live outside the repo in `ssw-spikes/{a-window,b
 - All windows run on one UI thread (documents are shared between tabs/windows).
 - Workers: a pool for IO, parsing large files, image reads, math/Mermaid scenes, indexing, search, export. Images are decoded (WIC) on the UI thread when their bytes arrive. Results post back via `PostMessageW(WM_APP + n)` + channel.
 - Attachment chips: one thread per window (`ssw-attachments`), started by the first linked file, reads size, date and type icon and wakes the window only when something changed. It is not part of the pool because every delivered job refreshes the application and a dead drive would block a worker.
-- Every async result carries a generation number (document version / request id); stale results are dropped. Closing a window cancels its jobs. Exports and index runs belong to no window: quitting waits for exports and stops index runs at their next file.
+- Every async result carries a generation number (document version / request id); stale results are dropped. Closing a window cancels its jobs. Exports and index runs belong to no window: quitting waits for exports, but gives them up with a message when no job ends for 5 minutes, and stops index runs at their next file.
+- Quitting drops the pool: queued jobs are discarded, running ones get 2 seconds, and a thread that still hangs (a drive or share that does not answer) is left behind and ends with the process. So a job that writes does it through a temporary file or a database transaction; a TextBundle folder is the one exception.
 - `panic = "unwind"`; worker panics are caught per job and reported as job errors.
 
 ## Storage

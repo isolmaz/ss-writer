@@ -201,7 +201,17 @@ fn structure_is_the_same_after_export_and_import() {
         "- [ ] open\n- [x] done\n- plain\n",
         "- a\n-\n- b\n",
         "- `cmd`\n\n# `head`\n\n> `quote`\n>\n> more\n",
+        "- a\n\n    \\# b\n\n    \\- c\n",
         "```\n\tcode\n\nend\n```\n\ntext `x*y`\n\n---\n\nend\n",
+        // a paragraph of inline code is no code block
+        "`a`\n\n**`b`**\n\n`c`\\\n`d`\n\n- e\n\n    `f`\n",
+        // code blocks in a row stay apart
+        "```\na\n```\n\n```\nb\n```\n\n`c`\n\n```\nd\n\ne\n```\n\n```\n\n  f\n   \ng\n```\n",
+        "- a\n\n    ```\n    x\n\n    y\n    ```\n\n    ```\n    z\n    ```\n- b\n",
+        "1. a\n    - b\n\n        ```\n        x\n        ```\n\n    ```\n    y\n    ```\n2. c\n",
+        "- ```\n  x\n  ```\n- b\n",
+        "> ```\n> a\n> ```\n",
+        "> a\n>\n> ```\n> x\n>\n> y\n> ```\n>\n> ```\n> z\n> ```\n\n```\nq\n```\n",
         "=={orange}x== and ==y== and ~~z~~\n",
         "| a | b |\n| :-: | --: |\n| 1\\|2 | **c** |\n",
         "| k | v |\n| --- | --- |\n| `a\\\\|b` `c\\|d` | x\\|y \\\\\\|z |\n",

@@ -3,7 +3,9 @@
 //! The output is 7-bit ASCII: every non-ASCII character is written as `\uN?` (with `\uc1`).
 //! Fonts: `\f0` Segoe UI (body) and `\f1` Cascadia Mono (code). Colors: 1 link accent, 2–7
 //! highlights (yellow, red, orange, green, blue, purple), 8 code background, 9 muted text.
-//! Styles: `\s15` Quote and `\s16` List Paragraph (the further paragraphs of a list item).
+//! Styles: `\s15` Quote and `\s16` List Paragraph (the further paragraphs of a list item); code in
+//! a quote or a list item has them too. A code block is one shaded paragraph per line; the space
+//! below the last one (`CODE_END`) marks its end.
 //! Headings carry `\outlinelevelN`; lists use `\listtable` + `\listoverride` plus the legacy
 //! `\pntext`/`\pn` groups; tables use `\trowd`; links are `HYPERLINK` fields; PNG and JPEG
 //! images are embedded as `\pngblip`/`\jpegblip`. Math and diagrams (no SVG in RTF) appear as
@@ -24,6 +26,9 @@ use crate::txt;
 
 /// Page width available to tables, in twips (A4/Letter with 1" margins is about 9000).
 const TABLE_WIDTH: usize = 9000;
+/// Space below the last line of a code block, in twips. The reader ends the block there; 160 is
+/// what Word puts below every paragraph.
+pub(super) const CODE_END: i32 = 161;
 
 /// RTF text for Markdown source; local images are loaded through `provider`.
 pub fn markdown_to_rtf(src: &str, provider: &dyn AssetProvider) -> String {
@@ -194,12 +199,13 @@ impl<'a> Writer<'a> {
 
     fn blocks(&mut self, blocks: &'a [Block], quote: usize) {
         for b in blocks {
-            self.block(b, quote, 0);
+            self.block(b, "", quote, 0);
         }
     }
 
+    /// `style` is the style of the paragraphs and the code of the quote or list item around `b`;
     /// `quote` is the block-quote nesting depth (left indent); `depth` the list nesting.
-    fn block(&mut self, b: &'a Block, quote: usize, depth: usize) {
+    fn block(&mut self, b: &'a Block, style: &str, quote: usize, depth: usize) {
         let indent = quote * 567 + depth * 720;
         match &b.kind {
             BlockKind::Heading { level, .. } => {
@@ -212,7 +218,7 @@ impl<'a> Writer<'a> {
                 self.inlines(&b.inlines);
                 self.body.push_str("\\par\n");
             }
-            BlockKind::Paragraph => self.paragraph(&b.inlines, indent, depth),
+            BlockKind::Paragraph => self.paragraph(&b.inlines, style, indent),
             BlockKind::List { ordered, start, .. } => {
                 self.lists.push(ListInstance {
                     ordered: *ordered,
@@ -251,11 +257,11 @@ impl<'a> Writer<'a> {
             }
             BlockKind::CodeBlock(cb) => {
                 let text = cb.text(self.src);
-                self.code(text.trim_end_matches('\n'), indent);
+                self.code(text.trim_end_matches('\n'), style, indent);
             }
             BlockKind::MathBlock(m) => {
                 let text = m.text(self.src);
-                self.code(&text, indent);
+                self.code(&text, style, indent);
             }
             BlockKind::Table(t) => self.table(t),
             BlockKind::ThematicBreak => {
@@ -265,9 +271,9 @@ impl<'a> Writer<'a> {
             BlockKind::HtmlBlock(h) => {
                 if b.inlines.is_empty() {
                     let text = h.text(self.src);
-                    self.code(text.trim_end_matches('\n'), indent);
+                    self.code(text.trim_end_matches('\n'), style, indent);
                 } else {
-                    self.paragraph(&b.inlines, indent, depth);
+                    self.paragraph(&b.inlines, style, indent);
                 }
             }
             BlockKind::PageBreak => self.body.push_str("\\page\n"),
@@ -279,8 +285,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn paragraph(&mut self, inlines: &'a [Inline], indent: usize, depth: usize) {
-        let style = if depth > 0 { "\\s16" } else { "" };
+    fn paragraph(&mut self, inlines: &'a [Inline], style: &str, indent: usize) {
         self.pard(&format!("{style}\\sa160\\li{indent}"));
         self.inlines(inlines);
         self.body.push_str("\\par\n");
@@ -296,19 +301,15 @@ impl<'a> Writer<'a> {
             self.inlines(&b.inlines);
             self.body.push_str("\\par\n");
         } else {
-            self.block(b, quote, depth);
+            self.block(b, "\\s15", quote, depth);
         }
     }
 
-    fn code(&mut self, text: &str, indent: usize) {
+    fn code(&mut self, text: &str, style: &str, indent: usize) {
         let lines: Vec<&str> = text.split('\n').collect();
         for (i, line) in lines.iter().enumerate() {
-            let after = if i + 1 == lines.len() {
-                "\\sa160"
-            } else {
-                "\\sa0"
-            };
-            self.pard(&format!("{after}\\li{indent}\\cbpat8\\f1\\fs20"));
+            let after = if i + 1 == lines.len() { CODE_END } else { 0 };
+            self.pard(&format!("{style}\\sa{after}\\li{indent}\\cbpat8\\f1\\fs20"));
             push_text(&mut self.body, line);
             self.body.push_str("\\par\n");
         }
@@ -349,7 +350,7 @@ impl<'a> Writer<'a> {
         }
         self.body.push_str("\\par\n");
         for child in item.children.iter().skip(usize::from(lead.is_some())) {
-            self.block(child, quote, depth + 1);
+            self.block(child, "\\s16", quote, depth + 1);
         }
     }
 
@@ -671,7 +672,7 @@ mod tests {
         assert!(b.contains("\\b Hi\\par"));
         assert!(b.contains("\\cf9 body\\par"));
         assert!(b.contains("\\sa0\\li0\\cbpat8\\f1\\fs20 l1\\par"));
-        assert!(b.contains("\\sa160\\li0\\cbpat8\\f1\\fs20 l2\\par"));
+        assert!(b.contains("\\sa161\\li0\\cbpat8\\f1\\fs20 l2\\par"));
         assert!(b.contains("\\cbpat8\\f1\\fs20 x\\par"));
         assert!(b.contains("\\brdrb\\brdrs\\brdrw10"));
         assert!(b.contains("\\page\n"));

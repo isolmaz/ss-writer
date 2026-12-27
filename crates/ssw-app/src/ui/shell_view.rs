@@ -640,11 +640,13 @@ impl ShellView {
             .drop_target_at(point)
     }
 
-    /// Whether `point` is over the text of the active document, not a banner, another pane or
-    /// the version history.
+    /// Whether `point` is over the text of the active document, not a banner, another pane, the
+    /// version history or an overlay that takes the pointer there.
     #[must_use]
     pub fn is_over_text(&self, point: Point) -> bool {
-        self.target_at(point) == Some(Target::Editor) && !self.history.is_open()
+        self.target_at(point) == Some(Target::Editor)
+            && !self.history.is_open()
+            && !self.overlays.covers_text(point)
     }
 
     /// Whether the status bar and the sidebar toggle states shown on the title bar match the
@@ -1646,6 +1648,11 @@ impl ShellView {
             && pointer.kind != PointerEventKind::Leave
         {
             self.requests.set_cursor(Cursor::Arrow);
+        }
+        // The overlays and the version history are not told, but a key held in one of them must
+        // not act when it is released after the keyboard came back.
+        if matches!(event, Event::Focus(FocusEvent::Lost)) {
+            self.focus.start_span();
         }
         let taken = self.deliver_overlays(event, text) || self.deliver_history(event, text);
         self.track_tooltip(event, taken, text);

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ssw_core::edit::Selection;
-use ssw_core::settings::AttachmentLocation;
+use ssw_core::settings::{AttachmentLocation, ExportSettings};
 use ssw_core::text::TextRange;
 use ssw_core::toc::Toc;
 use ssw_io::logging::{LogOptions, Logger};
@@ -35,6 +35,7 @@ use ssw_ui::shell::sidebar::SidebarEvent;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widget::WidgetId;
 use ssw_ui::widgets::Control;
+use ssw_ui::widgets::anim::Motion;
 use ssw_win::canvas::{CanvasAssets, ImageStore};
 use ssw_win::com::{ComGuard, WinError};
 use ssw_win::dmanip::{ScrollLayout, client_area_animation};
@@ -51,7 +52,8 @@ use ssw_win::tsf::TextStoreHost;
 use ssw_win::uia::{ActionSink, TextSource};
 use ssw_win::wic::{DecodedImage, Wic};
 use ssw_win::window::{
-    WindowHandler, WindowHost, WindowInfo, WindowOptions, current_os_version, send_message,
+    WakeHandle, WindowHandler, WindowHost, WindowInfo, WindowOptions, current_os_version,
+    send_message,
 };
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
@@ -78,8 +80,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, HSTRING, IUnknown};
 
 use super::{
-    Done, EditorText, EditorTextHost, Entry, ObjectKey, ObjectProvider, Platform, WindowDrops,
-    WindowsSpell, diff, fit, locked, scene_bytes, scroll_layout,
+    Done, EditorText, EditorTextHost, Entry, OBJECT_BUDGET, ObjectKey, ObjectProvider, Platform,
+    WindowDrops, WindowsSpell, diff, fit, locked, scene_bytes, scroll_layout,
 };
 use crate::app::{AppCore, ShellHost, run};
 use crate::args::Args;
@@ -608,7 +610,8 @@ fn a_platform_that_is_not_attached_still_answers_what_needs_no_window() {
         // Nothing to detach.
         loose.disconnect();
 
-        // Without objects it still takes the accessibility actions.
+        // Without objects it still takes the accessibility actions, once it has a window.
+        *locked(&loose.actions.wake) = Some(WakeHandle::new(spare.hwnd()));
         let editor = platform
             .cell
             .view
@@ -817,10 +820,14 @@ fn a_question_about_the_text_on_screen_is_answered_or_given_up_but_never_waits_f
         platform.answer_access();
         assert_eq!(text_host(platform).selection(), Selection::caret(0));
 
-        // The window goes while a client still holds the text: it can be read, nobody is asked.
+        // The window goes while a client still holds the text: it can be read, nobody is asked,
+        // and what the client wants done is not kept.
         platform.disconnect();
         assert!(platform.text.borrow().is_none());
         assert!(text.bounding_rects(0..5).is_empty());
+        text.select(0..5);
+        text.scroll_into_view(0..5, true);
+        assert!(locked(&platform.actions.items).is_empty());
         assert_eq!(text.document().len(), 12);
     });
 }
@@ -1659,20 +1666,28 @@ fn dragged_text_shows_a_drop_caret_until_the_drag_leaves() {
 
 #[test]
 fn the_drop_caret_is_under_the_pointer_at_any_scale() {
-    with_app("hello world\n", |_app, platform, _| {
+    let text = long_document();
+    // In a line with others above and below it.
+    let offset = text.find("number 4 ").unwrap();
+    with_app(&text, |_app, platform, _| {
         for scale in [1.0, 2.0] {
             let size = platform.cell.view.borrow().layout().size();
             platform.cell.view.borrow_mut().resize(size, scale);
             layout_now(platform);
-            let caret = text_host(platform).range_rect(6..6).unwrap();
-            let over = Point::new(caret.x + 1.0, caret.y + caret.height / 2.0);
+            let caret = text_host(platform).range_rect(offset..offset).unwrap();
             let before = drop_caret_rects(platform);
-            let effect = drops_of(platform).drag_over(&drag_at(platform, over, true));
-            assert_eq!(effect, Effect::Copy);
+            let event = drag_at(platform, text_point(platform, offset), true);
+            assert_eq!(drops_of(platform).drag_over(&event), Effect::Copy);
             let mut shown = drop_caret_rects(platform);
             shown.retain(|rect| !before.contains(rect));
             assert_eq!(shown.len(), 1, "at scale {scale}");
-            assert!((shown[0].x - caret.x).abs() < 2.0, "at scale {scale}");
+            assert!(
+                close(shown[0].x, caret.x)
+                    && close(shown[0].y, caret.y)
+                    && close(shown[0].height, caret.height),
+                "at scale {scale}: {:?} for {caret:?}",
+                shown[0]
+            );
             drops_of(platform).drag_leave();
         }
     });
@@ -1713,6 +1728,55 @@ fn text_is_refused_where_the_document_is_not_in_view() {
         assert_eq!(drops.drag_over(&event), Effect::Copy);
         assert_eq!(drops.dropped(&event, &content), Effect::Copy);
         assert_eq!(doc_text(platform), "hello lost world\n");
+    });
+}
+
+#[test]
+fn text_is_refused_over_an_open_overlay_and_taken_beside_it() {
+    let text = long_document();
+    with_app(&text, |_app, platform, _| {
+        layout_now(platform);
+        let drops = drops_of(platform);
+        let content = DragContent {
+            text: Some("lost ".to_owned()),
+            ..DragContent::default()
+        };
+        let offset = text.find("Paragraph number 4 ").unwrap();
+        let beside = text_point(platform, offset);
+        let over_text = drag_at(platform, beside, true);
+        // The caret of a drag that comes from the text goes, and nothing is dropped.
+        let refuse = |at: Point, reason: &str| {
+            let event = drag_at(platform, at, true);
+            assert_eq!(drops.drag_over(&event), Effect::None, "{reason}");
+            let carets = drop_carets(platform);
+            drops.drag_leave();
+            assert_eq!(drop_carets(platform), carets, "{reason}");
+            assert_eq!(drops.dropped(&event, &content), Effect::None, "{reason}");
+            assert_eq!(doc_text(platform), text, "{reason}");
+        };
+        let overlays = |open: fn(&mut Overlays)| {
+            open(platform.cell.view.borrow_mut().overlays_mut());
+            layout_now(platform);
+        };
+
+        overlays(|overlays| overlays.open_find(false));
+        let bar = platform.cell.view.borrow().overlays().find().panel();
+        assert!(!bar.contains(beside));
+        assert_eq!(drops.drag_over(&over_text), Effect::Copy);
+        refuse(bar.center(), "over the find bar");
+
+        // The dialog is modal: it takes the whole window.
+        assert_eq!(drops.drag_over(&over_text), Effect::Copy);
+        overlays(|overlays| overlays.open_export(&ExportSettings::default(), Motion::default()));
+        refuse(beside, "behind the export dialog");
+        let escape = Event::Key(KeyEvent::press(vk::ESCAPE, Modifiers::NONE));
+        text_host(platform).deliver(&escape);
+        layout_now(platform);
+
+        // The find bar is still open.
+        assert!(platform.cell.view.borrow().overlays().find_visible());
+        assert_eq!(drops.dropped(&over_text, &content), Effect::Copy);
+        assert_eq!(doc_text(platform).len(), text.len() + "lost ".len());
     });
 }
 
@@ -1946,9 +2010,10 @@ fn a_tree_the_user_does_not_see_takes_no_files() {
         platform.cell.view.borrow_mut().toggle_sidebar();
         opens();
         platform.cell.view.borrow_mut().toggle_sidebar();
+        assert_eq!(drops.drag_over(&event), Effect::Move);
         // A busy view cannot tell where its tree is.
         let _busy = platform.cell.view.borrow_mut();
-        assert_eq!(drops.drag_over(&event), Effect::Copy);
+        opens();
     });
 }
 
@@ -2333,7 +2398,17 @@ fn the_system_drag_needs_ole() {
     // No `OleGuard` on this thread: `DoDragDrop` refuses at once, before any pointer is
     // involved, so no drag starts.
     let content = files_content(&[PathBuf::from(r"C:\a.md")]);
-    assert!(crate::ui::files::system_drag_out(&content).is_err());
+    let refused = crate::ui::files::system_drag_out(&content).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            WinError::Os {
+                context: "DoDragDrop",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -3018,6 +3093,18 @@ fn a_spare_window_hands_its_text_and_its_paints_to_its_handler() {
 
 // ----- the keyboard elsewhere, one load per object, encoded paths, spell languages -----------------------
 
+/// Writes "한" as an input method does.
+fn compose(host: &EditorTextHost) {
+    host.ime(ImeEvent::Start);
+    host.ime(ImeEvent::Update {
+        text: "ㅎ".to_owned(),
+        caret: 3,
+        attrs: Vec::new(),
+    });
+    host.ime(ImeEvent::Commit("한".to_owned()));
+    host.ime(ImeEvent::End);
+}
+
 #[test]
 fn a_composition_never_reaches_the_document_behind_the_find_bar_or_a_read_only_page() {
     with_app("hello\n", |_app, platform, _| {
@@ -3033,11 +3120,16 @@ fn a_composition_never_reaches_the_document_behind_the_find_bar_or_a_read_only_p
         assert_eq!(host.text(), "");
         assert!(host.is_read_only());
         assert!(!host.replace(0..0, "x"));
+        compose(&host);
+        assert_eq!(focused_value(platform).as_deref(), Some("한"));
         assert_eq!(doc_text(platform), "hello\n");
     });
     with_app("hello\n", |_app, platform, _| {
+        layout_now(platform);
         let host = text_host(platform);
         assert!(!host.is_read_only());
+        compose(&host);
+        assert_eq!(doc_text(platform), "한hello\n");
         platform
             .cell
             .view
@@ -3046,6 +3138,8 @@ fn a_composition_never_reaches_the_document_behind_the_find_bar_or_a_read_only_p
             .unwrap()
             .set_read_only(true);
         assert!(host.is_read_only());
+        compose(&host);
+        assert_eq!(doc_text(platform), "한hello\n");
     });
 }
 
@@ -3067,17 +3161,10 @@ fn open_overlay(app: &UiApp, platform: &Platform, open: impl FnOnce(&mut Overlay
 fn a_composition_in_the_find_bar_or_quick_open_writes_into_its_text_box() {
     with_app("hello\n", |app, platform, _| {
         let host = text_host(platform);
-        let compose = || {
+        let compose_in_box = || {
             assert!(!host.is_read_only());
             assert_eq!(host.text(), "");
-            host.ime(ImeEvent::Start);
-            host.ime(ImeEvent::Update {
-                text: "ㅎ".to_owned(),
-                caret: 3,
-                attrs: Vec::new(),
-            });
-            host.ime(ImeEvent::Commit("한".to_owned()));
-            host.ime(ImeEvent::End);
+            compose(&host);
             assert_eq!(host.text(), "한");
             assert_eq!(host.selection(), Selection::caret(3));
             assert_eq!(focused_value(platform).as_deref(), Some("한"));
@@ -3090,13 +3177,13 @@ fn a_composition_in_the_find_bar_or_quick_open_writes_into_its_text_box() {
             assert_eq!(host.text(), "hello\n");
         };
         open_overlay(app, platform, |overlays| overlays.open_find(false));
-        compose();
+        compose_in_box();
         leave();
         open_overlay(app, platform, |overlays| {
             let files = vec!["한글.md".to_owned()];
             overlays.open_quick_open(QuickOpenMode::Files, files, Vec::new(), &Toc::default());
         });
-        compose();
+        compose_in_box();
         leave();
     });
 }
@@ -3239,6 +3326,86 @@ fn objects_that_no_layout_shows_are_dropped_beyond_the_budget_and_the_shown_ones
         assert_eq!(removed(diagram_as), Some(false));
         assert_eq!(removed(picture_as), Some(false));
         assert_eq!(removed(shown_as), Some(true));
+    });
+}
+
+#[test]
+fn objects_beyond_the_budget_go_once_they_are_out_of_view() {
+    let text = format!("first\n\n# Math\n\n$x^2$\n\n# Rest\n\n{}", long_document());
+    with_app(&text, |_app, platform, _| {
+        let spare = spare_window();
+        let images = ImageStore::new(Wic::new().unwrap());
+        spare.set_assets(CanvasAssets::new(images, DWriteEngine::new().unwrap()));
+        let provider = provider_of(platform);
+        layout_now(platform);
+        let asked_for = provider.entries.borrow().keys().next().cloned();
+        let formula = asked_for.expect("the layout asks for the formula");
+        let is_loaded = || {
+            let entries = provider.entries.borrow();
+            let slot = entries.get(&formula);
+            slot.is_some_and(|slot| matches!(slot.entry, Entry::Ready(_)))
+        };
+        let load = || {
+            let size = ssw_render::scene::Size::new(10.0, 10.0);
+            let scene = ssw_render::scene::Scene::new(size);
+            let done = Done::Scene(formula.clone(), Some(scene));
+            provider.done.borrow_mut().push(done);
+            platform.apply_objects(&spare);
+            assert!(is_loaded());
+        };
+        // One turn of the window: whether it had the editor lay its objects out again.
+        let turn = || {
+            let invalidation = || {
+                let mut view = platform.cell.view.borrow_mut();
+                view.requests_mut().take_invalidation()
+            };
+            layout_now(platform);
+            let _ = invalidation();
+            platform.apply_objects(&spare);
+            !invalidation().is_clean()
+        };
+        let set_moving = |moving: bool| {
+            let mut scroll = platform.scroll.borrow_mut();
+            scroll.as_mut().expect("the scroll driver").more = moving;
+        };
+        let toggle_section = || {
+            let mut view = platform.cell.view.borrow_mut();
+            let tab = view.active_tab_mut().unwrap();
+            tab.folds.toggle(&mut tab.editor, "first\n\n".len());
+        };
+
+        // Too much, but on screen: it stays, and no turn tries again.
+        provider.budget.set(0);
+        load();
+        assert!(!turn());
+        assert!(is_loaded());
+
+        // Folded away it goes, although the editor did not scroll. Unfolded it is asked for again.
+        toggle_section();
+        assert!(turn());
+        assert!(!is_loaded());
+        toggle_section();
+        assert!(!turn());
+        load();
+
+        set_editor_scroll(platform, 5_000.0);
+        set_moving(true);
+        assert!(!turn(), "not while the editor moves");
+        assert!(is_loaded());
+        set_moving(false);
+        assert!(turn());
+        assert!(!is_loaded());
+        assert_eq!(provider.excess(), 0);
+
+        // What comes into view again is loaded again. Within the budget it stays when the
+        // editor scrolls, and nothing is laid out for it.
+        set_editor_scroll(platform, 0.0);
+        assert!(!turn());
+        provider.budget.set(OBJECT_BUDGET);
+        load();
+        set_editor_scroll(platform, 5_000.0);
+        assert!(!turn());
+        assert!(is_loaded());
     });
 }
 
@@ -3408,14 +3575,27 @@ fn a_link_names_a_file_next_to_the_document_wherever_it_is_saved() {
 #[test]
 fn changed_spell_languages_apply_to_the_open_window() {
     with_app("hello\n", |app, platform, _| {
+        let reported = || {
+            let spelling = platform.spelling.borrow();
+            let spelling = spelling.as_ref().expect("Windows checks a language");
+            spelling.check.misspellings("wrrrong").len()
+        };
+        // Only the checker that was told to ignore a word accepts it, whatever its language is:
+        // once the word is reported again, the window has another one and asks it anew.
+        {
+            let spelling = platform.spelling.borrow();
+            let spelling = spelling.as_ref().expect("Windows checks a language");
+            spelling.provider.ignore("wrrrong");
+            assert!(eventually(|| spelling.provider.check("wrrrong").is_empty()));
+        }
+        assert_eq!(reported(), 0);
+
         let controller = &platform.env.controller;
         let mut settings = controller.settings().clone();
         settings.editor.spell_languages = vec!["en-US".to_owned()];
         controller.install_settings(settings, false);
         app.pump();
-        let spelling = platform.spelling.borrow();
-        let spelling = spelling.as_ref().expect("Windows checks English");
-        assert_eq!(spelling.languages, ["en-US"]);
+        assert_eq!(reported(), 1);
     });
 }
 
@@ -3427,15 +3607,18 @@ fn spelling_is_still_checked_when_there_is_no_checker_for_the_new_languages() {
         let mut settings = controller.settings().clone();
         settings.editor.spell_languages = vec!["en-US".to_owned()];
         controller.install_settings(settings, false);
-        ssw_win::fault::arm(0);
-        platform.apply_spell_languages();
-        let refused = ssw_win::fault::tripped();
-        ssw_win::fault::disarm();
-        assert!(refused);
+        let refused = || {
+            ssw_win::fault::arm(0);
+            platform.apply_spell_languages();
+            let refused = ssw_win::fault::tripped();
+            ssw_win::fault::disarm();
+            refused
+        };
+        assert!(refused());
+        assert!(!refused(), "not tried again every turn");
 
         let spelling = platform.spelling.borrow();
-        let spelling = spelling.as_ref().expect("Windows checks English");
-        assert_eq!(spelling.languages, ["en-US"], "not tried again every turn");
+        let spelling = spelling.as_ref().expect("Windows checks a language");
         assert_eq!(spelling.provider.check("wrrrong").len(), 1);
     });
 }

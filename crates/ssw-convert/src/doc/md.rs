@@ -48,7 +48,7 @@ pub(crate) enum Block {
         marker: String,
         text: String,
     },
-    /// Another paragraph of the list item above that has this level.
+    /// Another block of the list item above that has this level, as finished Markdown.
     Continued {
         level: u8,
         text: String,
@@ -478,6 +478,34 @@ pub(crate) struct OpenItem {
     /// The list the item belongs to in the imported document.
     list: String,
     alternate: bool,
+    /// Its list has ended: see [`close_list`].
+    pub closed: bool,
+}
+
+/// Ends the list of `open`. The next item, whatever its level, starts a list of its own with the
+/// other marker, without which Markdown would join the two.
+pub(crate) fn close_list(open: &mut Vec<OpenItem>) {
+    open.truncate(1);
+    if let Some(item) = open.first_mut() {
+        item.level = 0;
+        item.closed = true;
+    }
+}
+
+/// Puts the ended list `inner` into the last item of `open`: the lists around that item go on, and
+/// a deeper item starts a list of its own beside `inner`.
+pub(crate) fn nest_list(open: &mut Vec<OpenItem>, inner: Vec<OpenItem>) {
+    if let Some(host) = open.last()
+        && !host.closed
+    {
+        let (level, column) = (host.level.saturating_add(1), host.nested);
+        open.extend(inner.into_iter().map(|item| OpenItem {
+            level,
+            indent: item.indent + column,
+            nested: item.nested + column,
+            ..item
+        }));
+    }
 }
 
 /// Column of the next item and whether it needs the alternate marker (`)` for `.`, `*` for `-`).
@@ -498,9 +526,10 @@ pub(crate) fn place_item(
     while open.last().is_some_and(|o| o.level > level) {
         open.pop();
     }
-    let (indent, alternate) = match open.pop_if(|o| o.level == level) {
+    let (indent, alternate) = match open.pop_if(|o| o.closed || o.level == level) {
         Some(last) => {
             let alternate = match (last.number, number) {
+                (Some(_), Some(_)) | (None, None) if last.closed => !last.alternate,
                 (Some(before), Some(n)) => last.alternate != (before.checked_add(1) != Some(n)),
                 (None, None) => {
                     let named = !last.list.is_empty() && !list.is_empty();
@@ -521,6 +550,7 @@ pub(crate) fn place_item(
         number,
         list: list.to_string(),
         alternate,
+        closed: false,
     });
     (indent, alternate)
 }
@@ -632,9 +662,15 @@ pub(crate) fn blocks_to_string(blocks: &[Block]) -> String {
             }
             Block::Continued { level, text } => {
                 let pad = " ".repeat(continue_item(&mut open, *level));
-                let text = escape_block_starts(text);
-                out.push_str(&pad);
-                out.push_str(&text.replace('\n', &format!("\n{pad}")));
+                for (n, line) in text.split('\n').enumerate() {
+                    if n > 0 {
+                        out.push('\n');
+                    }
+                    if !line.is_empty() {
+                        out.push_str(&pad);
+                        out.push_str(line);
+                    }
+                }
             }
             Block::Table { rows, align } => out.push_str(&render_table(rows, align)),
         }
@@ -1140,15 +1176,15 @@ mod tests {
             blocks_to_string(&[item(0, "-"), empty(1, "-")]),
             "- x\n\n    -"
         );
-        // further paragraphs of the nested and of the outer item
+        // further blocks of the nested and of the outer item keep their own indentation
         let more = |level: u8| Block::Continued {
             level,
-            text: "y\\\n# z".into(),
+            text: "```\n  y\n\n# z\n```".into(),
         };
         let blocks = [item(0, "1."), item(1, "-"), more(1), more(0), item(0, "2.")];
         assert_eq!(
             blocks_to_string(&blocks),
-            "1. x\n    - x\n\n        y\\\n        \\# z\n\n    y\\\n    \\# z\n2. x"
+            "1. x\n    - x\n\n        ```\n          y\n\n        # z\n        ```\n\n    ```\n      y\n\n    # z\n    ```\n2. x"
         );
         // a paragraph between two items ends the list
         let blocks = [item(0, "-"), Block::Para("p".into()), item(1, "-")];

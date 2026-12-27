@@ -199,6 +199,39 @@ impl Reveal {
             .iter()
             .any(|sel| sel.start <= range.end && range.start <= sel.end)
     }
+
+    /// The color of `range` drawn as one shape: the one of selected text when a part of `range` is
+    /// selected and the theme has such a color.
+    pub(crate) fn selection_color(&self, range: TextRange, tokens: &ThemeTokens) -> Option<Color> {
+        selection_text(tokens).filter(|_| self.selected.iter().any(|sel| sel.intersects(range)))
+    }
+
+    /// The styles that [`Display::color_selection`] gives to `range`, for source that is shown
+    /// unchanged in the style `base`.
+    pub(crate) fn selection_styles(
+        &self,
+        range: TextRange,
+        tokens: &ThemeTokens,
+        base: &TextStyle,
+    ) -> Vec<StyledRange> {
+        let Some(color) = selection_text(tokens) else {
+            return Vec::new();
+        };
+        self.selected
+            .iter()
+            .filter_map(|selected| selected.intersection(range))
+            .map(|part| StyledRange {
+                range: part.start - range.start..part.end - range.start,
+                style: base.clone().with_color(color),
+            })
+            .collect()
+    }
+}
+
+/// The color of the text on the selection fill. Only high contrast has one: every other theme
+/// selects with a tint that all text stays readable on.
+fn selection_text(tokens: &ThemeTokens) -> Option<Color> {
+    (tokens.selection_text != tokens.text).then_some(tokens.selection_text)
 }
 
 /// What to do with source bytes no inline node covers.
@@ -284,20 +317,19 @@ impl Display {
         engine.layout(&self.text, base, &self.styles, &self.objects, width)
     }
 
-    /// Gives the selected text the color that belongs to the selection fill. Only high contrast
-    /// has one: every other theme selects with a tint that all text stays readable on.
+    /// Gives the selected text the color that belongs to the selection fill ([`selection_text`]).
     pub(crate) fn color_selection(
         &mut self,
         reveal: &Reveal,
         tokens: &ThemeTokens,
         base: &TextStyle,
     ) {
-        if tokens.selection_text == tokens.text {
+        let Some(color) = selection_text(tokens) else {
             return;
-        }
+        };
         let colored = |range: Range<usize>, style: &TextStyle| StyledRange {
             range,
-            style: style.clone().with_color(tokens.selection_text),
+            style: style.clone().with_color(color),
         };
         for selected in &reveal.selected {
             let start = self.map.source_to_display(selected.start);

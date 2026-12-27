@@ -1205,30 +1205,27 @@ impl Controller {
             .all(|window| ids.contains(&window.id));
         let keeps_untitled = quitting
             && self.settings.borrow().general.on_startup == StartupBehavior::RestoreSession;
-        let mut asked: Vec<DocId> = Vec::new();
-        let confirmed = closing.iter().all(|(cell, key, entry)| {
-            let tabs = closing
-                .iter()
-                .filter(|(_, _, other)| Rc::ptr_eq(other, entry))
-                .count();
-            if entry.users() > tabs || asked.contains(&entry.id()) {
+        // One tab of every document that goes away.
+        let mut asked: Vec<&(Rc<WindowCell>, u64, Rc<DocEntry>)> = Vec::new();
+        let confirmed = closing.iter().all(|tab| {
+            let (cell, key, entry) = tab;
+            let same = |other: &Rc<DocEntry>| Rc::ptr_eq(other, entry);
+            let tabs = closing.iter().filter(|(_, _, other)| same(other));
+            if entry.users() > tabs.count() || asked.iter().any(|(_, _, other)| same(other)) {
                 return true;
             }
-            asked.push(entry.id());
+            asked.push(tab);
             self.confirm_close(cell, *key, entry, keeps_untitled)
         });
         if !confirmed {
             return false;
         }
-        let saved: Vec<_> = closing
-            .iter()
-            .filter(|(_, _, entry)| asked.contains(&entry.id()) && !entry.is_dirty())
-            .collect();
-        for (_, _, entry) in &saved {
+        asked.retain(|(_, _, entry)| !entry.is_dirty());
+        for (_, _, entry) in &asked {
             self.name_closing_file(entry);
         }
         // A file that got another name may have changed the links in a document saved above.
-        saved
+        asked
             .iter()
             .all(|(cell, key, entry)| self.confirm_close(cell, *key, entry, keeps_untitled))
     }

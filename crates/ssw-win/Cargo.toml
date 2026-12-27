@@ -15,7 +15,8 @@ workspace = true
 [features]
 # Tests only: lets `fault::arm` make the n-th checked system call fail (see src/fault.rs).
 fault-injection = []
-# Tests only: `testing::PrivateDesktop`, a desktop of its own to show and raise windows on.
+# Tests only: `testing::PrivateDesktop`, a desktop of its own to show and raise windows on, and
+# `locale::in_time_zone`.
 test-support = []
 
 [dependencies]

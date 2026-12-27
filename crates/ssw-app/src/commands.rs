@@ -276,13 +276,22 @@ impl CommandDispatcher {
             || entry.is_untitled()
             || (command == CommandId::FileSave && matches!(entry.source(), Source::Converted(_)));
         let result = match command {
-            CommandId::FileSaveBackToWord => self.write(&entry, Documents::save_back),
+            CommandId::FileSaveBackToWord => self.write(&entry, &|| self.docs.save_back(&entry)),
             _ if needs_target => match actions.choose_save_path(&entry) {
-                Some(path) => self.docs.save_as(&entry, &path).map(|_| ()),
+                Some(path) => {
+                    let save_as = || self.docs.save_as(&entry, &path);
+                    let open = self.docs.find(&path);
+                    if open.is_some_and(|open| Rc::ptr_eq(&open, &entry)) {
+                        // The user chose the document's own file.
+                        self.write(&entry, &save_as)
+                    } else {
+                        save_as().map(|_| ())
+                    }
+                }
                 // The user cancelled the dialog.
                 None => Ok(()),
             },
-            _ => self.write(&entry, Documents::save),
+            _ => self.write(&entry, &|| self.docs.save(&entry)),
         };
         Some(result)
     }
@@ -293,12 +302,12 @@ impl CommandDispatcher {
     fn write(
         &self,
         entry: &DocEntry,
-        save: fn(&Documents, &DocEntry) -> Result<Saved, DocError>,
+        save: &dyn Fn() -> Result<Saved, DocError>,
     ) -> Result<(), DocError> {
         match self.docs.check_before_write(entry) {
             Some(ExternalAction::ReloadFailed(error)) => Err(error),
             Some(_) => Ok(()),
-            None => save(&self.docs, entry).map(|_| ()),
+            None => save().map(|_| ()),
         }
     }
 }
@@ -499,6 +508,47 @@ mod tests {
             b"another version of theirs\n"
         );
         assert_eq!(actions.errors, 1);
+    }
+
+    #[test]
+    fn save_as_onto_the_own_file_never_replaces_a_change_the_user_does_not_know_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (docs, dispatcher) = rig(tmp.path());
+        // The document and the file that holds its text.
+        for (name, text_file) in [
+            ("a.md", "a.md"),
+            ("a.docx", "a.docx"),
+            ("a.textpack", "a.textpack"),
+            ("a.textbundle", r"a.textbundle\text.markdown"),
+        ] {
+            let entry = docs.new_untitled();
+            type_text(&entry, "base\n");
+            docs.save_as(&entry, &tmp.path().join(name)).unwrap();
+            type_text(&entry, "mine\n");
+            let path = entry.path().unwrap();
+            let file = tmp.path().join(text_file);
+            std::fs::write(&file, b"theirs, longer\n").unwrap();
+            let mut actions = Recording {
+                document: Some(Rc::clone(&entry)),
+                // The same file in another spelling.
+                save_path: Some(tmp.path().join(name.to_uppercase())),
+                seen: Vec::new(),
+                errors: 0,
+                accept: true,
+            };
+            let mut save_as = || ended(&dispatcher.dispatch(CommandId::FileSaveAs, &mut actions));
+
+            assert_eq!(save_as(), "handled", "{name}");
+            assert_eq!(entry.external(), ExternalState::Conflict, "{name}");
+            assert!(entry.is_dirty(), "{name}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"theirs, longer\n", "{name}");
+            // Saving again is the user's answer.
+            assert_eq!(save_as(), "handled", "{name}");
+            assert_eq!(entry.external(), ExternalState::InSync, "{name}");
+            assert!(!entry.is_dirty(), "{name}");
+            assert_ne!(std::fs::read(&file).unwrap(), b"theirs, longer\n", "{name}");
+            assert_eq!(entry.path(), Some(path), "{name}");
+        }
     }
 
     #[test]

@@ -104,8 +104,41 @@ fn date_time_in_zone(
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The time zone that stands for the one of the system in [`in_time_zone`].
+    static TEST_ZONE: std::cell::Cell<Option<DYNAMIC_TIME_ZONE_INFORMATION>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The time zone Windows knows as `key`. The key is enough: Windows looks up the rules of every
+/// year itself.
+#[cfg(any(test, feature = "test-support"))]
+fn zone(key: &str) -> DYNAMIC_TIME_ZONE_INFORMATION {
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    for (unit, letter) in zone.TimeZoneKeyName.iter_mut().zip(key.encode_utf16()) {
+        *unit = letter;
+    }
+    zone
+}
+
+/// Runs `work` with the time zone Windows knows as `key` in place of the one of the system for
+/// [`local_date`] and [`local_date_time`] on this thread, so that a test tells local time from
+/// UTC on a computer whose time zone is UTC.
+#[cfg(any(test, feature = "test-support"))]
+pub fn in_time_zone<T>(key: &str, work: impl FnOnce() -> T) -> T {
+    TEST_ZONE.set(Some(zone(key)));
+    let outcome = work();
+    TEST_ZONE.set(None);
+    outcome
+}
+
 /// The time at `filetime` on the clocks of `zone`; `None` outside the years 1601 to 9999.
 fn time_in_zone(filetime: u64, zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>) -> Option<SYSTEMTIME> {
+    #[cfg(any(test, feature = "test-support"))]
+    let test_zone = TEST_ZONE.get();
+    #[cfg(any(test, feature = "test-support"))]
+    let zone = zone.or(test_zone.as_ref());
     // The two 32-bit halves; truncation is the intent.
     let time = FILETIME {
         dwLowDateTime: filetime as u32,
@@ -310,20 +343,6 @@ impl Locale {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Time::EnumDynamicTimeZoneInformation;
-
-    /// The time zone Windows knows as `key`, with its rules of every year.
-    fn zone(key: &str) -> DYNAMIC_TIME_ZONE_INFORMATION {
-        (0..)
-            .map_while(|index| {
-                let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
-                // SAFETY: the struct is writable; an index past the last zone is an error code.
-                let result = unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) };
-                (result == 0).then_some(zone)
-            })
-            .find(|zone| from_wide(&zone.TimeZoneKeyName) == key)
-            .expect("a time zone of every Windows")
-    }
 
     /// The `FILETIME` ticks of a Unix time in seconds.
     fn ticks(unix_seconds: u64) -> u64 {
@@ -392,6 +411,19 @@ mod tests {
             assert_eq!(date_time_in_zone(seconds, Some(&utc)), None, "{seconds}");
         }
         assert_eq!(local_date_time(i64::MAX), None);
+    }
+
+    #[test]
+    fn local_dates_and_times_are_those_of_the_time_zone_a_test_runs_in() {
+        // 2020-07-01 23:59 UTC, five and a half hours ahead.
+        let shown = in_time_zone("India Standard Time", || {
+            (
+                local_date(ticks(1_593_647_940)),
+                local_date_time(1_593_647_940),
+            )
+        });
+        assert_eq!(shown, (Some((2020, 7, 2)), Some((2020, 7, 2, 5, 29))));
+        assert_eq!(TEST_ZONE.get(), None, "the time zone of the system is back");
     }
 
     #[test]

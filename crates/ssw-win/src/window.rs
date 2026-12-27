@@ -25,6 +25,7 @@ use ssw_ui::input::{
     Cursor, Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
     PointerType, TextInput, WheelEvent, vk,
 };
+use ssw_ui::services::{TimerId, Timers};
 use ssw_ui::theme::Theme;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -87,7 +88,7 @@ use crate::dpi::{
 };
 use crate::fault::check;
 use crate::gfx::{GfxDevices, WindowSurface};
-use crate::services::timers::TimerTable;
+use crate::services::timers::{TimerTable, WindowTimers};
 use crate::theme::{SystemTheme, Win32Settings, is_theme_change, read_system_theme};
 
 /// Posted by [`WakeHandle::wake`]; delivered to [`WindowHandler::on_wake`].
@@ -888,7 +889,8 @@ const GRAPHICS_RETRIES: u32 = 5;
 /// How long the window waits after the first failed rebuild; each failure doubles the wait.
 const GRAPHICS_RETRY_WAIT: Duration = Duration::from_millis(500);
 
-/// The devices of a failed rebuild: a later paint tries again from them.
+/// The devices of a failed rebuild: the first paint after `retry_at` tries again from them, and
+/// [`WindowState::graphics_timer`] asks for that paint.
 struct LostGraphics {
     devices: GfxDevices,
     /// The rebuilds that failed so far.
@@ -911,6 +913,8 @@ struct WindowState {
     graphics: Option<Graphics>,
     /// Set while `graphics` is `None` because a rebuild failed and may still be retried.
     lost: Option<LostGraphics>,
+    /// Fires once when the wait of `lost` is over.
+    graphics_timer: TimerId,
     pending_high_surrogate: Option<u16>,
     clicks: ClickTracker,
     started: Instant,
@@ -1126,7 +1130,7 @@ impl WindowState {
     }
 
     /// Rebuilds every device resource after a device loss; the next paint redraws. A rebuild
-    /// that fails is tried again by later paints ([`WindowState::retry_graphics`]).
+    /// that fails is tried again after a wait ([`WindowState::rebuild_graphics`]).
     fn recover_graphics(&mut self) {
         let Some(old) = self.graphics.take() else {
             return;
@@ -1143,8 +1147,9 @@ impl WindowState {
     }
 
     /// Makes the devices after `lost` and a surface on them. When that fails, the window keeps
-    /// `lost` for a later try, which waits twice as long after every failure; after
-    /// [`GRAPHICS_RETRIES`] failures it stays without graphics.
+    /// `lost` and paints itself again to retry ([`WindowState::retry_graphics`]), after a wait
+    /// that doubles with every failure; after [`GRAPHICS_RETRIES`] failures it stays without
+    /// graphics.
     fn rebuild_graphics(&mut self, lost: GfxDevices, failures: u32) {
         let (width, height) = (self.size_px.0.max(1) as u32, self.size_px.1.max(1) as u32);
         let built = lost.recreate().and_then(|devices| {
@@ -1163,11 +1168,16 @@ impl WindowState {
             }
             Err(_) => {
                 let failures = failures + 1;
-                self.lost = (failures < GRAPHICS_RETRIES).then(|| LostGraphics {
-                    devices: lost,
-                    failures,
-                    retry_at: Instant::now() + GRAPHICS_RETRY_WAIT * 2u32.pow(failures - 1),
-                });
+                if failures < GRAPHICS_RETRIES {
+                    let wait = GRAPHICS_RETRY_WAIT * 2u32.pow(failures - 1);
+                    self.lost = Some(LostGraphics {
+                        devices: lost,
+                        failures,
+                        retry_at: Instant::now() + wait,
+                    });
+                    let mut timers = WindowTimers::new(self.hwnd, Rc::clone(&self.timers));
+                    timers.set(self.graphics_timer, wait, false);
+                }
             }
         }
     }
@@ -1176,6 +1186,17 @@ impl WindowState {
     fn retry_graphics(&mut self) {
         if let Some(lost) = self.lost.take_if(|lost| Instant::now() >= lost.retry_at) {
             self.rebuild_graphics(lost.devices, lost.failures);
+        }
+    }
+
+    /// The tick of `graphics_timer`: asks for the paint that tries again. Graphics that came back
+    /// during the wait need none.
+    fn graphics_wait_over(&mut self) {
+        if let Some(lost) = &mut self.lost {
+            // The clock of the timers is coarser than `Instant`, so a tick can come just before
+            // `retry_at`, and no other one follows it.
+            lost.retry_at = Instant::now();
+            self.invalidate();
         }
     }
 
@@ -1526,7 +1547,11 @@ impl WindowState {
                             );
                         }
                     }
-                    self.dispatch(Event::Timer(fired.id));
+                    if fired.id == self.graphics_timer {
+                        self.graphics_wait_over();
+                    } else {
+                        self.dispatch(Event::Timer(fired.id));
+                    }
                 }
                 (Some(LRESULT(0)), After::None)
             }
@@ -1763,6 +1788,7 @@ impl WindowHost {
             assets: None,
             graphics: None,
             lost: None,
+            graphics_timer: TimerId::allocate(),
             pending_high_surrogate: None,
             clicks: ClickTracker::new(
                 // SAFETY: pure query.
@@ -4225,6 +4251,57 @@ mod tests {
         host.state.borrow_mut().paint();
         assert_eq!(host.graphics_generation(), Some(1));
         assert_eq!(log.borrow().paints, paints + 1);
+
+        // The timer of the wait still ticks once, which is nothing for the handler.
+        let events = log.borrow().events.len();
+        let timers = Rc::clone(&host.state.borrow().timers);
+        let id = host.state.borrow().graphics_timer;
+        let timer = timers.borrow_mut().register(id, false);
+        assert_eq!(send(&host, WM_TIMER, timer, 0), 0);
+        assert!(timers.borrow().is_empty(), "no other tick follows");
+        assert_eq!(log.borrow().events.len(), events);
+        assert_eq!(host.graphics_generation(), Some(1));
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_window_without_graphics_paints_itself_when_each_wait_is_over() {
+        // Only a window that is shown is painted, and tests show windows on a desktop of their
+        // own.
+        let desktop = crate::testing::PrivateDesktop::create().unwrap();
+        desktop.run(|| {
+            let _com = crate::com::ComGuard::apartment_threaded().unwrap();
+            let (host, log) = host(true, false);
+            attach(&host);
+            host.show_mode(ShowMode::NoActivate);
+            pump();
+            let pump_until = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done() && Instant::now() < deadline {
+                    pump();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(done(), "the window did not paint itself");
+            };
+
+            // Nobody asks for a paint: the first two rebuilds fail, the third gets through.
+            let lost_at = Instant::now();
+            crate::fault::arm_from(0);
+            host.state.borrow_mut().recover_graphics();
+            pump_until(&|| failed_rebuilds(&host) == Some(2));
+            crate::fault::disarm();
+            let paints = log.borrow().paints;
+            pump_until(&|| host.graphics_generation() == Some(2));
+            assert_eq!(log.borrow().paints, paints + 1);
+            // One wait and one twice as long, less what a coarse timer clock may take off.
+            assert!(lost_at.elapsed() > GRAPHICS_RETRY_WAIT * 5 / 2);
+
+            // The window rests again, and its handler heard of no timer.
+            let state = host.state.borrow();
+            assert!(state.lost.is_none() && state.timers.borrow().is_empty());
+            let tick = Event::Timer(state.graphics_timer);
+            assert!(!log.borrow().events.contains(&tick));
+        });
     }
 
     #[test]

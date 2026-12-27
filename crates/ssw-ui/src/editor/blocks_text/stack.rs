@@ -153,8 +153,10 @@ pub(super) fn build(
         };
         let text = buffer.slice(range);
         let layout = (spec.show_prefix && !text.trim().is_empty()).then(|| {
+            let tokens = &cx.theme.tokens;
+            let styles = cx.reveal.selection_styles(range, tokens, &prefix_style);
             cx.text
-                .layout(&text, &prefix_style, &[], &[], f32::INFINITY)
+                .layout(&text, &prefix_style, &styles, &[], f32::INFINITY)
         });
         if let Some(layout) = &layout {
             prefix_width = prefix_width.max(advance(layout.as_ref()));

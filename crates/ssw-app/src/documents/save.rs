@@ -8,18 +8,25 @@ use std::time::Duration;
 use ssw_convert::assets::{AssetProvider, image_mime_for_path, is_external_url};
 use ssw_convert::docx::{ExportOptions, MathImage, Resources};
 use ssw_convert::import::Asset;
-use ssw_convert::textbundle;
-use ssw_core::links::{percent_decode, readable_file};
+use ssw_convert::markdown_export::{rewrite_destinations, unique_name};
+use ssw_convert::textbundle::{self, TextBundleError};
+use ssw_core::links::{RelPath, eq_ordinal_ignore_case, percent_decode, readable_file};
 use ssw_io::encoding::{self, TextFormat};
+use ssw_io::fileops::{NameError, validate_name};
 use ssw_io::fs::{FileSystem, FsError};
 use ssw_io::history::SnapshotReason;
 use ssw_io::save::{SaveError, SaveStamp, Sleeper, WriteAccess, save_atomic, with_retry};
+use ssw_io::watch::path_key;
 
 use crate::session::remember_language;
 
 use super::{
     ConvertedFormat, DocEntry, DocError, Documents, ExternalState, Source, canonical_path,
+    replace_text,
 };
+
+/// The folder of a TextBundle or TextPack that has its files.
+const ASSETS_DIR: &str = "assets";
 
 /// What a successful save wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,12 +93,133 @@ fn conversion_failed(error: impl ToString) -> DocError {
     DocError::Convert(error.to_string())
 }
 
-/// A `.textpack` with `text` and `assets`. What other applications keep in `old`, the archive
-/// the text comes from, stays in it; without one, or when it is no pack, the pack is a new one.
-fn pack_bytes(old: Option<Vec<u8>>, text: &str, assets: &[Asset]) -> Result<Vec<u8>, DocError> {
-    old.and_then(|old| textbundle::update_pack(&old, text, assets).ok())
-        .map_or_else(|| textbundle::write_pack(text, assets), Ok)
-        .map_err(conversion_failed)
+/// Where a picture that an importer or a bundle extracted goes.
+struct Place {
+    /// Its path below the folder of the text, with `/` between the parts.
+    path: String,
+    /// The picture is there already, from an earlier save.
+    written: bool,
+}
+
+/// `name`, or a name like it when Windows cannot store a file of that name. One that is too long
+/// stays too long: writing the file reports it.
+fn valid_name(name: &str) -> String {
+    let mut name = name.to_owned();
+    while let Err(NameError::InvalidChar(invalid)) = validate_name(&name) {
+        name = name.replace(invalid, "_");
+    }
+    // What is left then: a dot or space at the end, no name at all, or the name of a device.
+    let name = name.trim_end_matches(['.', ' ']);
+    if validate_name(name).is_ok() {
+        name.to_owned()
+    } else {
+        format!("_{name}")
+    }
+}
+
+/// A place for each of `assets`, below the folder that `folder` returns for its top folder. Every
+/// place has names that Windows can store, and no two assets share one: a bundle made on another
+/// system can hold `a?.png` and `a*.png`, or `a.png` and `A.png`.
+fn places(assets: &[Asset], folder: &dyn Fn(&str) -> String) -> Vec<Place> {
+    let mut taken: Vec<String> = Vec::new();
+    let mut places = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let own = asset.relative_path.as_str();
+        let (top, rest) = own.split_once('/').unwrap_or((ASSETS_DIR, own));
+        let names: Vec<String> = rest.split('/').map(valid_name).collect();
+        let path = unique_name(&format!("{}/{}", folder(top), names.join("/")), &taken);
+        taken.push(path.to_lowercase());
+        places.push(Place {
+            path,
+            written: false,
+        });
+    }
+    places
+}
+
+/// The places of `assets` beside a text file in `dir`: the paths the text names them by or, when
+/// another file is at one of those, the same paths with `-2`, `-3`… behind the name of the top
+/// folder. That file can belong to another document: every bundle and every RTF import calls its
+/// folder "assets". A file with the same content is the picture itself, from an earlier save.
+///
+/// # Errors
+/// [`DocError::Save`] when it is not known whether a file is there.
+fn places_beside(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    assets: &[Asset],
+) -> Result<Vec<Place>, DocError> {
+    let mut number = 1;
+    'folder: loop {
+        let mut places = places(assets, &|top| match number {
+            1 => valid_name(top),
+            _ => format!("{}-{number}", valid_name(top)),
+        });
+        for (asset, place) in assets.iter().zip(&mut places) {
+            let file = dir.join(&place.path);
+            place.written = match fs.metadata(&file) {
+                Err(FsError::NotFound(_)) => false,
+                Err(error) => return Err(SaveError::from(error).into()),
+                Ok(meta) => {
+                    let same = meta.size == asset.bytes.len() as u64
+                        && fs.read(&file).is_ok_and(|there| there == asset.bytes);
+                    if !same {
+                        number += 1;
+                        continue 'folder;
+                    }
+                    true
+                }
+            };
+        }
+        return Ok(places);
+    }
+}
+
+/// `text` with its links and pictures pointing at the `places` of `assets`; `None` when every
+/// asset is where the text says.
+fn text_with_places(text: &str, assets: &[Asset], places: &[Place]) -> Option<String> {
+    let moves: Vec<(&str, &str)> = assets
+        .iter()
+        .zip(places)
+        .map(|(asset, place)| (asset.relative_path.as_str(), place.path.as_str()))
+        .collect();
+    if moves.iter().all(|(own, place)| own == place) {
+        return None;
+    }
+    let place_of = |path: &str| {
+        // `RelPath` knows only names that Windows can store.
+        let path = RelPath::parse(path).map_or_else(
+            |_| path.trim_start_matches("./").to_owned(),
+            |path| path.as_str().to_owned(),
+        );
+        let any_case = |(own, _): &&(&str, &str)| eq_ordinal_ignore_case(own, &path);
+        moves
+            .iter()
+            .find(|(own, _)| *own == path)
+            .or_else(|| moves.iter().find(any_case))
+            .filter(|(own, place)| own != place)
+            .map(|(_, place)| (*place).to_owned())
+    };
+    Some(rewrite_destinations(text, &mut |dest| {
+        // Importers name the folder of the pictures after the file and write a `#` or `%` in its
+        // name as it is.
+        if let Some(place) = place_of(dest) {
+            return Some((place, ""));
+        }
+        let (path, fragment) = dest.split_at(dest.find('#').unwrap_or(dest.len()));
+        Some((place_of(&percent_decode(path))?, fragment))
+    }))
+}
+
+/// Moves `assets` into the folder where a bundle has its files. Returns `text` with its links
+/// following them; `None` when they are there already.
+fn move_into_bundle(text: &str, assets: &mut [Asset]) -> Option<String> {
+    let places = places(assets, &|_| ASSETS_DIR.to_owned());
+    let renamed = text_with_places(text, assets, &places);
+    for (asset, place) in assets.iter_mut().zip(places) {
+        asset.relative_path = place.path;
+    }
+    renamed
 }
 
 /// The bytes of `markdown` in the word-processor format `format`.
@@ -183,19 +311,59 @@ impl Documents {
                 text.as_bytes(),
             )?,
             Source::TextPack => {
-                let fs = self.env.fs.as_ref();
-                let old = match with_retry(sleeper, || fs.read(&path)) {
-                    Ok(old) => Some(old),
-                    Err(FsError::NotFound(_)) => None,
-                    Err(error) => return Err(SaveError::from(error).into()),
-                };
-                let bytes = pack_bytes(old, &text, &entry.state.borrow().assets)?;
-                save_atomic(fs, sleeper, &path, &bytes)?
+                let bytes = self.pack_bytes(
+                    sleeper,
+                    Some(&path),
+                    &path,
+                    &text,
+                    &entry.state.borrow().assets,
+                )?;
+                save_atomic(self.env.fs.as_ref(), sleeper, &path, &bytes)?
             }
             Source::Converted(_) => return Err(DocError::NeedsSaveAs),
         };
         self.finish_save(entry, &path, version, stamp);
         Ok(Saved { path, stamp })
+    }
+
+    /// The archive for the `.textpack` `target` with `text` and `assets`. What other applications
+    /// keep in `old`, the pack the text comes from, stays in it. Without one, or when it is gone,
+    /// the archive is a new one; so it is when `old` is another file that is out of reach, or when
+    /// it is `target` itself and no pack any more: the user has chosen to overwrite it
+    /// ([`Documents::check_before_write`]).
+    ///
+    /// # Errors
+    /// [`DocError::Save`] when `old` cannot be read and [`DocError::Convert`] when it cannot be
+    /// updated: a new archive would lack the files of other applications without a word.
+    fn pack_bytes(
+        &self,
+        sleeper: &dyn Sleeper,
+        old: Option<&Path>,
+        target: &Path,
+        text: &str,
+        assets: &[Asset],
+    ) -> Result<Vec<u8>, DocError> {
+        let fs = self.env.fs.as_ref();
+        let new_pack = || textbundle::write_pack(text, assets);
+        let own = old.is_some_and(|old| path_key(old) == path_key(target));
+        let pack = match old.map(|old| with_retry(sleeper, || fs.read(old))) {
+            Some(Ok(pack)) => pack,
+            Some(Err(FsError::NotFound(_))) | None => return new_pack().map_err(conversion_failed),
+            // On a share that is away: the text must be savable elsewhere.
+            Some(Err(_)) if !own && old.is_some_and(|old| fs.metadata(old).is_err()) => {
+                return new_pack().map_err(conversion_failed);
+            }
+            Some(Err(error)) => return Err(SaveError::from(error).into()),
+        };
+        textbundle::update_pack(&pack, text, assets)
+            .or_else(|error| {
+                if own && textbundle::read_pack(&pack).is_err() {
+                    new_pack()
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(conversion_failed)
     }
 
     /// Updates the state after the content at `path` was written.
@@ -256,24 +424,22 @@ impl Documents {
         Ok(Saved { path, stamp })
     }
 
-    /// Writes the files an importer or bundle extracted next to `dir`.
-    fn write_assets(&self, dir: &Path, assets: &[Asset]) -> Result<(), DocError> {
-        for asset in assets {
-            let unsafe_part =
-                |part: &str| part.is_empty() || part == ".." || part.contains([':', '\\']);
-            if asset.relative_path.split('/').any(unsafe_part) {
+    /// Writes `assets` to their `places` below `dir`, except those that are there already.
+    fn write_pictures(
+        &self,
+        dir: &Path,
+        assets: &[Asset],
+        places: &[Place],
+    ) -> Result<(), DocError> {
+        let fs = self.env.fs.as_ref();
+        for (asset, place) in assets.iter().zip(places) {
+            if place.written {
                 continue;
             }
-            let relative: PathBuf = asset.relative_path.split('/').collect();
-            let target = dir.join(relative);
+            let target = dir.join(&place.path);
             // The path has at least one part, so the target always has a parent.
-            self.env.fs.create_dir_all(target.parent().unwrap_or(dir))?;
-            save_atomic(
-                self.env.fs.as_ref(),
-                self.env.sleeper.as_ref(),
-                &target,
-                &asset.bytes,
-            )?;
+            fs.create_dir_all(target.parent().unwrap_or(dir))?;
+            save_atomic(fs, self.env.sleeper.as_ref(), &target, &asset.bytes)?;
         }
         Ok(())
     }
@@ -284,9 +450,15 @@ impl Documents {
     /// its backups are removed) and the language the user chose for it is remembered for that
     /// file; the file it came from keeps its own choice, as it keeps its own history.
     ///
+    /// The pictures of an import or a bundle go beside a text file, and into the `assets` folder of
+    /// a bundle. Beside a text file they get a folder of their own when another file has the place
+    /// of one. The open document names them where they are, like the saved text. When a picture
+    /// cannot be written, neither the document nor a text file at `target` changes.
+    ///
     /// # Errors
     /// [`DocError::AlreadyOpen`] when another tab shows `target`, [`DocError::Unsupported`] for
-    /// `.doc`, [`DocError::Store`] when the language choice cannot be stored (the file is saved
+    /// `.doc`, [`DocError::Convert`] when the conversion fails or the pictures of a bundle cannot
+    /// be read, [`DocError::Store`] when the language choice cannot be stored (the file is saved
     /// and the document bound anyway), plus the errors of [`Documents::save`].
     pub fn save_as(&self, entry: &DocEntry, target: &Path) -> Result<Saved, DocError> {
         let target = canonical_path(target);
@@ -299,7 +471,7 @@ impl Documents {
             .extension()
             .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let (text, version) = {
+        let (text, mut version) = {
             let document = entry.document.borrow();
             (document.text(), document.version())
         };
@@ -313,18 +485,23 @@ impl Documents {
                 state.assets.clone(),
             )
         };
-        if let (Source::TextBundle { .. }, Some(bundle)) = (&old_source, &old_path) {
-            // The pictures of an open bundle stay on disk. A bundle that is gone must not keep
-            // its text from being saved.
-            assets = textbundle::read_dir(bundle)
-                .map(|read| read.assets)
-                .unwrap_or_default();
-        }
         let fs = self.env.fs.as_ref();
         let sleeper = self.env.sleeper.as_ref();
+        if let (Source::TextBundle { .. }, Some(bundle)) = (&old_source, &old_path) {
+            // The pictures of an open bundle stay on disk. A bundle that is gone or out of reach
+            // must not keep its text from being saved; one that is there but cannot be read would
+            // lose them without a word.
+            assets = match textbundle::read_dir(bundle) {
+                Ok(read) => read.assets,
+                Err(TextBundleError::MissingText) => Vec::new(),
+                Err(_) if !fs.metadata(bundle).is_ok_and(|meta| meta.is_dir()) => Vec::new(),
+                Err(error) => return Err(conversion_failed(error)),
+            };
+        }
         let base_dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut new_format = TextFormat::default();
         let mut keep_assets = Vec::new();
+        let mut renamed = None;
         let mut picture_dir = None;
         let converted = ConvertedFormat::from_extension(&extension);
         let (stamp, new_source) = match (converted, extension.as_str()) {
@@ -349,17 +526,19 @@ impl Documents {
                 )
             }
             (None, "textpack") => {
-                // A pack that cannot be read any more must not keep its text from being saved.
+                renamed = move_into_bundle(&text, &mut assets);
+                let text = renamed.as_deref().unwrap_or(&text);
                 let old = old_path
                     .as_deref()
-                    .filter(|_| matches!(old_source, Source::TextPack))
-                    .and_then(|old| fs.read(old).ok());
-                let bytes = pack_bytes(old, &text, &assets)?;
+                    .filter(|_| matches!(old_source, Source::TextPack));
+                let bytes = self.pack_bytes(sleeper, old, &target, text, &assets)?;
                 keep_assets = assets.clone();
                 (save_atomic(fs, sleeper, &target, &bytes)?, Source::TextPack)
             }
             (None, "textbundle") => {
-                textbundle::write_dir(&target, &text, &assets).map_err(conversion_failed)?;
+                renamed = move_into_bundle(&text, &mut assets);
+                let text = renamed.as_deref().unwrap_or(&text);
+                textbundle::write_dir(&target, text, &assets).map_err(conversion_failed)?;
                 let text_file = "text.markdown".to_owned();
                 let meta = fs.metadata(&target.join(&text_file))?;
                 (
@@ -371,18 +550,20 @@ impl Documents {
                 if matches!(old_source, Source::Text) {
                     new_format = old_format;
                 }
-                let bytes = encoding::encode(&text, &new_format)?;
-                let stamp = save_atomic(fs, sleeper, &target, &bytes)?;
-                if !matches!(old_source, Source::Converted(_)) {
-                    // Every bundle calls its folder of pictures "assets": one that is there
-                    // already can belong to another document.
-                    assets
-                        .retain(|asset| fs.metadata(&base_dir.join(&asset.relative_path)).is_err());
-                }
-                self.write_assets(&base_dir, &assets)?;
-                (stamp, Source::Text)
+                let places = places_beside(fs, &base_dir, &assets)?;
+                renamed = text_with_places(&text, &assets, &places);
+                let bytes = encoding::encode(renamed.as_deref().unwrap_or(&text), &new_format)?;
+                // The pictures go first: without them the file at `target` stays as it was. A new
+                // try finds those that are written.
+                self.write_pictures(&base_dir, &assets, &places)?;
+                (save_atomic(fs, sleeper, &target, &bytes)?, Source::Text)
             }
         };
+        if let Some(renamed) = renamed {
+            let mut document = entry.document.borrow_mut();
+            replace_text(&mut document, &renamed);
+            version = document.version();
+        }
         let untitled_id = entry.untitled_id();
         {
             let mut state = entry.state.borrow_mut();
@@ -401,7 +582,11 @@ impl Documents {
             self.drop_untitled_backups(entry, &id);
         }
         self.finish_save(entry, &target, version, stamp);
-        remember_language(&self.env.store.borrow(), &target, entry.language_choice())?;
+        // The database has no key for a name with half of a surrogate pair: no choice can be stored
+        // for such a file.
+        if target.to_str().is_some() {
+            remember_language(&self.env.store.borrow(), &target, entry.language_choice())?;
+        }
         Ok(Saved {
             path: target,
             stamp,

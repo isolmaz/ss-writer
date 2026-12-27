@@ -43,7 +43,7 @@ use ssw_ui::text::MonoTextEngine;
 use ssw_ui::widgets::SharedClipboard;
 use ssw_win::dragdrop::Effect;
 use ssw_win::gfx::Driver;
-use ssw_win::locale::{Locale, local_date};
+use ssw_win::locale::{Locale, in_time_zone, local_date};
 use ssw_win::menus::{CheckState, MenuEntry, MenuItem};
 use ssw_win::window::current_os_version;
 
@@ -566,24 +566,31 @@ fn local_date_text(seconds: u64) -> String {
 #[test]
 fn the_info_tab_shows_the_dates_of_the_local_time_zone() {
     with_rig(&[("notes.md", b"words\n")], |rig| {
-        // The first and the last minute of 1 July 2020 in UTC: in any other time zone one of
-        // them is on another day.
-        let (first, last) = (1_593_561_660, 1_593_647_940);
+        // 1 July 2020 23:59 and 31 December 2020 18:30 in UTC. In India, five and a half hours
+        // ahead, the next day has begun.
+        let (created, modified) = (1_593_647_940, 1_609_439_400);
         let file = std::fs::File::options()
             .write(true)
             .open(rig.work.join("notes.md"))
             .unwrap();
         file.set_times(
             std::fs::FileTimes::new()
-                .set_created(UNIX_EPOCH + Duration::from_secs(first))
-                .set_modified(UNIX_EPOCH + Duration::from_secs(last)),
+                .set_created(UNIX_EPOCH + Duration::from_secs(created))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(modified)),
         )
         .unwrap();
         drop(file);
-        rig.show_inspector();
-        rig.open_info_tab();
-        assert_eq!(rig.info("Created"), local_date_text(first));
-        assert_eq!(rig.info("Modified"), local_date_text(last));
+        let shown = in_time_zone("India Standard Time", || {
+            rig.show_inspector();
+            rig.open_info_tab();
+            [rig.info("Created"), rig.info("Modified")]
+        });
+        let expected = [(2020, 7, 2), (2021, 1, 1)].map(|(year, month, day)| {
+            Locale::user_default()
+                .format_date_short(year, month, day)
+                .unwrap()
+        });
+        assert_eq!(shown, expected);
     });
 }
 

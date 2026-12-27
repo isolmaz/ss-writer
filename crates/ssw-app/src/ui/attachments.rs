@@ -38,6 +38,8 @@ const INTERVAL: Duration = Duration::from_secs(2);
 
 /// A drive or share that takes this long to answer for one file is left alone for [`REST`].
 const SLOW: Duration = Duration::from_secs(1);
+/// The pause before the next look at a slow drive, and before the shell is asked again for an
+/// icon it could not give.
 const REST: Duration = Duration::from_secs(60);
 
 /// How many paths without a file are remembered: writing a link names a new one with every key.
@@ -68,7 +70,7 @@ struct Slot {
 type IconKey = (String, u32);
 
 /// The icon of a file type: its pixels until the window takes them, its id from then on.
-/// Neither for a type whose icon could not be loaded.
+/// Neither when the window could not take them.
 #[derive(Debug, Default)]
 struct Icon {
     pixels: Option<DecodedImage>,
@@ -94,11 +96,8 @@ impl State {
     /// Takes in what was read at `path`. Returns whether the window has to be told: not when it
     /// did not look at the last change yet.
     fn store(&mut self, path: PathBuf, file: Option<File>, icon: Option<(IconKey, Icon)>) -> bool {
-        let mut changed = false;
-        if let Some((key, icon)) = icon {
-            changed = icon.pixels.is_some();
-            self.icons.insert(key, icon);
-        }
+        let mut changed = icon.is_some();
+        self.icons.extend(icon);
         let slot = self.files.entry(path).or_default();
         slot.read = true;
         changed |= slot.file != file;
@@ -187,6 +186,7 @@ impl Attachments {
             }),
             slow: SLOW,
             resting: HashMap::new(),
+            failed: HashMap::new(),
         };
         let thread = std::thread::Builder::new()
             .name("ssw-attachments".to_owned())
@@ -368,6 +368,8 @@ struct Reader {
     slow: Duration,
     /// The drives and shares that are left alone, and until when.
     resting: HashMap<OsString, Instant>,
+    /// The icons that could not be loaded, and until when the shell is not asked again.
+    failed: HashMap<IconKey, Instant>,
 }
 
 impl Reader {
@@ -402,10 +404,16 @@ impl Reader {
             });
             let icon = file.and_then(|_| {
                 let key = (extension(&path), side);
-                if locked(&shared.state).icons.contains_key(&key) {
+                if locked(&shared.state).icons.contains_key(&key)
+                    || self.failed.get(&key).is_some_and(|until| begun < *until)
+                {
                     return None;
                 }
                 let pixels = (self.icon)(&key.0, side);
+                if pixels.is_none() {
+                    self.failed.insert(key, Instant::now() + REST);
+                    return None;
+                }
                 Some((key, Icon { pixels, id: None }))
             });
             let mut state = locked(&shared.state);
@@ -425,6 +433,7 @@ mod tests {
     use super::*;
     use ssw_io::fs::RealFs;
     use ssw_io::logging::LogOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A 1 × 1 picture whose only pixel tells the type and the size apart.
     fn icon(extension: &str, side: u32) -> Option<DecodedImage> {
@@ -455,6 +464,7 @@ mod tests {
                 icon: Box::new(icon),
                 slow: Duration::from_secs(3600),
                 resting: HashMap::new(),
+                failed: HashMap::new(),
             };
             Self {
                 dir,
@@ -639,6 +649,36 @@ mod tests {
         assert!(rig.turn(64));
         assert_eq!(rig.icons, [[4, 32, 0, 255], [4, 64, 0, 255]]);
         assert_eq!(icon_of(&rig, "a.pdf"), Some(ImageId(1)));
+    }
+
+    #[test]
+    fn an_icon_the_shell_could_not_give_is_asked_for_again_after_a_while() {
+        let mut rig = Rig::new();
+        for name in ["a.pdf", "b.pdf"] {
+            rig.write(name, 1);
+            rig.size_of(name);
+        }
+        let shell_answers = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&shell_answers);
+        let (tell, asked) = std::sync::mpsc::channel();
+        rig.reader.icon = Box::new(move |extension, side| {
+            tell.send(()).unwrap();
+            icon(extension, side).filter(|_| answers.load(Ordering::Relaxed))
+        });
+        let icon_of = |rig: &Rig| rig.chips.attachment("b.pdf").unwrap().icon;
+        assert_eq!(rig.round(true), (1, true), "the files are there");
+        assert_eq!(rig.round(true), (0, false));
+        assert_eq!(icon_of(&rig), None);
+        assert_eq!(asked.try_iter().count(), 1, "not for every file and look");
+
+        shell_answers.store(true, Ordering::Relaxed);
+        for until in rig.reader.failed.values_mut() {
+            *until = Instant::now();
+        }
+        assert_eq!(rig.round(true), (1, true));
+        assert_eq!(icon_of(&rig), Some(ImageId(0)));
+        assert_eq!(rig.round(true), (0, false));
+        assert_eq!(asked.try_iter().count(), 1);
     }
 
     #[test]

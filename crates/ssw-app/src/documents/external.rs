@@ -300,14 +300,16 @@ impl Documents {
 
     /// Looks for a change by another program right before `entry` is written: its event may not
     /// have arrived yet, and none ever does from a folder that cannot be watched. `None` when the
-    /// write can go on: nothing changed, the user knows of the change already, or the file cannot
-    /// be inspected and the write itself reports why.
+    /// write can go on: nothing changed, the user knows of the conflict already, a deleted file is
+    /// back as it was, or the file is not there or cannot be inspected and the write itself reports
+    /// why.
     pub fn check_before_write(&self, entry: &DocEntry) -> Option<ExternalAction> {
         self.env.fs.metadata(&entry.on_disk()?.0).ok()?;
-        if entry.external() != ExternalState::InSync {
+        if entry.external() == ExternalState::Conflict {
             return None;
         }
         self.look_at_file(entry)
+            .filter(|action| !matches!(action, ExternalAction::Restored))
     }
 
     /// Compares the file of `entry` with what this document knows of it. The stamps the tracker

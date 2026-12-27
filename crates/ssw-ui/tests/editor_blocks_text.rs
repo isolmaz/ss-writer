@@ -4,6 +4,7 @@
 
 mod editor_common;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use ssw_core::document::Document;
@@ -24,8 +25,10 @@ use ssw_ui::editor::object::NoObjects;
 use ssw_ui::editor::{Composition, EditorConfig, EditorEvent, EditorStrings};
 use ssw_ui::geometry::{Color, CornerRadii, Point, Rect, Size};
 use ssw_ui::input::{Cursor, ImeEvent, Modifiers, PointerEventKind, vk};
-use ssw_ui::text::MonoTextEngine;
-use ssw_ui::theme::{CalloutKind as ThemeKind, DEFAULT_ACCENT, Theme};
+use ssw_ui::text::{
+    InlineObject, MonoTextEngine, StyledRange, TextLayout, TextLayoutEngine, TextStyle,
+};
+use ssw_ui::theme::{CalloutKind as ThemeKind, DEFAULT_ACCENT, SystemColors, Theme};
 
 use editor_common::{Harness, TOP, close};
 
@@ -102,6 +105,30 @@ impl Fixture {
             plain_tokens: &[],
         };
         self.registry.measure(&cx, self.block(index))
+    }
+
+    /// Measures the first top-level block through `engine` with what `reveal` reveals and selects.
+    fn measure_first(
+        &self,
+        engine: &dyn TextLayoutEngine,
+        reveal: &Reveal,
+    ) -> Box<dyn BlockLayout> {
+        let cx = BlockCx {
+            text: engine,
+            theme: &self.theme,
+            config: &self.config,
+            buffer: self.doc.buffer(),
+            ast: self.doc.ast(),
+            reveal,
+            objects: &NoObjects,
+            composition: None,
+            width: WIDTH,
+            folded: false,
+            strings: &self.strings,
+            registry: &self.registry,
+            plain_tokens: &[],
+        };
+        self.registry.measure(&cx, self.block(0))
     }
 
     fn paint(&self, layout: &dyn BlockLayout) -> RecordingCanvas {
@@ -484,6 +511,136 @@ fn a_caret_in_the_marker_source_maps_through_the_dimmed_text() {
             .iter()
             .any(|r| close(r.x, 0.0) && close(r.width, 3.0 * ADVANCE))
     );
+}
+
+/// A [`MonoTextEngine`] that remembers the text and the style ranges of every layout it makes
+/// (a recorded canvas does not show the ranges).
+#[derive(Default)]
+struct Spy {
+    inner: MonoTextEngine,
+    layouts: RefCell<Vec<(String, Vec<StyledRange>)>>,
+}
+
+impl TextLayoutEngine for Spy {
+    fn layout(
+        &self,
+        text: &str,
+        base: &TextStyle,
+        ranges: &[StyledRange],
+        objects: &[InlineObject],
+        max_width: f32,
+    ) -> Box<dyn TextLayout> {
+        self.layouts
+            .borrow_mut()
+            .push((text.to_owned(), ranges.to_vec()));
+        self.inner.layout(text, base, ranges, objects, max_width)
+    }
+}
+
+/// The Windows "Contrast Black" palette.
+fn contrast_black() -> Theme {
+    let hex = |text: &str| Color::from_hex(text).expect("a color");
+    Theme::high_contrast(SystemColors {
+        window: hex("#000000"),
+        window_text: hex("#FFFFFF"),
+        gray_text: hex("#3FF23F"),
+        highlight: hex("#1AEBFF"),
+        highlight_text: hex("#000000"),
+        button_face: hex("#202020"),
+        button_text: hex("#FFFFFF"),
+        hotlight: hex("#FFFF00"),
+    })
+}
+
+/// The parts of the marker source `marker` that have a color of their own in the first block of
+/// `source`, while `selected` is selected.
+fn recolored(
+    theme: Theme,
+    source: &str,
+    marker: &str,
+    selected: TextRange,
+) -> Vec<(String, Option<Color>)> {
+    let mut f = Fixture::new(source);
+    f.theme = theme;
+    let spy = Spy::default();
+    let reveal = Reveal::new(false, vec![selected]).with_selected(vec![selected]);
+    let _layout = f.measure_first(&spy, &reveal);
+    let (_, ranges) = spy
+        .layouts
+        .take()
+        .into_iter()
+        .find(|(text, _)| text == marker)
+        .expect("the marker source is laid out");
+    ranges
+        .into_iter()
+        .map(|styled| (marker[styled.range].to_owned(), styled.style.color))
+        .collect()
+}
+
+#[test]
+fn the_selected_part_of_a_marker_has_the_selection_text_color_in_high_contrast() {
+    let contrast = contrast_black();
+    let readable = Some(contrast.tokens.selection_text);
+    for (source, marker) in [("- a\n", "- "), ("1. a\n", "1. ")] {
+        let line = TextRange::new(0, source.len());
+        assert_eq!(
+            recolored(contrast, source, marker, line),
+            [(marker.to_owned(), readable)]
+        );
+        let light = Theme::light(DEFAULT_ACCENT);
+        assert!(recolored(light, source, marker, line).is_empty());
+    }
+    let from_the_dot = TextRange::new(1, 4);
+    assert_eq!(
+        recolored(contrast, "1. a\n", "1. ", from_the_dot),
+        [(". ".to_owned(), readable)],
+        "the number before the selection stays dimmed"
+    );
+}
+
+#[test]
+fn the_selected_prefix_of_a_quote_line_has_the_selection_text_color_in_high_contrast() {
+    let contrast = contrast_black();
+    let readable = Some(contrast.tokens.selection_text);
+    let line = TextRange::new(0, 4);
+    assert_eq!(
+        recolored(contrast, "> a\n", "> ", line),
+        [("> ".to_owned(), readable)]
+    );
+    let text_only = TextRange::new(2, 3);
+    assert!(recolored(contrast, "> a\n", "> ", text_only).is_empty());
+    let light = Theme::light(DEFAULT_ACCENT);
+    assert!(recolored(light, "> a\n", "> ", line).is_empty());
+}
+
+#[test]
+fn a_selected_rendered_marker_has_the_selection_text_color_in_high_contrast() {
+    // A read-only view reveals no source: the selection covers the rendered markers.
+    let painted = |theme: Theme, source: &str, selected: TextRange| {
+        let mut f = Fixture::new(source);
+        f.theme = theme;
+        let reveal = Reveal::new(false, Vec::new()).with_selected(vec![selected]);
+        f.paint(f.measure_first(&f.engine, &reveal).as_ref())
+    };
+    let contrast = contrast_black();
+    let light = Theme::light(DEFAULT_ACCENT);
+    let readable = contrast.tokens.selection_text;
+
+    let bullets = "- a\n  - b\n    - c\n";
+    for (theme, color) in [(contrast, readable), (light, light.tokens.accent)] {
+        let canvas = painted(theme, bullets, TextRange::new(0, bullets.len()));
+        assert_eq!(rounded_fills(&canvas)[0].2, color, "the dot");
+        assert_eq!(rounded_strokes(&canvas)[0].1, color, "the ring");
+        assert_eq!(rect_fills(&canvas)[0].1, color, "the square");
+    }
+
+    // Only the first item is selected.
+    let canvas = painted(contrast, "1. a\n2. b\n", TextRange::new(0, 5));
+    assert_eq!(text_named(&canvas, "1.").1, readable);
+    assert_eq!(text_named(&canvas, "2.").1, contrast.tokens.text_muted);
+
+    let canvas = painted(contrast, "- [ ] a\n", TextRange::new(0, 8));
+    assert_eq!(rounded_strokes(&canvas)[0].1, readable, "the open checkbox");
 }
 
 #[test]

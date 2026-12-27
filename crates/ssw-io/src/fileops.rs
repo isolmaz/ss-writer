@@ -225,19 +225,26 @@ pub fn new_untitled_folder(
 /// # Errors
 /// The first failing OS call.
 pub fn copy_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsError> {
-    copy_entries(fs, from, to, &mut Vec::new())
+    copy_entries(fs, None, from, to, &mut Vec::new())
 }
 
 /// [`copy_tree`] that lists in `seen` what `from` holds, a folder before its content, with the
-/// metadata each item had right before it was copied.
+/// metadata each item had right before it was copied. `root` is the folder a move started at:
+/// the copy then stops with [`FsError::NotFound`] at a folder that another program took away
+/// since it was listed, also when a link is in its place. The content that belongs into the copy
+/// is somewhere else by then, and the link can lead to other content.
 fn copy_entries(
     fs: &dyn FileSystem,
+    root: Option<&Path>,
     from: &Path,
     to: &Path,
     seen: &mut Vec<(PathBuf, FileMeta)>,
 ) -> Result<(), FsError> {
     fs.create_dir(to)?;
     for entry in fs.list_dir(from)? {
+        if root.is_some_and(|root| !stays_inside(fs, root, from)) {
+            return Err(FsError::NotFound(from.to_path_buf()));
+        }
         let source = from.join(&entry.name);
         let target = to.join(&entry.name);
         // The listing can lag behind the size and time of a file, and since it was made another
@@ -247,19 +254,43 @@ fn copy_entries(
         if !meta.is_dir() {
             fs.copy_file(&source, &target)?;
         } else if !meta.link {
-            copy_entries(fs, &source, &target, seen)?;
+            copy_entries(fs, root, &source, &target, seen)?;
+        } else if root.is_some() && !entry.meta.link {
+            return Err(FsError::NotFound(source));
         }
     }
     Ok(())
 }
 
-/// Moves the folder `from` to the new folder `to` on another volume: copies it and deletes what
-/// was copied. A folder link in it is removed as the link it is, never through to what it points
-/// to. An item another program added or changed meanwhile stays, and with it its folder.
-fn move_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsError> {
-    let mut seen = Vec::new();
-    copy_entries(fs, from, to, &mut seen)?;
+/// Whether every path from `root` down to `folder` is a folder and no link, so that `folder` leads
+/// to content of `root` and not to something somewhere else.
+fn stays_inside(fs: &dyn FileSystem, root: &Path, folder: &Path) -> bool {
+    folder
+        .ancestors()
+        .take_while(|above| above.starts_with(root))
+        .all(|above| {
+            fs.metadata(above)
+                .is_ok_and(|now| now.is_dir() && !now.link)
+        })
+}
+
+/// Moves the folder `from` with the metadata `meta` to the new folder `to` on another volume:
+/// copies it and deletes what was copied. A folder link in it is removed as the link it is, never
+/// through to what it points to. An item another program added or changed meanwhile stays, and
+/// with it its folder. At a folder that another program took away or replaced with a link the
+/// move stops with [`FsError::NotFound`].
+fn move_tree(fs: &dyn FileSystem, from: &Path, meta: FileMeta, to: &Path) -> Result<(), FsError> {
+    let mut seen = vec![(from.to_path_buf(), meta)];
+    copy_entries(fs, Some(from), from, to, &mut seen)?;
     for (path, copied) in seen.iter().rev() {
+        let folder: &Path = if copied.is_dir() && !copied.link {
+            path
+        } else {
+            parent_of(path)
+        };
+        if !stays_inside(fs, from, folder) {
+            return Err(FsError::NotFound(folder.to_path_buf()));
+        }
         if copied.is_dir() {
             fs.remove_dir(path)?;
         } else if fs
@@ -269,7 +300,7 @@ fn move_tree(fs: &dyn FileSystem, from: &Path, to: &Path) -> Result<(), FsError>
             fs.delete_file(path)?;
         }
     }
-    fs.remove_dir(from)
+    Ok(())
 }
 
 /// Whether `candidate` is `folder` or below it (case-insensitive like NTFS).
@@ -333,7 +364,9 @@ pub fn copy_into(
 /// [`FileOpError::IntoSelf`] when a folder would be moved into itself, OS failures;
 /// [`FsError::DirectoryNotEmpty`] when another program added or changed something in a folder
 /// while it was copied to another volume (the copy is complete, and what was added or changed is
-/// still in `source`).
+/// still in `source`); [`FsError::NotFound`] when another program took a folder away during
+/// that copy, also when it left a link in its place (the copy can be incomplete; the link and what
+/// it leads to are not touched).
 pub fn move_into(
     fs: &dyn FileSystem,
     source: &Path,
@@ -351,8 +384,11 @@ pub fn move_into(
     let target = dest_dir.join(free_name(fs, dest_dir, &stem, &ext, NameStyle::Conflict)?);
     match fs.rename(source, &target) {
         Ok(()) => {}
-        Err(FsError::Os { code, .. }) if code == win32::NOT_SAME_DEVICE && !meta.link => {
-            move_tree(fs, source, &target)?;
+        // Another program can have put a link in the place of the folder just before this.
+        Err(FsError::Os { code, .. })
+            if code == win32::NOT_SAME_DEVICE && stays_inside(fs, source, source) =>
+        {
+            move_tree(fs, source, meta, &target)?;
         }
         Err(error) => return Err(error.into()),
     }

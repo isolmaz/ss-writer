@@ -637,6 +637,71 @@ fn an_event_no_overlay_wants_stays_unhandled_with_every_overlay_open() {
     assert!(!rig.deliver(Event::Focus(FocusEvent::Gained)).handled);
 }
 
+/// The part of the window in which `covers_text` answers yes. It does so exactly where the
+/// overlays take a pointer that rests there.
+fn covered_share(rig: &mut Rig) -> f32 {
+    let (mut covered, mut points) = (0, 0);
+    for column in 0..45 {
+        for row in 0..30 {
+            let at = Point::new(column as f32 * 20.0, row as f32 * 20.0);
+            // A control the pointer just left takes that event as well.
+            rig.deliver(mouse(PointerEventKind::Move, at));
+            let taken = rig.deliver(mouse(PointerEventKind::Move, at)).handled;
+            assert_eq!(rig.overlays.covers_text(at), taken, "{at:?}");
+            covered += i32::from(taken);
+            points += 1;
+        }
+    }
+    covered as f32 / points as f32
+}
+
+#[test]
+fn an_overlay_covers_the_text_where_it_takes_the_pointer() {
+    let text = "see [[al\n";
+    // A menu and the dialog take every point, the others those of their panel.
+    let everywhere: [fn(&mut Rig); 3] = [
+        |rig| rig.open_heading_menu(1),
+        |rig| {
+            rig.show_toolbar();
+            let headings = rig.localizer.text("search-toolbar-heading");
+            let at = rig.button_center(&headings);
+            rig.click(at);
+            assert!(rig.overlays.toolbar().is_menu_open());
+        },
+        |rig| {
+            rig.overlays
+                .open_export(&ExportSettings::default(), Motion::default());
+        },
+    ];
+    for open in everywhere {
+        let mut rig = Rig::wiki(text, 8);
+        open(&mut rig);
+        rig.layout();
+        assert_eq!(covered_share(&mut rig), 1.0);
+    }
+    let on_a_panel: [fn(&mut Rig); 6] = [
+        Rig::show_toolbar,
+        |rig| rig.overlays.open_link(&rig.editor),
+        |rig| assert!(rig.editor_event(EditorEvent::Edited).is_some()),
+        |rig| {
+            let files = vec!["a.md".to_owned()];
+            let recent = Vec::new();
+            rig.overlays
+                .open_quick_open(QuickOpenMode::Files, files, recent, &Toc::default());
+        },
+        |rig| rig.overlays.open_goto(),
+        |rig| rig.overlays.open_find(false),
+    ];
+    for open in on_a_panel {
+        let mut rig = Rig::wiki(text, 8);
+        assert_eq!(covered_share(&mut rig), 0.0);
+        open(&mut rig);
+        rig.layout();
+        let share = covered_share(&mut rig);
+        assert!(0.0 < share && share < 0.5, "{share}");
+    }
+}
+
 #[test]
 fn escape_closes_the_find_bar_even_when_the_editor_has_the_focus() {
     let mut rig = Rig::new("one two one\n");

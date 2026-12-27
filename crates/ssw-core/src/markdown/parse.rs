@@ -21,6 +21,8 @@ use super::definitions::Definitions;
 use block::{Node, NodeKind};
 use source::Source;
 
+pub use scan::html_attribute;
+
 /// Parses `src` into a [`Document`]. Offsets in the tree are UTF-8 byte offsets into `src`.
 pub fn parse_document(src: &str) -> Document {
     parse_with_definitions(src, Definitions::new())

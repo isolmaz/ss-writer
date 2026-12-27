@@ -258,8 +258,8 @@ fn the_sidebar_font_size_reaches_every_window_at_once() {
     let first = Rc::clone(&fx.controller.windows()[0]);
     fx.controller
         .run_command(first.id, CommandId::FileNewWindow);
-    let windows = fx.controller.windows();
     let row_heights = || -> Vec<f32> {
+        let windows = fx.controller.windows();
         windows
             .iter()
             .map(|cell| {
@@ -268,7 +268,7 @@ fn the_sidebar_font_size_reaches_every_window_at_once() {
             })
             .collect()
     };
-    for window in &windows {
+    for window in &fx.controller.windows() {
         fx.controller.show_workspace(window, folder);
     }
     assert_eq!(row_heights(), [47.0, 47.0]);
@@ -280,9 +280,16 @@ fn the_sidebar_font_size_reaches_every_window_at_once() {
         AccessAction::SetValue("13".to_owned()),
     );
     assert_eq!(row_heights(), [32.0, 32.0]);
-    // A sidebar that opens later has the size too.
+    // Sidebars that are built later have the size too: the one of a folder opened in a window
+    // that was there, and the one of a new window.
     fx.controller.show_workspace(&first, folder);
     assert_eq!(row_heights(), [32.0, 32.0]);
+    fx.controller
+        .run_command(first.id, CommandId::FileNewWindow);
+    let newest = fx.controller.windows().pop().unwrap();
+    assert!(newest.view.borrow().sidebar().is_none());
+    fx.controller.show_workspace(&newest, folder);
+    assert_eq!(row_heights(), [32.0, 32.0, 32.0]);
 }
 
 #[test]

@@ -545,6 +545,14 @@ struct Field {
     outer: Option<usize>,
 }
 
+/// The content of the text boxes of a paragraph; it follows the paragraph.
+#[derive(Default)]
+struct Boxed {
+    blocks: Vec<Block>,
+    /// `Converter::open_items` for the text behind the boxes.
+    open_items: Vec<OpenItem>,
+}
+
 type Media<'m> = &'m mut dyn FnMut(&str) -> Option<Vec<u8>>;
 
 struct Converter<'m> {
@@ -561,7 +569,7 @@ struct Converter<'m> {
     note_numbers: HashMap<(bool, String), usize>,
     fields: Vec<Field>,
     para_seq: usize,
-    pending: Vec<Block>,
+    pending: Boxed,
     /// The items the next list item can continue or nest in.
     open_items: Vec<OpenItem>,
     in_cell: bool,
@@ -653,7 +661,7 @@ impl<'m> Converter<'m> {
             note_numbers: HashMap::new(),
             fields: Vec::new(),
             para_seq: 0,
-            pending: Vec::new(),
+            pending: Boxed::default(),
             open_items: Vec::new(),
             in_cell: false,
             cells_used: 0,
@@ -863,8 +871,40 @@ impl<'m> Converter<'m> {
                 }
             }
         }
-        for block in pending {
+        if !pending.blocks.is_empty() {
+            self.push_boxed(pending, out);
+        }
+    }
+
+    /// Puts the content of the text boxes behind their paragraph. A list right below an item would
+    /// join the list of that item, so it nests in the item.
+    fn push_boxed(&mut self, boxed: Boxed, out: &mut Vec<Block>) {
+        // the item above, unless it is empty: see `push_item`
+        let (mut nesting, above) = match out.last() {
+            Some(Block::Item { text, .. }) => (true, text.trim_start().contains(' ')),
+            _ => (false, false),
+        };
+        let pad = " ".repeat(self.open_items.last().map_or(0, |o| o.nested));
+        for (index, mut block) in boxed.blocks.into_iter().enumerate() {
+            match &mut block {
+                Block::Item { text, apart } if nesting => {
+                    if index == 0 {
+                        *apart = above && !interrupts_paragraph(text);
+                    }
+                    let lines = text.split('\n').map(|line| match line {
+                        "" => String::new(),
+                        line => format!("{pad}{line}"),
+                    });
+                    *text = lines.collect::<Vec<_>>().join("\n");
+                }
+                _ => nesting = false,
+            }
             push_block(out, block);
+        }
+        if nesting {
+            md::nest_list(&mut self.open_items, boxed.open_items);
+        } else {
+            self.open_items = boxed.open_items;
         }
     }
 
@@ -917,7 +957,12 @@ impl<'m> Converter<'m> {
         let Some(Block::Item { text: item, .. }) = out.last_mut() else {
             return false;
         };
-        if self.open_items.is_empty() || !self.setup.styles.is_list_paragraph(style) {
+        if !self.setup.styles.is_list_paragraph(style) {
+            return false;
+        }
+        // the item above can be one of a text box, whose list has ended
+        self.open_items.pop_if(|o| o.closed);
+        if self.open_items.is_empty() {
             return false;
         }
         // every list level is indented by another half inch
@@ -1295,7 +1340,7 @@ impl<'m> Converter<'m> {
                 paragraphs.push(escape_line_start(text));
             }
         }
-        self.pending.clear();
+        self.pending = Boxed::default();
         self.swap_rels(endnote);
         paragraphs.join("\n\n    ")
     }
@@ -1363,15 +1408,15 @@ impl<'m> Converter<'m> {
 
     fn text_box_blocks(&mut self, boxes: &[&Element]) {
         self.loss(LossKind::TextBoxes, boxes.len());
-        let saved = std::mem::take(&mut self.pending);
-        let open_items = std::mem::take(&mut self.open_items);
-        let mut blocks = Vec::new();
+        let mut boxed = std::mem::take(&mut self.pending);
+        std::mem::swap(&mut self.open_items, &mut boxed.open_items);
         for text_box in boxes {
-            self.blocks(text_box, &mut blocks);
+            self.blocks(text_box, &mut boxed.blocks);
+            // neither the next box nor the text around the boxes goes on with a list of this one
+            md::close_list(&mut self.open_items);
         }
-        self.open_items = open_items;
-        self.pending = saved;
-        self.pending.extend(blocks);
+        std::mem::swap(&mut self.open_items, &mut boxed.open_items);
+        self.pending = boxed;
     }
 
     fn drawing(&mut self, drawing: &Element, out: &mut Vec<Inl>, in_link: bool) {
@@ -1485,7 +1530,7 @@ impl<'m> Converter<'m> {
                     self.para_seq += 1;
                     let mut inlines = Vec::new();
                     self.inline_children(child, &mut inlines, false);
-                    self.pending.clear();
+                    self.pending = Boxed::default();
                     let text = flatten_breaks(&render_inlines(&inlines));
                     let text = text.trim_matches(is_space);
                     if !text.is_empty() {
@@ -2728,6 +2773,7 @@ mod tests {
 <w:style w:type="paragraph" w:styleId="Q"><w:name w:val="Quote"/></w:style>
 <w:style w:type="paragraph" w:styleId="Code"><w:name w:val="Source Code"/></w:style>
 <w:style w:type="paragraph" w:styleId="LP"><w:name w:val="List Paragraph"/></w:style>
+<w:style w:type="paragraph" w:styleId="MyBody"><w:name w:val="My Body"/><w:basedOn w:val="LP"/></w:style>
 <w:style w:type="paragraph" w:styleId="LB"><w:name w:val="List Bullet"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="LB2"><w:name w:val="List Bullet 2"/><w:pPr><w:numPr><w:numId w:val="2"/></w:numPr></w:pPr></w:style>"#,
             numbering: LISTS,
@@ -2847,16 +2893,155 @@ mod tests {
     }
 
     #[test]
-    fn a_list_in_a_text_box_is_not_continued_by_the_paragraph_after_it() {
-        let text_box = format!(
-            "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>",
-            item(1, 0, &r("boxed"))
-        );
+    fn styles_based_on_list_paragraph_continue_an_item() {
         let body = [
-            p(&format!("{}{text_box}", r("host"))),
-            style("LP", &r("after")),
+            item(1, 0, &r("a")),
+            style("MyBody", &r("b")),
+            item(1, 0, &r("c")),
         ];
-        assert_eq!(list_md(&body), "host\n\n- boxed\n\nafter\n");
+        assert_eq!(list_md(&body), "- a\n\n  b\n- c\n");
+    }
+
+    #[test]
+    fn a_list_in_a_text_box_is_a_list_of_its_own() {
+        let text_box = |content: &str| {
+            format!(
+                "<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"
+            )
+        };
+        let boxed = text_box(&item(1, 0, &r("boxed")));
+        let host = p(&format!("{}{boxed}", r("host")));
+        let after = style("LP", &r("after"));
+        let cases = [
+            (
+                vec![host.clone(), after.clone()],
+                "host\n\n- boxed\n\nafter\n",
+            ),
+            (
+                vec![item(1, 0, &r("a")), host.clone(), after.clone()],
+                "- a\n\nhost\n\n- boxed\n\nafter\n",
+            ),
+            // the outer list goes on with a marker of its own, and so does its text
+            (
+                vec![
+                    item(1, 0, &r("a")),
+                    host.clone(),
+                    item(1, 0, &r("b")),
+                    after.clone(),
+                ],
+                "- a\n\nhost\n\n- boxed\n* b\n\n  after\n",
+            ),
+            (
+                vec![item(1, 0, &r("a")), host, item(1, 1, &r("b"))],
+                "- a\n\nhost\n\n- boxed\n* b\n",
+            ),
+            // the number after the boxed one
+            (
+                vec![
+                    item(5, 0, &r("a")),
+                    p(&format!(
+                        "{}{}",
+                        r("host"),
+                        text_box(&item(7, 0, &r("boxed")))
+                    )),
+                    item(5, 0, &r("b")),
+                ],
+                "1. a\n\nhost\n\n1. boxed\n2) b\n",
+            ),
+            // the lists of two boxes, and a box without text
+            (
+                vec![p(&format!(
+                    "{}{boxed}{}",
+                    r("host"),
+                    text_box(&format!("{}{after}", item(1, 0, &r("c"))))
+                ))],
+                "host\n\n- boxed\n* c\n\n  after\n",
+            ),
+            (
+                vec![item(1, 0, &format!("{}{}", r("a"), text_box(""))), after],
+                "- a\n\n  after\n",
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(list_md(&body), want);
+        }
+    }
+
+    #[test]
+    fn a_list_in_a_text_box_of_an_item_nests_in_the_item() {
+        let host = |text: &str, content: &str| {
+            format!(
+                "{text}<w:r><w:pict><v:shape><v:textbox><w:txbxContent>{content}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>"
+            )
+        };
+        let boxed = item(1, 0, &r("boxed"));
+        let bullet = item(1, 0, &host(&r("a"), &boxed));
+        let last = item(1, 0, &r("b"));
+        let cases = [
+            // the outer list and its text go on
+            (
+                vec![bullet.clone(), style("LP", &r("after")), last.clone()],
+                "- a\n  - boxed\n\n  after\n- b\n",
+            ),
+            (
+                vec![
+                    item(5, 0, &r("a")),
+                    item(5, 0, &host(&r("b"), &item(7, 0, &r("boxed")))),
+                    item(5, 0, &r("c")),
+                ],
+                "1. a\n2. b\n   1. boxed\n3. c\n",
+            ),
+            // a nested outer item does not join the boxed list
+            (
+                vec![bullet, item(1, 1, &r("deep")), last.clone()],
+                "- a\n  - boxed\n  * deep\n- b\n",
+            ),
+            // only the number 1 can follow a line of text
+            (
+                vec![item(1, 0, &host(&r("a"), &item(5, 1, &r("x"))))],
+                "- a\n\n  4. x\n",
+            ),
+            (vec![item(1, 0, &host("", &boxed))], "-\n  - boxed\n"),
+            // lines of a boxed item, and text that ends the boxed list
+            (
+                vec![
+                    item(
+                        1,
+                        0,
+                        &host(
+                            &r("a"),
+                            &format!("{boxed}{}{}", style("LP", &r("more")), p(&r("text"))),
+                        ),
+                    ),
+                    last.clone(),
+                ],
+                "- a\n  - boxed\n\n    more\n\ntext\n\n- b\n",
+            ),
+            // every item of the boxed list nests
+            (
+                vec![
+                    item(1, 0, &host(&r("a"), &format!("{boxed}{boxed}"))),
+                    last.clone(),
+                ],
+                "- a\n  - boxed\n  - boxed\n- b\n",
+            ),
+            // an empty paragraph often holds the box
+            (
+                vec![item(1, 0, &r("a")), p(&host("", &boxed)), last],
+                "- a\n  - boxed\n- b\n",
+            ),
+            (
+                vec![
+                    p(&host(&r("a"), &boxed)),
+                    p(&host("", &boxed)),
+                    item(1, 1, &r("b")),
+                ],
+                "a\n\n- boxed\n  - boxed\n* b\n",
+            ),
+        ];
+        for (body, want) in cases {
+            assert_eq!(list_md(&body), want);
+        }
     }
 
     #[test]

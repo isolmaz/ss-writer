@@ -13,7 +13,7 @@ use ssw_core::text::TextRange;
 use crate::canvas::{Canvas, IconFont};
 use crate::editor::block::{BlockLayout, BlockPaintCx, TaskBox};
 use crate::editor::config::EditorStrings;
-use crate::geometry::{CornerRadii, Point, Rect};
+use crate::geometry::{Color, CornerRadii, Point, Rect};
 use crate::text::TextLayout;
 
 use super::stack::{self, Spec, Stack, forward_backdrop, forward_links};
@@ -41,6 +41,9 @@ struct Marker {
     checkbox: Option<TextRange>,
     /// The dimmed source of the zone, laid out on one line.
     raw: Option<Box<dyn TextLayout>>,
+    /// Replaces the colors of the shape while it is selected in high contrast, where they cannot
+    /// be read on the selection fill.
+    on_selection: Option<Color>,
     /// Width of the column the content is moved right by.
     width: f32,
     /// The marker column of the shapes (without the room the raw source needs).
@@ -85,6 +88,7 @@ impl Marker {
             canvas.draw_text_layout(raw.as_ref(), Point::ZERO, tokens.marker);
             return;
         }
+        let color = |own: Color| self.on_selection.unwrap_or(own);
         let center_x = self.col / 2.0;
         let center_y = self.line / 2.0;
         match &self.shape {
@@ -98,7 +102,7 @@ impl Marker {
                         diameter,
                     ),
                     CornerRadii::uniform(diameter / 2.0),
-                    tokens.accent,
+                    color(tokens.accent),
                 );
             }
             Shape::Ring => {
@@ -111,7 +115,7 @@ impl Marker {
                         diameter,
                     ),
                     CornerRadii::uniform(diameter / 2.0),
-                    tokens.accent,
+                    color(tokens.accent),
                     1.3,
                 );
             }
@@ -119,16 +123,17 @@ impl Marker {
                 let side = 0.3 * self.body;
                 canvas.fill_rect(
                     Rect::new(center_x - side / 2.0, center_y - side / 2.0, side, side),
-                    tokens.accent,
+                    color(tokens.accent),
                 );
             }
             Shape::Number(layout) => {
                 let x = self.col - 0.4 * self.body - layout.size().width;
-                canvas.draw_text_layout(layout.as_ref(), Point::new(x, 0.0), tokens.text_muted);
+                let color = color(tokens.text_muted);
+                canvas.draw_text_layout(layout.as_ref(), Point::new(x, 0.0), color);
             }
             Shape::Label(layout) => {
                 let x = self.col - 0.4 * self.body - layout.size().width;
-                canvas.draw_text_layout(layout.as_ref(), Point::new(x, 0.0), tokens.link);
+                canvas.draw_text_layout(layout.as_ref(), Point::new(x, 0.0), color(tokens.link));
             }
             Shape::Check(checked) => {
                 let rect = self.box_rect();
@@ -143,7 +148,7 @@ impl Marker {
                         rect.center(),
                     );
                 } else {
-                    canvas.stroke_rounded_rect(rect, radii, tokens.text_muted, 1.5);
+                    canvas.stroke_rounded_rect(rect, radii, color(tokens.text_muted), 1.5);
                 }
             }
         }
@@ -224,13 +229,9 @@ pub(super) fn measure(ctx: &Ctx<'_>, spec: ItemSpec<'_>) -> ItemLayout {
     });
     let raw = cx.reveal.touches(lead).then(|| {
         let text = cx.buffer.slice(zone);
-        cx.text.layout(
-            &text,
-            &style(cx, &cx.config.text_font, body),
-            &[],
-            &[],
-            f32::INFINITY,
-        )
+        let base = style(cx, &cx.config.text_font, body);
+        let styles = cx.reveal.selection_styles(zone, tokens, &base);
+        cx.text.layout(&text, &base, &styles, &[], f32::INFINITY)
     });
     let width = raw.as_ref().map_or(spec.col, |raw| {
         let advance = raw
@@ -244,6 +245,7 @@ pub(super) fn measure(ctx: &Ctx<'_>, spec: ItemSpec<'_>) -> ItemLayout {
         shape: spec.shape,
         checkbox: spec.checkbox,
         raw,
+        on_selection: cx.reveal.selection_color(zone, tokens),
         width,
         col: spec.col,
         line,

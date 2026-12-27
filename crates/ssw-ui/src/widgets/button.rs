@@ -41,8 +41,8 @@ pub struct Button {
     enabled: bool,
     bounds: Rect,
     interaction: Interaction,
-    /// Space went down on the button and has not been released yet.
-    space_down: bool,
+    /// The focus span in which Space went down on the button, until it is released.
+    space_down: Option<u64>,
     activated: u32,
 }
 
@@ -58,7 +58,7 @@ impl Button {
             enabled: true,
             bounds: Rect::ZERO,
             interaction: Interaction::new(Motion::full()),
-            space_down: false,
+            space_down: None,
             activated: 0,
         }
     }
@@ -273,8 +273,6 @@ impl Widget for Button {
     }
 
     fn event(&mut self, cx: &mut EventCx, e: &Event) -> EventResult {
-        // A press of Space ends with the focus: a release that comes later belongs to another one.
-        self.space_down &= cx.is_focused();
         match e {
             Event::Pointer(event) => {
                 let outcome = self
@@ -292,21 +290,31 @@ impl Widget for Button {
                     && matches!(key.vk, vk::SPACE | vk::RETURN)
                     && key.mods.is_empty() =>
             {
-                if key.vk == vk::SPACE {
-                    self.space_down = true;
-                } else if !key.repeat {
-                    self.activate();
+                // The repeats of a key held since before the button got the focus are no press.
+                if !key.repeat {
+                    if key.vk == vk::SPACE {
+                        self.space_down = Some(cx.focus.span());
+                    } else {
+                        self.activate();
+                    }
                 }
                 EventResult::handled()
             }
             // Space acts on its release. Its character comes between the two, and an action that
-            // gives the keyboard to a text would leave it there.
-            Event::Key(key) if !key.is_down && key.vk == vk::SPACE && self.space_down => {
-                self.space_down = false;
+            // gives the keyboard to a text would leave it there. The focus can leave and come
+            // back in between without an event: the release then belongs to no press here.
+            Event::Key(key)
+                if !key.is_down
+                    && key.vk == vk::SPACE
+                    && self.space_down == Some(cx.focus.span()) =>
+            {
+                self.space_down = None;
                 self.activate();
                 EventResult::handled()
             }
             Event::Focus(FocusEvent::Gained | FocusEvent::Lost) => {
+                // The window lost or got the keyboard, which is no change of the focused widget.
+                self.space_down = None;
                 cx.invalidate(self.bounds.outset(Insets::uniform(2.0)));
                 EventResult::ignored()
             }
@@ -455,12 +463,25 @@ mod tests {
         harness.focus.blur();
         harness.send(&mut button, Event::Key(up));
         assert!(!button.take_activated());
-        // The keyboard comes back between a press here and a release that was made elsewhere.
-        harness.focus_widget(&mut button);
+        // The focus leaves and comes back while Space is held, and the button is told of neither.
+        harness.focus.focus(button.id());
         harness.send(&mut button, Event::Key(down));
         harness.focus.blur();
-        harness.key(&mut button, vk::TAB);
-        harness.focus_widget(&mut button);
+        harness.focus.focus(button.id());
+        assert!(!harness.send(&mut button, Event::Key(up)).handled);
+        assert!(!button.take_activated());
+        // The repeats that arrive after that are not a press either.
+        let repeat = KeyEvent {
+            repeat: true,
+            ..down
+        };
+        assert!(harness.send(&mut button, Event::Key(repeat)).handled);
+        assert!(!harness.send(&mut button, Event::Key(up)).handled);
+        assert!(!button.take_activated());
+        // The window loses the keyboard and gets it back, with the button focused all along.
+        harness.send(&mut button, Event::Key(down));
+        harness.send(&mut button, Event::Focus(FocusEvent::Lost));
+        harness.send(&mut button, Event::Focus(FocusEvent::Gained));
         assert!(!harness.send(&mut button, Event::Key(up)).handled);
         assert!(!button.take_activated());
     }

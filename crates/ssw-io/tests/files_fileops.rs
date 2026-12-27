@@ -334,6 +334,9 @@ fn trees_are_copied_recursively() {
     ));
 }
 
+/// What another program does to the disk after a call ([`MeddledFs`]).
+type Meddle = fn(&Path);
+
 /// A directory junction (needs no privilege) at `link` pointing at `target`.
 fn junction(link: &Path, target: &Path) {
     let made = Command::new("cmd")
@@ -467,35 +470,219 @@ fn moving_a_tree_across_volumes_stops_at_the_first_failing_call() {
 }
 
 #[test]
-fn a_folder_that_became_a_link_during_a_move_is_not_followed() {
+fn a_folder_that_is_replaced_during_a_move_stops_it_and_what_replaced_it_stays() {
+    /// Puts a link to `outside` in the place of the folder `b` next to `copied`.
+    fn link_b(copied: &Path) {
+        let folder = copied.with_file_name("b");
+        std::fs::remove_dir(&folder).unwrap();
+        let root = copied.parent().unwrap().parent().unwrap();
+        junction(&folder, &root.join("outside"));
+    }
+    // What another program does after which file is copied, what is left in the source and what is
+    // in the copy: `b` is replaced after it was listed, and after it was copied.
+    let copied_all = ["src\\", "src\\a.md=a", "src\\b\\", "src\\c.md=c"];
+    let cases: [(Meddle, &[&str], &[&str]); 3] = [
+        (
+            |copied| {
+                if copied.ends_with("a.md") {
+                    link_b(copied);
+                }
+            },
+            &["a.md", "b", "c.md"],
+            &copied_all[..2],
+        ),
+        (
+            |copied| {
+                if copied.ends_with("c.md") {
+                    link_b(copied);
+                }
+            },
+            &["a.md", "b"],
+            &copied_all,
+        ),
+        (
+            |copied| {
+                if copied.ends_with("c.md") {
+                    let folder = copied.with_file_name("b");
+                    std::fs::remove_dir(&folder).unwrap();
+                    std::fs::write(&folder, "a file").unwrap();
+                }
+            },
+            &["a.md", "b"],
+            &copied_all,
+        ),
+    ];
+    for (meddle, left, copy) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        touch(&source.join("a.md"), "a");
+        std::fs::create_dir(source.join("b")).unwrap();
+        touch(&source.join("c.md"), "c");
+        let outside = dir.path().join("outside");
+        touch(&outside.join("keep.md"), "keep");
+        touch(&outside.join("deep").join("more.md"), "more");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        let moved = move_into(&disk, &source, &out);
+        assert_outside_is_intact(&outside);
+        let replaced = source.join("b");
+        assert_eq!(
+            moved,
+            Err(FileOpError::Fs(FsError::NotFound(replaced.clone())))
+        );
+        assert_eq!(names(&source), left);
+        assert_eq!(tree_listing(&out), copy);
+        // The link goes first so that the cleanup of the folder never walks through it.
+        if replaced.is_dir() {
+            std::fs::remove_dir(&replaced).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_became_a_link_right_before_it_is_copied_is_not_moved() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let source = dir.path().join("src");
     touch(&source.join("a.md"), "a");
-    std::fs::create_dir(source.join("b")).unwrap();
     let outside = dir.path().join("outside");
     touch(&outside.join("keep.md"), "keep");
     touch(&outside.join("deep").join("more.md"), "more");
-    // While `a.md` is copied, another program turns the folder `b`, already listed, into a link.
+    // While Windows refuses to rename the folder, another program puts a link in its place.
     let disk = MeddledFs {
         inner: FaultFs::new(),
-        meddle: |copied| {
-            if copied.ends_with("a.md") {
-                let folder = copied.with_file_name("b");
-                std::fs::remove_dir(&folder).unwrap();
-                let root = copied.parent().unwrap().parent().unwrap();
-                junction(&folder, &root.join("outside"));
-            }
+        meddle: |renamed| {
+            std::fs::remove_dir_all(renamed).unwrap();
+            junction(renamed, &renamed.with_file_name("outside"));
         },
     };
     let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
     disk.inner.fail(FsOp::Rename, not_same, 1);
     let moved = move_into(&disk, &source, &out);
     assert_outside_is_intact(&outside);
-    assert_eq!(moved, Ok(out.join("src")));
-    assert_eq!(tree_listing(&out), ["src\\", "src\\a.md=a"]);
-    assert!(!source.exists());
+    assert_eq!(
+        moved,
+        Err(FileOpError::Fs(FsError::Os {
+            code: win32::NOT_SAME_DEVICE,
+            path: out.join("src")
+        }))
+    );
+    assert!(names(&out).is_empty(), "nothing was copied");
+    assert_eq!(names(&source), ["deep", "keep.md"], "the link stays");
+    std::fs::remove_dir(&source).unwrap();
+}
+
+#[test]
+fn files_are_not_deleted_through_a_folder_that_became_a_link_while_it_was_copied() {
+    // While the last file is copied, another program moves its folder to `outside` and leaves a
+    // link in its place, so every path in the folder still leads to an unchanged file.
+    let meddle: Meddle = |copied| {
+        if copied.ends_with("keep.md") {
+            let folder = copied.parent().unwrap();
+            let mut above = copied.ancestors();
+            let root = above.find(|path| path.join("out").exists()).unwrap();
+            let outside = root.join("outside");
+            std::fs::rename(folder, &outside).unwrap();
+            junction(folder, &outside);
+        }
+    };
+    // The moved folder itself and a folder in it.
+    for linked in ["src", "src\\b"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        let folder = dir.path().join(linked);
+        touch(&folder.join("keep.md"), "keep");
+        touch(&folder.join("deep").join("more.md"), "more");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        let moved = move_into(&disk, &source, &out);
+        assert_outside_is_intact(&dir.path().join("outside"));
+        assert_eq!(
+            moved,
+            Err(FileOpError::Fs(FsError::NotFound(folder.clone())))
+        );
+        assert_eq!(
+            tree_listing(&out.join(linked)),
+            ["deep\\", "deep\\more.md=more", "keep.md=keep"]
+        );
+        assert_eq!(names(&folder), ["deep", "keep.md"], "the link stays");
+        std::fs::remove_dir(&folder).unwrap();
+    }
+}
+
+#[test]
+fn nothing_is_copied_through_a_folder_that_became_a_link_while_it_was_copied() {
+    /// Once `keep.md` is copied, another program moves the folder `levels` above it to `moved`
+    /// and leaves a link to `other` in its place.
+    fn relocate(copied: &Path, levels: usize) {
+        if copied.ends_with("src\\b\\keep.md") {
+            let root = copied.ancestors().nth(3).unwrap();
+            let folder = copied.ancestors().nth(levels).unwrap();
+            std::fs::rename(folder, root.join("moved")).unwrap();
+            junction(folder, &root.join("other"));
+        }
+    }
+    // The folder that is being copied and the moved folder around it.
+    let cases: [(&str, Meddle, &[&str]); 2] = [
+        (
+            "src\\b",
+            |copied| relocate(copied, 1),
+            &["keep.md=mine", "z.md=mine"],
+        ),
+        (
+            "src",
+            |copied| relocate(copied, 2),
+            &["b\\", "b\\keep.md=mine", "b\\z.md=mine"],
+        ),
+    ];
+    for (linked, meddle, originals) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let source = dir.path().join("src");
+        let folder = source.join("b");
+        touch(&folder.join("keep.md"), "mine");
+        touch(&folder.join("z.md"), "mine");
+        // The link leads to other content under the names that are still to be copied.
+        let other = dir.path().join("other");
+        touch(&other.join("z.md"), "foreign");
+        touch(&other.join("b").join("z.md"), "foreign");
+        let disk = MeddledFs {
+            inner: FaultFs::new(),
+            meddle,
+        };
+        let not_same = FsFailure::Code(win32::NOT_SAME_DEVICE);
+        disk.inner.fail(FsOp::Rename, not_same, 1);
+        assert_eq!(
+            move_into(&disk, &source, &out),
+            Err(FileOpError::Fs(FsError::NotFound(folder))),
+            "{linked}"
+        );
+        assert_eq!(
+            tree_listing(&out),
+            ["src\\", "src\\b\\", "src\\b\\keep.md=mine"],
+            "{linked}"
+        );
+        assert_eq!(tree_listing(&dir.path().join("moved")), originals);
+        assert_eq!(
+            tree_listing(&other),
+            ["b\\", "b\\z.md=foreign", "z.md=foreign"]
+        );
+        std::fs::remove_dir(dir.path().join(linked)).unwrap();
+    }
 }
 
 #[test]

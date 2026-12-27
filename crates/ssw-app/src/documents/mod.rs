@@ -681,31 +681,28 @@ impl Documents {
 
     /// Restores a document from the recovery folder: an untitled buffer, or the file the text
     /// belongs to with the recovered text as unsaved edits (a file that cannot be opened any more
-    /// keeps the text as an untitled buffer). The recovery entry is discarded.
+    /// keeps the text as an untitled buffer). Either has the encoding and line endings of the
+    /// recovered document. The recovery entry is discarded.
     #[must_use]
     pub fn restore_recovered(&self, restored: RestoredDoc) -> Rc<DocEntry> {
         let RestoredDoc { entry, text } = restored;
-        let result = match (entry.kind, entry.original_path.as_deref()) {
-            (RecoveryKind::Dirty, Some(path)) => {
-                let document = self
-                    .open(path)
-                    .unwrap_or_else(|_| self.restore_untitled(&self.next_untitled_id(), &text));
-                if !document.is_untitled() {
-                    replace_text(&mut document.document.borrow_mut(), &text);
-                    document.state.borrow_mut().saved_version = u64::MAX;
-                    document.state.borrow_mut().format = entry.format;
-                }
+        let file = entry
+            .original_path
+            .as_deref()
+            .filter(|_| entry.kind == RecoveryKind::Dirty)
+            .and_then(|path| self.open(path).ok());
+        let document = match file {
+            Some(document) => {
+                replace_text(&mut document.document.borrow_mut(), &text);
+                document.state.borrow_mut().saved_version = u64::MAX;
                 document
             }
-            _ => {
-                let document = self.restore_untitled(&self.next_untitled_id(), &text);
-                document.state.borrow_mut().format = entry.format;
-                document
-            }
+            None => self.restore_untitled(&self.next_untitled_id(), &text),
         };
+        document.state.borrow_mut().format = entry.format;
         // The recovery entry is consumed even when it was already gone.
         let _ = self.env.recovery.discard(&entry.id);
-        result
+        document
     }
 
     /// Takes a snapshot of a file document in the version history.

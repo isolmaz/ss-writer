@@ -10,7 +10,7 @@ use crate::ooxml::{Element, Ns, XML_DECL, on_off};
 use super::write::ExportOptions;
 
 /// Longest `basedOn` chain followed (guards against cycles).
-const MAX_CHAIN: usize = 24;
+pub(crate) const MAX_CHAIN: usize = 24;
 
 /// Heading style-name prefixes of the languages Word ships in (matched case-insensitively,
 /// followed by a level digit).
@@ -358,9 +358,12 @@ impl Styles {
             .map_or(0, |n| n.clamp(1, 9) - 1)
     }
 
-    /// True for the style Word gives the paragraphs of a list, numbered or not.
+    /// True when the paragraph style (or an ancestor) is the one Word gives the paragraphs of a
+    /// list, numbered or not.
     pub fn is_list_paragraph(&self, id: &str) -> bool {
-        self.name(id).eq_ignore_ascii_case("list paragraph")
+        self.chain(id)
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("list paragraph"))
     }
 
     /// Character formatting of a character style, ancestors first. The `Hyperlink` style

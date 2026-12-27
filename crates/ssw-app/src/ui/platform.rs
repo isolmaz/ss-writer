@@ -344,7 +344,8 @@ enum AccessRequest {
 /// Requests of assistive technology, handed from UIA threads to the UI thread in their order.
 struct AccessQueue {
     items: Mutex<Vec<AccessRequest>>,
-    /// The window that works them off; `None` before it exists and once it is going.
+    /// The window that works them off; `None` before it exists and once it is going. Without it
+    /// nothing is queued.
     wake: Mutex<Option<WakeHandle>>,
 }
 
@@ -353,11 +354,20 @@ pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AccessQueue {
+    /// Queues `request` and returns the window to tell about it. A request of a client that
+    /// outlives the window is dropped: nobody would take it out again.
+    fn push(&self, request: AccessRequest) -> Option<WakeHandle> {
+        // Locked until the request is in, so that none slips in behind [`AccessQueue::close`].
+        let wake = locked(&self.wake);
+        if wake.is_some() {
+            locked(&self.items).push(request);
+        }
+        *wake
+    }
+
     /// Leaves `request` to the next turn of the UI thread.
     fn post(&self, request: AccessRequest) {
-        locked(&self.items).push(request);
-        let wake = *locked(&self.wake);
-        if let Some(wake) = wake {
+        if let Some(wake) = self.push(request) {
             wake.wake();
         }
     }
@@ -369,11 +379,8 @@ impl AccessQueue {
     /// which every message loop takes and which calls the window procedure directly on the UI
     /// thread itself, and the wait ends with the limit whatever the UI thread waits for.
     fn ask<T>(&self, question: impl FnOnce(mpsc::Sender<T>) -> AccessRequest) -> Option<T> {
-        let wake = *locked(&self.wake);
-        let wake = wake?;
         let (sender, answer) = mpsc::channel();
-        locked(&self.items).push(question(sender));
-        wake.ask(ANSWER_LIMIT);
+        self.push(question(sender))?.ask(ANSWER_LIMIT);
         answer.try_recv().ok()
     }
 
@@ -586,6 +593,9 @@ struct ObjectProvider {
     clock: Cell<u64>,
     /// [`OBJECT_BUDGET`], less in tests.
     budget: Cell<usize>,
+    /// The place of the editor ([`Platform::editor_place`]) when the objects around its viewport
+    /// alone took more than the budget; `None` while everything fits.
+    crowded: Cell<Option<(f32, Extent)>>,
     done: Rc<RefCell<Vec<Done>>>,
     next_id: Cell<u64>,
     base: RefCell<Option<PathBuf>>,
@@ -1249,6 +1259,7 @@ impl Platform {
             entries: RefCell::new(HashMap::new()),
             clock: Cell::new(0),
             budget: Cell::new(OBJECT_BUDGET),
+            crowded: Cell::new(None),
             done: Rc::new(RefCell::new(Vec::new())),
             next_id: Cell::new(1),
             base: RefCell::new(None),
@@ -1394,7 +1405,7 @@ impl Platform {
         };
         let policy_changed = provider.remote.stamp.replace(stamp) != stamp;
         let finished: Vec<Done> = provider.done.borrow_mut().drain(..).collect();
-        if finished.is_empty() && !policy_changed && !moved {
+        if finished.is_empty() && !policy_changed && !moved && !self.left_crowd(&provider) {
             return;
         }
         for item in finished {
@@ -1463,10 +1474,22 @@ impl Platform {
         }
     }
 
+    /// Whether the editor came to rest in another place than where its objects took more than the
+    /// budget, so that some of them may be out of view.
+    fn left_crowd(&self, provider: &ObjectProvider) -> bool {
+        provider.crowded.get().is_some_and(|place| {
+            // Each try lays the editor out: not in every frame of a movement.
+            let scroll = self.scroll.borrow();
+            let moving = scroll.as_ref().is_some_and(EditorScroll::busy);
+            !moving && self.editor_place() != Some(place)
+        })
+    }
+
     /// Drops objects that no layout shows once all of them take more than the budget. Call it
     /// after [`Platform::lay_out_again`].
     fn evict_objects(&self, host: &WindowHost, provider: &ObjectProvider) {
         if provider.excess() == 0 {
+            provider.crowded.set(None);
             return;
         }
         // Every layout is out of date, so an object is in use only if the layout made here asks
@@ -1481,6 +1504,8 @@ impl Platform {
                 ObjectVisual::Scene(id) => assets.remove_scene(id),
             });
         }
+        let here = self.editor_place();
+        provider.crowded.set(here.filter(|_| provider.excess() > 0));
     }
 
     /// Has every editor of the window ask for its objects and spelling results again.
@@ -1832,8 +1857,15 @@ impl Platform {
 
     /// The scroll offset of the active editor.
     fn editor_scroll(&self) -> Option<f32> {
+        self.editor_place().map(|(offset, _)| offset)
+    }
+
+    /// The scroll offset of the active editor and its range, which changes when text is folded
+    /// away, deleted or added.
+    fn editor_place(&self) -> Option<(f32, Extent)> {
         let view = self.cell.view.try_borrow().ok()?;
-        view.active_tab().map(|tab| tab.editor.scroll_y())
+        view.active_tab()
+            .map(|tab| (tab.editor.scroll_y(), tab.editor.scroll_extent()))
     }
 
     /// The scroll offset (DIPs) of the window's scroll driver; `None` when DirectManipulation

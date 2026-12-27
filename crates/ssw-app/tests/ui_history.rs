@@ -29,7 +29,8 @@ use ssw_ui::access::{AccessAction, AccessNode, AccessTree, Role};
 use ssw_ui::canvas::RecordingCanvas;
 use ssw_ui::geometry::Point;
 use ssw_ui::input::{
-    Event, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind, TextInput, vk,
+    Event, FocusEvent, KeyEvent, Modifiers, PointerButton, PointerEvent, PointerEventKind,
+    TextInput, vk,
 };
 use ssw_ui::services::{Clock, FakeClock, MemoryClipboard, MessageBoxResult};
 use ssw_ui::shell::banners::BannerKind;
@@ -41,7 +42,7 @@ use ssw_ui::widget::WidgetId;
 use ssw_ui::widgets::{Control, SharedClipboard};
 use ssw_win::dragdrop::OleGuard;
 use ssw_win::gfx::Driver;
-use ssw_win::locale::local_date_time;
+use ssw_win::locale::{Locale, in_time_zone};
 use ssw_win::menus::{PopupHost, PopupRequest};
 use ssw_win::window::current_os_version;
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
@@ -50,10 +51,13 @@ use windows::Win32::UI::WindowsAndMessaging::HMENU;
 /// use the clock), so the versions a test stores itself are listed after those.
 const T1: i64 = 1_577_881_800;
 
-/// The time of day the history shows for `unix_seconds`, on the clocks of this computer.
-fn local_time(unix_seconds: i64) -> String {
-    let (.., hour, minute) = local_date_time(unix_seconds).unwrap();
-    format!(" {hour:02}:{minute:02}")
+/// A time zone five and a half hours ahead of UTC all year: [`T1`] is 18:00 there.
+const INDIA: &str = "India Standard Time";
+
+/// What the history shows for `time` on the `day` of January 2020.
+fn in_january(day: u16, time: &str) -> String {
+    let date = Locale::user_default().format_date_short(2020, 1, day);
+    format!("{} {time}", date.unwrap())
 }
 
 /// Autosave would write the unsaved edits these tests keep.
@@ -427,39 +431,31 @@ fn the_history_lists_the_versions_newest_first_and_shows_what_changed() {
     let v2 = "alpha\nbeta\ngamma\ndelta\n";
     with_rig(NO_AUTOSAVE, &[("notes.md", v1)], nothing, |rig| {
         let old = rig.snapshot(v1, T1);
-        let newer = rig.snapshot(v2, T1 + 600);
+        // Eight hours later: still 1 January in UTC, the next day in India.
+        let newer = rig.snapshot(v2, T1 + 8 * 3600);
         rig.set_text("alpha\nBETA\ngamma\ndelta\nepsilon\n");
-        rig.controller.open_history(rig.id(), None);
+        in_time_zone(INDIA, || rig.controller.open_history(rig.id(), None));
+        let (newer_time, old_time) = (in_january(2, "02:00"), in_january(1, "18:00"));
         {
             let window = rig.window();
             let view = window.view.borrow();
             let panel = view.history().panel().expect("the panel is open");
-            let listed: Vec<(i64, usize)> = panel
+            let listed: Vec<(i64, usize, &str)> = panel
                 .entries()
                 .iter()
-                .map(|entry| (entry.id, entry.size))
+                .map(|entry| (entry.id, entry.size, entry.time.as_str()))
                 .collect();
-            assert_eq!(listed, [(newer, 23), (old, 17)]);
-            assert!(
-                panel.entries()[0].time.ends_with(&local_time(T1 + 600)),
-                "{}",
-                panel.entries()[0].time
-            );
-            assert!(
-                panel.entries()[1].time.ends_with(&local_time(T1)),
-                "{}",
-                panel.entries()[1].time
-            );
+            assert_eq!(listed, [(newer, 23, &*newer_time), (old, 17, &*old_time)]);
             assert_eq!(panel.selected(), None);
         }
         let rows = rig.version_rows();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(
-            rows[0].contains(&local_time(T1 + 600)) && rows[0].ends_with("23 bytes"),
+            rows[0].contains(&newer_time) && rows[0].ends_with("23 bytes"),
             "{rows:?}"
         );
         assert!(
-            rows[1].contains(&local_time(T1)) && rows[1].ends_with("17 bytes"),
+            rows[1].contains(&old_time) && rows[1].ends_with("17 bytes"),
             "{rows:?}"
         );
 
@@ -559,15 +555,16 @@ fn the_version_history_command_opens_the_panel_of_the_active_document() {
     with_rig(NO_AUTOSAVE, &[("notes.md", "one\n")], nothing, |rig| {
         rig.snapshot("zero\n", T1);
         assert!(!rig.history_open());
-        let outcome = rig
-            .controller
-            .run_command(rig.id(), CommandId::FileVersionHistory);
+        let outcome = in_time_zone(INDIA, || {
+            rig.controller
+                .run_command(rig.id(), CommandId::FileVersionHistory)
+        });
         assert!(matches!(outcome, Dispatch::Handled), "{outcome:?}");
         assert!(rig.history_open());
         let rows = rig.version_rows();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert!(
-            rows[0].contains(&local_time(T1)) && rows[0].ends_with("5 bytes"),
+            rows[0].contains(&in_january(1, "18:00")) && rows[0].ends_with("5 bytes"),
             "{rows:?}"
         );
     });
@@ -1359,7 +1356,7 @@ fn the_clipboard_keys_leave_the_document_under_the_open_history_alone() {
 fn no_command_edits_the_document_under_the_open_history() {
     use CommandId as C;
     // The edit and table commands that leave the text as it is.
-    const READING: [CommandId; 10] = [
+    const READING: [CommandId; 9] = [
         C::EditCopy,
         C::EditSelectAll,
         C::EditCopyAsPlainText,
@@ -1369,7 +1366,6 @@ fn no_command_edits_the_document_under_the_open_history() {
         C::TableCopyAsMarkdown,
         C::TableCopyAsCsv,
         C::TableCopyAsHtml,
-        C::TableEditRaw,
     ];
     let files = [
         ("a.md", "| a | b |\n| --- | --- |\n| one | two |\n"),
@@ -1448,6 +1444,47 @@ fn opening_the_history_closes_the_link_popup_over_the_text() {
         assert!(shown());
         rig.controller.open_history(rig.id(), None);
         assert!(!shown());
+    });
+}
+
+#[test]
+fn a_space_held_while_the_window_loses_the_keyboard_restores_nothing() {
+    let v1 = "alpha\nbeta\ngamma\n";
+    with_rig(NO_AUTOSAVE, &[("notes.md", v1)], nothing, |rig| {
+        rig.snapshot(v1, T1);
+        rig.set_text("alpha\n");
+        rig.controller.open_history(rig.id(), None);
+        let tree = rig.tree();
+        let version = tree
+            .nodes()
+            .iter()
+            .find(|node| node.role == Role::ListItem && node.name.ends_with("17 bytes"))
+            .expect("the version is listed");
+        rig.act(version.id, &AccessAction::Select);
+        rig.settle();
+        let restore = rig.find(Role::Button, "Restore this version").id;
+        rig.act(restore, &AccessAction::Focus);
+        let space = KeyEvent::press(vk::SPACE, Modifiers::NONE);
+        let press = Event::Key(space);
+        let release = Event::Key(KeyEvent {
+            is_down: false,
+            ..space
+        });
+        rig.send(&press);
+        rig.send(&Event::Focus(FocusEvent::Lost));
+        rig.send(&Event::Focus(FocusEvent::Gained));
+        assert_eq!(
+            rig.keyboard().0,
+            Some(restore),
+            "the button is still focused"
+        );
+        rig.send(&release);
+        assert_eq!(rig.text(), "alpha\n");
+        assert!(rig.history_open());
+        // Pressed and released while the window has the keyboard, the same key restores.
+        rig.send(&press);
+        rig.send(&release);
+        assert_eq!(rig.text(), v1);
     });
 }
 

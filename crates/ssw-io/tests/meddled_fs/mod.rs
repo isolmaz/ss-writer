@@ -4,8 +4,9 @@ use std::path::Path;
 
 use ssw_io::fs::{Attributes, DirEntry, FaultFs, FileMeta, FileSystem, FsError};
 
-/// Runs `meddle` with the target of every replace and with the source of every file copy, right
-/// after the call. Every call goes to `inner`, which can fail on script.
+/// Runs `meddle` with the target of every replace, with the source of every file copy and with
+/// the source of every rename, also of one that fails, right after the call. Every call goes to
+/// `inner`, which can fail on script.
 #[derive(Debug)]
 pub struct MeddledFs {
     pub inner: FaultFs,
@@ -34,7 +35,9 @@ impl FileSystem for MeddledFs {
         self.inner.move_replace(from, to)
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
-        self.inner.rename(from, to)
+        let renamed = self.inner.rename(from, to);
+        (self.meddle)(from);
+        renamed
     }
     fn copy_file(&self, from: &Path, to: &Path) -> Result<(), FsError> {
         self.inner.copy_file(from, to)?;

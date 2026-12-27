@@ -6,9 +6,10 @@
 //! dialog's input routing. Scripted dialogs and shell, a headless controller, hidden windows
 //! that are never shown; nothing reaches the screen, the printer queue or the share sheet.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use ssw_app::app::{AppCore, ShellHost, run};
@@ -27,6 +28,7 @@ use ssw_app::ui::scripted_services::{
     Answer, DialogKind, DialogRecord, ScriptedServices, ShellRecord,
 };
 use ssw_app::ui::shell_view::ShellAction;
+use ssw_app::workers::{JobKey, JobKind, JobSpec};
 use ssw_core::command::CommandId;
 use ssw_core::settings::ExportSettings;
 use ssw_core::text::TextRange;
@@ -34,9 +36,7 @@ use ssw_ui::editor::EditorEvent;
 use ssw_ui::editor::blocks_media::MediaEvent;
 use ssw_ui::geometry::{Point, Rect, Size};
 use ssw_ui::input::{Event, FocusEvent, PointerButton, PointerEvent, PointerEventKind};
-use ssw_ui::services::{
-    Clock, FakeClock, MemoryClipboard, MessageBoxResult, ServiceError, TimerId,
-};
+use ssw_ui::services::{Clock, MemoryClipboard, MessageBoxResult, ServiceError, TimerId};
 use ssw_ui::text::MonoTextEngine;
 use ssw_ui::theme::{DEFAULT_ACCENT, Theme};
 use ssw_ui::widget::{FocusManager, PointerCapture, Requests};
@@ -58,9 +58,34 @@ const DOCUMENT: &str = "# Title\n\nSome body text.\n";
 
 // ----- the controller without native windows ---------------------------------------------------
 
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A clock that moves on by `step` whenever somebody looks at it.
+#[derive(Default)]
+struct StepClock {
+    now: Cell<Duration>,
+    step: Cell<Duration>,
+    /// Times at which the clock stops and lets a worker go ([`Rig::occupy_worker`]), the last
+    /// one first.
+    stops: RefCell<Vec<(Duration, Sender<()>)>>,
+}
+
+impl Clock for StepClock {
+    fn now(&self) -> Duration {
+        let now = self.now.get() + self.step.get();
+        self.now.set(now);
+        let stop = self.stops.borrow_mut().pop_if(|(at, _)| *at <= now);
+        if stop.is_some() {
+            self.step.set(Duration::ZERO);
+        }
+        now
+    }
+}
+
 struct Rig {
     controller: Rc<Controller>,
     services: ScriptedServices,
+    clock: Rc<StepClock>,
 }
 
 struct Host<B> {
@@ -71,14 +96,20 @@ impl<B: FnOnce(Rig)> ShellHost for Host<B> {
     fn run(&mut self, core: AppCore, _args: &Args) -> i32 {
         let services = ScriptedServices::new();
         let clipboard: SharedClipboard = Rc::new(RefCell::new(MemoryClipboard::default()));
-        let clock: Rc<dyn Clock> = Rc::new(FakeClock::default());
+        let clock = Rc::new(StepClock::default());
         let plan = core.plan.clone();
-        let controller =
-            Controller::new(core, services.dialogs(), services.shell(), clipboard, clock);
+        let controller = Controller::new(
+            core,
+            services.dialogs(),
+            services.shell(),
+            clipboard,
+            Rc::clone(&clock) as Rc<dyn Clock>,
+        );
         controller.open_plan(&plan);
         let rig = Rig {
             controller,
             services: services.clone(),
+            clock,
         };
         (self.body.take().expect("the body runs once"))(rig);
         assert_eq!(services.take_unexpected(), None, "a dialog nobody expected");
@@ -173,6 +204,29 @@ impl Rig {
     fn answer_box(&self, button: MessageBoxResult) {
         self.services
             .answer(DialogKind::MessageBox, Answer::Button(button));
+    }
+
+    fn worker_count(&self) -> usize {
+        self.controller.core().borrow().workers.thread_count()
+    }
+
+    /// Submits the job `number` (each its own), which lasts until the returned sender is gone;
+    /// `done` runs with its result.
+    fn occupy_worker(&self, number: usize, done: impl FnOnce() + 'static) -> Sender<()> {
+        let (release, gate) = channel::<()>();
+        let spec = JobSpec {
+            kind: JobKind::Io,
+            window: None,
+            key: JobKey(u64::MAX - number as u64),
+            generation: 1,
+        };
+        let job = self.controller.core().borrow().workers.submit(
+            spec,
+            move |_| gate.recv_timeout(Duration::from_secs(30)),
+            move |_| done(),
+        );
+        job.expect("the job belongs to no window");
+        release
     }
 
     /// The message boxes shown so far.
@@ -425,6 +479,84 @@ fn leaving_waits_for_the_exports_and_tells_only_what_failed() {
 }
 
 #[test]
+fn leaving_waits_for_an_export_as_long_as_jobs_keep_ending() {
+    with_rig(|rig, work| {
+        // One worker gets to the export after two jobs, the others are held. The first job ends
+        // after 4 minutes and the second one after 8, longer than leaving waits for one. The
+        // clock stands still while a job ends, so a slow machine changes nothing.
+        let clock = Rc::clone(&rig.clock);
+        // The longest time that one look counts for.
+        let step = Duration::from_secs(10);
+        let first = rig.occupy_worker(0, move || clock.step.set(step));
+        let workers = rig.worker_count();
+        let _others: Vec<Sender<()>> = (1..workers).map(|n| rig.occupy_worker(n, || ())).collect();
+        let second = rig.occupy_worker(workers, || ());
+        *rig.clock.stops.borrow_mut() = vec![(8 * MINUTE, second), (4 * MINUTE, first)];
+        let target = work.join("out.txt");
+        rig.answer_save(&target);
+        rig.run(CommandId::ExportTxt);
+        rig.controller.close_window(rig.id());
+
+        rig.clock.step.set(step);
+        rig.controller.finish_exports();
+        assert_eq!(rig.clock.now.get(), 8 * MINUTE);
+        assert!(std::fs::read_to_string(target).unwrap().contains("Title"));
+    });
+}
+
+#[test]
+fn the_sleep_of_the_computer_does_not_count_as_waiting_for_an_export() {
+    with_rig(|rig, work| {
+        let first = rig.occupy_worker(0, || ());
+        let workers = rig.worker_count();
+        let _others: Vec<Sender<()>> = (1..workers).map(|n| rig.occupy_worker(n, || ())).collect();
+        let target = work.join("out.txt");
+        rig.answer_save(&target);
+        rig.run(CommandId::ExportTxt);
+        rig.controller.close_window(rig.id());
+
+        // A night passes before every look, and a worker gets to the export after the third.
+        let night = 8 * 60 * MINUTE;
+        *rig.clock.stops.borrow_mut() = vec![(3 * night, first)];
+        rig.clock.step.set(night);
+        rig.controller.finish_exports();
+        assert!(std::fs::read_to_string(target).unwrap().contains("Title"));
+    });
+}
+
+#[test]
+fn leaving_gives_up_an_export_that_hangs_and_names_it() {
+    let mut held = Vec::new();
+    with_rig(|rig, work| {
+        // Every worker hangs, as in the write to a share that does not answer.
+        held.extend((0..rig.worker_count()).map(|n| rig.occupy_worker(n, || ())));
+        let target = work.join("out.txt");
+        rig.answer_save(&target);
+        rig.run(CommandId::ExportTxt);
+        rig.controller.close_window(rig.id());
+
+        rig.clock.step.set(MINUTE);
+        rig.answer_box(MessageBoxResult::Ok);
+        rig.controller.finish_exports();
+        assert!(!target.exists());
+        let boxes = rig.boxes();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        assert_eq!(boxes[0].title, "Export failed");
+        let message = &boxes[0].message;
+        assert!(
+            message.starts_with("notes could not be exported"),
+            "{message}"
+        );
+        assert!(
+            message.contains("could not be read or written"),
+            "{message}"
+        );
+    });
+    // The application is gone and did not wait for its workers, which still hang.
+    assert!(held.iter().all(|worker| worker.send(()).is_ok()));
+}
+
+#[test]
 fn the_taskbar_progress_ends_with_the_last_of_several_exports() {
     with_rig(|rig, work| {
         let (first, second) = (work.join("a.txt"), work.join("b.txt"));
@@ -488,6 +620,7 @@ fn finish_without_controller(rig: Rig) -> Vec<DialogKind> {
     let Rig {
         controller,
         services,
+        ..
     } = rig;
     let Ok(controller) = Rc::try_unwrap(controller) else {
         panic!("the controller is shared");

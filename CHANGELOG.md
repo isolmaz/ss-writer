@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - The first start creates `Documents\SS Writer` with a welcome document and opens it. A portable copy, a start that names a file or folder, and an existing profile get no such folder.
@@ -368,7 +370,8 @@ First release.
 
 - Scrolling very large documents (60 000 lines) at high speed does not yet keep up with a 144 Hz display: in the stress test a frame takes about 16 ms instead of 7 ms. See [docs/performance.md](docs/performance.md#known-issues).
 
-[Unreleased]: https://github.com/isolmaz/ss-writer/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/isolmaz/ss-writer/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/isolmaz/ss-writer/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/isolmaz/ss-writer/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/isolmaz/ss-writer/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/isolmaz/ss-writer/compare/v0.1.5...v0.1.6
